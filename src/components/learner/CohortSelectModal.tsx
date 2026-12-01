@@ -81,6 +81,19 @@ export const CohortSelectModal: React.FC<CohortSelectModalProps> = ({ onSelected
     loadAssigned();
   }, [learnerProfile, learnerToken]);
 
+  useEffect(() => {
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && onClose) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.body.style.overflow = prev;
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [onClose]);
+
   const handleConfirm = () => {
     if (selectedCohort) {
       const chosenClass =
@@ -91,19 +104,23 @@ export const CohortSelectModal: React.FC<CohortSelectModalProps> = ({ onSelected
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="bg-white rounded-2xl max-w-lg w-full shadow-2xl border border-slate-200 overflow-hidden">
+    <div
+      className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs overflow-y-auto flex items-end sm:items-center justify-center p-2 sm:p-4"
+      role="dialog"
+      aria-modal="true"
+    >
+      <div className="bg-white rounded-2xl max-w-lg w-full shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[92dvh] my-auto">
         {/* Header */}
-        <div className="bg-gradient-to-r from-emerald-800 to-blue-800 p-5 text-white flex items-center justify-between">
-          <div className="flex items-center space-x-3">
-            <div className="w-10 h-10 rounded-xl bg-white/10 flex items-center justify-center">
-              <Users className="w-6 h-6 text-emerald-200" />
+        <div className="bg-gradient-to-r from-emerald-800 to-blue-800 p-4 sm:p-5 text-white flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center space-x-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-white/10 flex items-center justify-center shrink-0">
+              <Users className="w-5 h-5 sm:w-6 sm:h-6 text-emerald-200" />
             </div>
-            <div>
-              <h3 className="font-extrabold text-lg tracking-tight">
+            <div className="min-w-0">
+              <h3 className="font-extrabold text-base sm:text-lg tracking-tight leading-snug">
                 Select Your Assigned Cohort & Class
               </h3>
-              <p className="text-emerald-100 text-sm">
+              <p className="text-emerald-100 text-xs sm:text-sm truncate">
                 Sangurur Digital Learner Register (SDLR)
               </p>
             </div>
@@ -113,7 +130,7 @@ export const CohortSelectModal: React.FC<CohortSelectModalProps> = ({ onSelected
             <button
               type="button"
               onClick={onClose}
-              className="p-1 rounded-lg text-white/70 hover:text-white hover:bg-white/10"
+              className="min-w-[44px] min-h-[44px] -mr-2 inline-flex items-center justify-center rounded-xl text-white/80 hover:text-white hover:bg-white/10 shrink-0 cursor-pointer"
               aria-label="Close cohort selector"
             >
               <X className="w-5 h-5" />
@@ -121,7 +138,7 @@ export const CohortSelectModal: React.FC<CohortSelectModalProps> = ({ onSelected
           )}
         </div>
 
-        <div className="p-6 space-y-4">
+        <div className="p-4 sm:p-6 space-y-4 overflow-y-auto flex-1 min-h-0">
           <div className="text-sm text-slate-600">
             Welcome back, <strong className="text-slate-900">{learnerProfile?.fullName}</strong>. Please confirm the cohort and class you are registering for today:
           </div>
@@ -148,7 +165,7 @@ export const CohortSelectModal: React.FC<CohortSelectModalProps> = ({ onSelected
               </div>
             </div>
           ) : (
-            <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
+            <div className="space-y-2.5">
               {assignedCohorts.map((cohort) => {
                 const isSelected = selectedCohort?.id === cohort.id;
                 const classesInCohort = assignedClasses.filter((c) => c.cohortId === cohort.id);
@@ -174,13 +191,13 @@ export const CohortSelectModal: React.FC<CohortSelectModalProps> = ({ onSelected
                         : 'border-slate-200 hover:border-slate-300 bg-white'
                     }`}
                   >
-                    <div className="flex items-start justify-between">
-                      <div className="space-y-1">
-                        <div className="flex items-center space-x-2">
-                          <span className="font-bold text-slate-900 text-base">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-bold text-slate-900 text-base break-words">
                             {cohort.name}
                           </span>
-                          <span className="px-2 py-0.5 text-xs font-bold rounded-full bg-slate-100 text-slate-700 border border-slate-200">
+                          <span className="px-2 py-0.5 text-xs font-bold rounded-full bg-slate-100 text-slate-700 border border-slate-200 shrink-0">
                             {cohort.code}
                           </span>
                         </div>
@@ -189,7 +206,7 @@ export const CohortSelectModal: React.FC<CohortSelectModalProps> = ({ onSelected
                         {activeCls && (
                           <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                             <span className="px-2 py-0.5 rounded bg-blue-100 text-blue-900 font-bold text-xs inline-flex items-center space-x-1">
-                              <Layers className="w-3.5 h-3.5" />
+                              <Layers className="w-3.5 h-3.5 shrink-0" />
                               <span>
                                 {activeLvl?.name || activeCls.levelName} → {activeCls.name}
                               </span>
@@ -200,8 +217,8 @@ export const CohortSelectModal: React.FC<CohortSelectModalProps> = ({ onSelected
                           </div>
                         )}
 
-                        <p className="text-xs text-emerald-800 font-medium flex items-center space-x-1">
-                          <BookOpen className="w-3.5 h-3.5 inline mr-1 text-emerald-600 shrink-0" />
+                        <p className="text-xs text-emerald-800 font-medium flex items-start space-x-1">
+                          <BookOpen className="w-3.5 h-3.5 inline mt-0.5 mr-1 text-emerald-600 shrink-0" />
                           <span>
                             Curriculum:{' '}
                             {activeCls?.curriculumSnapshot?.curriculumTitle ||
@@ -231,7 +248,7 @@ export const CohortSelectModal: React.FC<CohortSelectModalProps> = ({ onSelected
                         <select
                           value={selectedClassId}
                           onChange={(e) => setSelectedClassId(e.target.value)}
-                          className="w-full px-2.5 py-1.5 bg-white border border-emerald-300 rounded-lg text-sm font-semibold text-slate-800 outline-none"
+                          className="w-full min-h-[44px] px-3 py-2 bg-white border border-emerald-300 rounded-xl text-base sm:text-sm font-semibold text-slate-800 outline-none"
                         >
                           {classesInCohort.map((cls) => (
                             <option key={cls.id} value={cls.id}>
@@ -246,27 +263,27 @@ export const CohortSelectModal: React.FC<CohortSelectModalProps> = ({ onSelected
               })}
             </div>
           )}
+        </div>
 
-          <div className="pt-3 flex items-center gap-2">
-            <button
-              type="button"
-              onClick={logout}
-              className="py-3 px-4 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-sm flex items-center space-x-1.5 transition"
-            >
-              <LogOut className="w-4 h-4" />
-              <span>Sign Out</span>
-            </button>
+        <div className="px-4 py-3 sm:px-6 sm:py-4 bg-slate-50 border-t border-slate-200 flex flex-col-reverse sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={logout}
+            className="min-h-[44px] py-2.5 px-4 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition cursor-pointer"
+          >
+            <LogOut className="w-4 h-4" />
+            <span>Sign Out</span>
+          </button>
 
-            <button
-              type="button"
-              disabled={!selectedCohort || loading}
-              onClick={handleConfirm}
-              className="flex-1 py-3 px-4 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold rounded-xl shadow-md transition-all flex items-center justify-center space-x-2 text-base"
-            >
-              <span>Confirm & Enter Register</span>
-              <ArrowRight className="w-4 h-4" />
-            </button>
-          </div>
+          <button
+            type="button"
+            disabled={!selectedCohort || loading}
+            onClick={handleConfirm}
+            className="flex-1 min-h-[44px] py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold rounded-xl shadow-md transition-all flex items-center justify-center space-x-2 text-sm sm:text-base cursor-pointer"
+          >
+            <span>Confirm & Enter Register</span>
+            <ArrowRight className="w-4 h-4 shrink-0" />
+          </button>
         </div>
       </div>
     </div>

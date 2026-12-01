@@ -31,6 +31,16 @@ import {
 } from '../../services/dataService';
 import { generateBootcampCertificatePDF } from '../../services/pdfReportGenerator';
 import { WeeklyTimetableView } from './WeeklyTimetableView';
+import { ResponsiveModal } from '../common/ResponsiveUI';
+import {
+  HOLIDAY_COHORT_PRESETS,
+  HolidayCohortPreset,
+  matchesHolidayKeyword,
+  inferHolidayTermForCohort,
+  sortCohortsChronologically,
+  isLearnerInCohort,
+  doesRegisterBelongToCohort,
+} from '../../utils/cohortUtils';
 import {
   Users,
   Plus,
@@ -51,6 +61,7 @@ import {
   FolderKanban,
   Clock,
   Sparkles,
+  UserCheck,
 } from 'lucide-react';
 
 interface CohortsViewProps {
@@ -65,6 +76,8 @@ interface CohortsViewProps {
   currentTeacherName: string;
   isAdmin?: boolean;
   onRefresh: () => Promise<void>;
+  onOpenCohortRegistry?: (cohortId: string) => void;
+  onOpenCohortRegister?: (cohortId: string) => void;
 }
 
 const LEVEL_NAME_SUGGESTIONS = [
@@ -88,9 +101,12 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
   currentTeacherName,
   isAdmin = false,
   onRefresh,
+  onOpenCohortRegistry,
+  onOpenCohortRegister,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'archived'>('active');
+  const [initializingHolidays, setInitializingHolidays] = useState(false);
 
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [editingCohort, setEditingCohort] = useState<Cohort | null>(null);
@@ -167,14 +183,107 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
   const [selectedLearnerToAdd, setSelectedLearnerToAdd] = useState('');
   const [enrollTargetClassId, setEnrollTargetClassId] = useState('');
 
-  const filteredCohorts = cohorts.filter((c) => {
-    const matchesSearch =
-      c.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      c.code.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      c.programme.toLowerCase().includes(searchTerm.toLowerCase());
-    const matchesStatus = statusFilter === 'all' || c.status === statusFilter;
-    return matchesSearch && matchesStatus;
-  });
+  const filteredCohorts = useMemo(
+    () =>
+      sortCohortsChronologically(
+        cohorts.filter((c) => {
+          const matchesSearch =
+            c.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
+            c.code.toLowerCase().includes(searchTerm.toLowerCase()) ||
+            c.programme.toLowerCase().includes(searchTerm.toLowerCase());
+          const matchesStatus = statusFilter === 'all' || c.status === statusFilter;
+          return matchesSearch && matchesStatus;
+        })
+      ),
+    [cohorts, searchTerm, statusFilter]
+  );
+
+  const missingHolidayPresets = useMemo(
+    () =>
+      HOLIDAY_COHORT_PRESETS.filter(
+        (preset) => !cohorts.some((c) => matchesHolidayKeyword(c, preset.key))
+      ),
+    [cohorts]
+  );
+
+  const applyHolidayPresetToCreateForm = (preset: HolidayCohortPreset) => {
+    const existingCodes = new Set(cohorts.map((c) => c.code.toUpperCase()));
+    let nextCode = preset.code;
+    if (existingCodes.has(nextCode)) {
+      nextCode = `${preset.code}-${Math.random().toString(36).substring(2, 4).toUpperCase()}`;
+    }
+    setName(preset.name);
+    setCode(nextCode);
+    setProgramme(preset.programme);
+    setDescription(preset.description);
+    setLearningLevel(preset.learningLevel);
+    setAgeBracket(AGE_BRACKET_OPTIONS[5] || AGE_BRACKET_OPTIONS[3]);
+    setStartDate(preset.startDate);
+    setEndDate(preset.endDate);
+  };
+
+  const handleInitializeHolidayCohorts = async (presetsToCreate: HolidayCohortPreset[]) => {
+    if (presetsToCreate.length === 0) return;
+    setInitializingHolidays(true);
+    setBannerError(null);
+    setBannerSuccess(null);
+
+    try {
+      const defaultCurr = curricula[0];
+      const curriculumSnapshot = defaultCurr
+        ? {
+            curriculumId: defaultCurr.id,
+            curriculumTitle: defaultCurr.title,
+            version: defaultCurr.version || 1,
+            snapshotDate: new Date().toISOString(),
+            learningAreas: defaultCurr.learningAreas,
+          }
+        : undefined;
+
+      const existingCodes = new Set(cohorts.map((c) => c.code.toUpperCase()));
+      const createdNames: string[] = [];
+
+      for (const preset of presetsToCreate) {
+        let codeToUse = preset.code;
+        if (existingCodes.has(codeToUse)) {
+          codeToUse = `${preset.code}-${Math.random().toString(36).substring(2, 4).toUpperCase()}`;
+        }
+        existingCodes.add(codeToUse);
+
+        const createdCohort = await createCohort({
+          name: preset.name,
+          code: codeToUse,
+          programme: preset.programme,
+          description: preset.description,
+          learningLevel: preset.learningLevel,
+          ageBracket: AGE_BRACKET_OPTIONS[5] || AGE_BRACKET_OPTIONS[3],
+          startDate: preset.startDate,
+          endDate: preset.endDate,
+          teacherId: currentTeacherId,
+          teacherName: currentTeacherName,
+          curriculumId: defaultCurr?.id || '',
+          ...(curriculumSnapshot ? { curriculumSnapshot } : {}),
+          status: 'active',
+        });
+
+        try {
+          await seedNovDecHolidayTimetable(createdCohort, currentTeacherName, preset.programmeTerm);
+        } catch (ttErr) {
+          console.warn('Could not auto-seed holiday timetable:', ttErr);
+        }
+        createdNames.push(createdCohort.name);
+      }
+
+      await onRefresh();
+      setBannerSuccess(
+        `Created ${createdNames.join(' and ')} with independent student registries and attendance registers.`
+      );
+    } catch (err: any) {
+      setBannerError(err?.message || 'Could not initialize holiday cohorts.');
+    } finally {
+      setInitializingHolidays(false);
+    }
+  };
 
   const handleOpenCreate = () => {
     setName('');
@@ -278,7 +387,11 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
 
         // Automatically initialize weekly timetable inside the newly created cohort
         try {
-          await seedNovDecHolidayTimetable(createdCohort, teacherNameToSave, 'Nov/Dec Holiday 2026');
+          await seedNovDecHolidayTimetable(
+            createdCohort,
+            teacherNameToSave,
+            inferHolidayTermForCohort(createdCohort)
+          );
         } catch (ttErr) {
           console.warn('Auto-seeding cohort weekly timetable warning:', ttErr);
         }
@@ -864,68 +977,132 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
   return (
     <div className="space-y-6">
       {/* Header and Controls */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-5 rounded-2xl border border-slate-200 shadow-xs">
-        <div>
-          <h2 className="text-xl font-extrabold text-slate-900 tracking-tight">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-xs">
+        <div className="min-w-0">
+          <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 tracking-tight">
             Cohort Management
           </h2>
-          <p className="text-sm text-slate-500">
+          <p className="text-sm text-slate-500 mt-0.5">
             Organise independent learner classes, assign immutable curriculum snapshots, and track progress.
           </p>
         </div>
 
         <button
+          type="button"
           onClick={handleOpenCreate}
-          className="py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm flex items-center space-x-2 transition shadow-xs shrink-0"
+          className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-2 transition shadow-xs shrink-0"
         >
-          <Plus className="w-4 h-4" />
+          <Plus className="w-4 h-4 shrink-0" />
           <span>Create New Cohort</span>
         </button>
       </div>
 
       {bannerError && (
-        <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl text-sm text-rose-800 flex items-center justify-between">
-          <div className="flex items-center space-x-2">
+        <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl text-sm text-rose-800 flex items-center justify-between gap-3">
+          <div className="flex items-center space-x-2 min-w-0">
             <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
-            <span>{bannerError}</span>
+            <span className="break-words">{bannerError}</span>
           </div>
-          <button onClick={() => setBannerError(null)} className="text-rose-500 hover:text-rose-800">
+          <button
+            type="button"
+            onClick={() => setBannerError(null)}
+            aria-label="Dismiss error"
+            className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center rounded-lg text-rose-500 hover:text-rose-800 hover:bg-rose-100/70 shrink-0 transition"
+          >
             <X className="w-4 h-4" />
           </button>
         </div>
       )}
 
       {bannerSuccess && (
-        <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl text-sm text-emerald-900 flex items-center justify-between">
-          <div className="flex items-center space-x-2">
+        <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl text-sm text-emerald-900 flex items-center justify-between gap-3">
+          <div className="flex items-center space-x-2 min-w-0">
             <Sparkles className="w-4 h-4 text-emerald-700 shrink-0" />
-            <span className="font-semibold">{bannerSuccess}</span>
+            <span className="font-semibold break-words">{bannerSuccess}</span>
           </div>
-          <button onClick={() => setBannerSuccess(null)} className="text-emerald-700 hover:text-emerald-950">
+          <button
+            type="button"
+            onClick={() => setBannerSuccess(null)}
+            aria-label="Dismiss success message"
+            className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center rounded-lg text-emerald-700 hover:text-emerald-950 hover:bg-emerald-100/70 shrink-0 transition"
+          >
             <X className="w-4 h-4" />
           </button>
         </div>
       )}
 
+      {/* Holiday Cohorts Quick Initialization Banner */}
+      {missingHolidayPresets.some((p) => p.key === 'april' || p.key === 'august') && (
+        <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-center space-x-2">
+              <CalendarDays className="w-4 h-4 text-emerald-700 shrink-0" />
+              <span className="text-sm font-extrabold text-emerald-950">
+                Set Up Separate Holiday Cohorts (April &amp; August Holiday)
+              </span>
+            </div>
+            <p className="text-xs text-emerald-900">
+              Create dedicated cohorts for{' '}
+              {missingHolidayPresets
+                .filter((p) => p.key === 'april' || p.key === 'august')
+                .map((p) => p.name)
+                .join(' and ')}{' '}
+              so each holiday session keeps its own student registry, daily attendance register, and dashboard comparison analytics.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {missingHolidayPresets
+              .filter((p) => p.key === 'april' || p.key === 'august')
+              .map((preset) => (
+                <button
+                  key={preset.key}
+                  type="button"
+                  disabled={initializingHolidays}
+                  onClick={() => handleInitializeHolidayCohorts([preset])}
+                  className="min-h-[40px] px-3 py-1.5 bg-white hover:bg-emerald-100 disabled:opacity-50 border border-emerald-300 text-emerald-900 rounded-xl text-xs font-bold transition cursor-pointer"
+                >
+                  + {preset.label}
+                </button>
+              ))}
+            {missingHolidayPresets.filter((p) => p.key === 'april' || p.key === 'august').length > 1 && (
+              <button
+                type="button"
+                disabled={initializingHolidays}
+                onClick={() =>
+                  handleInitializeHolidayCohorts(
+                    missingHolidayPresets.filter((p) => p.key === 'april' || p.key === 'august')
+                  )
+                }
+                className="min-h-[40px] px-3.5 py-1.5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white rounded-xl text-xs font-bold transition cursor-pointer"
+              >
+                {initializingHolidays ? 'Creating...' : 'Create April & August Cohorts'}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Search & Status Filters */}
-      <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
+      <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
         <div className="relative w-full sm:w-80">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-3 pointer-events-none" />
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"
             placeholder="Search cohort by name or code..."
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
-            className="w-full pl-9 pr-3 py-2 bg-white border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
+            className="w-full min-h-[44px] pl-9 pr-3 py-2 bg-white border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
           />
         </div>
 
-        <div className="flex items-center space-x-2 self-start sm:self-auto">
+        <div className="grid grid-cols-3 sm:flex items-center gap-2 w-full sm:w-auto">
           {(['active', 'archived', 'all'] as const).map((st) => (
             <button
               key={st}
+              type="button"
               onClick={() => setStatusFilter(st)}
-              className={`px-3.5 py-1.5 rounded-lg text-sm font-bold capitalize transition ${
+              className={`min-h-[44px] px-3.5 py-2 rounded-xl text-sm font-bold capitalize transition inline-flex items-center justify-center ${
                 statusFilter === st
                   ? 'bg-slate-900 text-white'
                   : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
@@ -938,17 +1115,18 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
       </div>
 
       {/* Cohorts Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 sm:gap-5">
         {filteredCohorts.length === 0 ? (
-          <div className="col-span-full bg-white p-10 text-center rounded-2xl border border-slate-200 space-y-3">
+          <div className="col-span-full bg-white p-8 sm:p-10 text-center rounded-2xl border border-slate-200 space-y-3">
             <Users className="w-10 h-10 text-slate-300 mx-auto" />
             <h3 className="font-extrabold text-slate-700 text-base">No cohorts found</h3>
             <p className="text-sm text-slate-500">
               Create your first cohort to begin registering learners and assigning curricula.
             </p>
             <button
+              type="button"
               onClick={handleOpenCreate}
-              className="py-2 px-4 bg-emerald-700 text-white rounded-xl text-sm font-bold inline-flex items-center space-x-1.5"
+              className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-sm font-bold inline-flex items-center justify-center space-x-1.5 transition"
             >
               <Plus className="w-4 h-4" />
               <span>Create Cohort Now</span>
@@ -956,30 +1134,34 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
           </div>
         ) : (
           filteredCohorts.map((cohort) => {
-            const count = allLearners.filter((l) =>
-              (l.assignedCohortIds || []).includes(cohort.id)
-            ).length;
+            const count = allLearners.filter((l) => isLearnerInCohort(l, cohort)).length;
+            const cohortRegs = registers.filter((r) => doesRegisterBelongToCohort(r, cohort));
+            const attendedCount = new Set(
+              cohortRegs
+                .filter((r) => r.status === 'present' || r.status === 'late')
+                .map((r) => r.learnerDocId || r.learnerId)
+            ).size;
             const lvlCount = cohortLevels.filter((l) => l.cohortId === cohort.id).length;
             const clsCount = cohortClasses.filter((c) => c.cohortId === cohort.id).length;
 
             return (
               <div
                 key={cohort.id}
-                className="bg-white rounded-2xl border border-slate-200 shadow-xs hover:border-emerald-300 transition-all flex flex-col justify-between p-5 space-y-4"
+                className="bg-white rounded-2xl border border-slate-200 shadow-xs hover:border-emerald-300 transition-all flex flex-col justify-between p-4 sm:p-5 space-y-4 min-w-0"
               >
-                <div className="space-y-2">
-                  <div className="flex items-start justify-between">
-                    <div>
-                      <span className="px-2 py-0.5 text-xs font-black uppercase tracking-wider rounded-md bg-emerald-100 text-emerald-800">
+                <div className="space-y-2 min-w-0">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="px-2 py-0.5 text-xs font-black uppercase tracking-wider rounded-md bg-emerald-100 text-emerald-800 inline-block">
                         {cohort.code}
                       </span>
-                      <h3 className="font-extrabold text-slate-900 text-base mt-1.5 leading-snug">
+                      <h3 className="font-extrabold text-slate-900 text-base mt-1.5 leading-snug break-words">
                         {cohort.name}
                       </h3>
                     </div>
 
                     <span
-                      className={`text-xs font-bold uppercase px-2.5 py-0.5 rounded-full ${
+                      className={`text-xs font-bold uppercase px-2.5 py-0.5 rounded-full shrink-0 ${
                         cohort.status === 'active'
                           ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                           : 'bg-slate-100 text-slate-600 border border-slate-200'
@@ -992,74 +1174,111 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                   <p className="text-sm text-slate-600 line-clamp-2">{cohort.description}</p>
 
                   <div className="pt-2 text-sm space-y-1.5 text-slate-500">
-                    <div className="flex items-center justify-between">
-                      <span>Programme:</span>
-                      <strong className="text-slate-800">{cohort.programme}</strong>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="shrink-0">Session Dates:</span>
+                      <strong className="text-slate-800 text-right tabular-nums-sdlr">
+                        {cohort.startDate && cohort.endDate
+                          ? `${cohort.startDate} → ${cohort.endDate}`
+                          : cohort.programme}
+                      </strong>
                     </div>
-                    <div className="flex items-center justify-between">
-                      <span>Levels & Classes:</span>
-                      <strong className="text-teal-800">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="shrink-0">Levels &amp; Classes:</span>
+                      <strong className="text-teal-800 tabular-nums-sdlr text-right">
                         {lvlCount} Level{lvlCount === 1 ? '' : 's'} • {clsCount} Class{clsCount === 1 ? '' : 'es'}
                       </strong>
                     </div>
-                    <div className="flex items-center justify-between">
-                      <span>Teacher:</span>
-                      <strong className="text-slate-800 truncate max-w-[160px]">{cohort.teacherName}</strong>
-                    </div>
-                    <div className="flex items-center justify-between">
-                      <span>Assigned Curriculum:</span>
-                      <strong className="text-emerald-700 truncate max-w-[160px]">
-                        {cohort.curriculumSnapshot?.curriculumTitle || 'Standard Curriculum'}
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="shrink-0">Student Registry:</span>
+                      <strong className="text-blue-700 tabular-nums-sdlr">
+                        {count} Enrolled
                       </strong>
                     </div>
-                    <div className="flex items-center justify-between">
-                      <span>Learners Enrolled:</span>
-                      <strong className="text-blue-700">{count} Learners</strong>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="shrink-0">Attended Learners:</span>
+                      <strong className="text-emerald-700 tabular-nums-sdlr inline-flex items-center space-x-1">
+                        <UserCheck className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {attendedCount} Attended ({cohortRegs.length} Entries)
+                        </span>
+                      </strong>
                     </div>
                   </div>
                 </div>
 
                 {/* Cohort Action Buttons */}
-                <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <button
-                      onClick={() => {
-                        setSelectedCohort(cohort);
-                        const firstCls = cohortClasses.find((c) => c.cohortId === cohort.id);
-                        setSelectedClassId(firstCls?.id || null);
-                        setDrawerTab('structure');
-                      }}
-                      className="py-1.5 px-3 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-sm font-bold transition flex items-center space-x-1"
-                    >
-                      <span>Levels & Classes</span>
-                      <ChevronRight className="w-4 h-4" />
-                    </button>
-                    <button
-                      onClick={() => {
-                        setSelectedCohort(cohort);
-                        setSelectedClassId(null);
-                        setDrawerTab('timetable');
-                      }}
-                      className="py-1.5 px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-lg text-sm font-bold transition flex items-center space-x-1"
-                      title="Open cohort weekly timetable and topics taught"
-                    >
-                      <CalendarDays className="w-4 h-4" />
-                      <span>Timetable</span>
-                    </button>
-                  </div>
+                <div className="pt-3 border-t border-slate-100 space-y-2">
+                  {(onOpenCohortRegistry || onOpenCohortRegister) && (
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {onOpenCohortRegistry && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenCohortRegistry(cohort.id)}
+                          className="min-h-[38px] py-1.5 px-2.5 bg-blue-50 hover:bg-blue-100 text-blue-900 border border-blue-200 rounded-xl text-xs font-bold transition flex items-center justify-center space-x-1 cursor-pointer"
+                        >
+                          <Users className="w-3.5 h-3.5 shrink-0" />
+                          <span>Student Registry</span>
+                        </button>
+                      )}
+                      {onOpenCohortRegister && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenCohortRegister(cohort.id)}
+                          className="min-h-[38px] py-1.5 px-2.5 bg-slate-100 hover:bg-slate-200 text-slate-900 border border-slate-200 rounded-xl text-xs font-bold transition flex items-center justify-center space-x-1 cursor-pointer"
+                        >
+                          <ClipboardCheck className="w-3.5 h-3.5 shrink-0 text-emerald-700" />
+                          <span>Cohort Register</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
 
-                  <div className="flex items-center space-x-1.5">
+                  <div className="flex flex-col xs:flex-row sm:items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedCohort(cohort);
+                          const firstCls = cohortClasses.find((c) => c.cohortId === cohort.id);
+                          setSelectedClassId(firstCls?.id || null);
+                          setDrawerTab('structure');
+                        }}
+                        className="min-h-[40px] py-2 px-3 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs sm:text-sm font-bold transition flex items-center space-x-1 cursor-pointer"
+                      >
+                        <span>Levels &amp; Classes</span>
+                        <ChevronRight className="w-4 h-4 shrink-0" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedCohort(cohort);
+                          setSelectedClassId(null);
+                          setDrawerTab('timetable');
+                        }}
+                        className="min-h-[40px] py-2 px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs sm:text-sm font-bold transition flex items-center space-x-1 cursor-pointer"
+                        title="Open cohort weekly timetable and topics taught"
+                      >
+                        <CalendarDays className="w-4 h-4 shrink-0" />
+                        <span>Timetable</span>
+                      </button>
+                    </div>
+
+                  <div className="flex items-center space-x-1 self-end xs:self-auto">
                     <button
+                      type="button"
                       onClick={() => handleOpenEdit(cohort)}
                       title="Edit Cohort"
-                      className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition"
+                      aria-label="Edit Cohort"
+                      className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition"
                     >
                       <Edit2 className="w-4 h-4" />
                     </button>
                     <button
+                      type="button"
                       onClick={() => handleArchiveToggle(cohort)}
                       title={cohort.status === 'archived' ? 'Unarchive' : 'Archive Cohort'}
-                      className="p-1.5 text-slate-500 hover:text-amber-700 hover:bg-amber-50 rounded-lg transition"
+                      aria-label={cohort.status === 'archived' ? 'Unarchive Cohort' : 'Archive Cohort'}
+                      className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center text-slate-500 hover:text-amber-700 hover:bg-amber-50 rounded-lg transition"
                     >
                       <Archive className="w-4 h-4" />
                     </button>
@@ -1067,12 +1286,14 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                       type="button"
                       onClick={() => setConfirmDeleteCohort(cohort)}
                       title="Delete Cohort"
-                      className="p-1.5 text-slate-400 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition"
+                      aria-label="Delete Cohort"
+                      className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center text-slate-400 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>
                   </div>
                 </div>
+              </div>
               </div>
             );
           })
@@ -1081,14 +1302,14 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
 
       {/* Cohort Detail Drawer with Levels/Classes, Learners, Timetable, Curriculum & Analytics tabs */}
       {selectedCohort && (
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-md p-6 space-y-5">
+        <div className="bg-white rounded-2xl border border-slate-200 shadow-md p-4 sm:p-6 space-y-5">
           <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 border-b border-slate-100 pb-4">
-            <div>
-              <div className="flex items-center space-x-2">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="px-2.5 py-0.5 text-xs font-black rounded-md bg-emerald-100 text-emerald-800">
                   {selectedCohort.code}
                 </span>
-                <h3 className="text-lg font-black text-slate-900">{selectedCohort.name}</h3>
+                <h3 className="text-lg font-black text-slate-900 break-words">{selectedCohort.name}</h3>
               </div>
               <p className="text-sm text-slate-500 mt-1">
                 Programme: <strong>{selectedCohort.programme}</strong>
@@ -1101,26 +1322,29 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
               </p>
             </div>
 
-            <div className="flex items-center space-x-2">
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto shrink-0">
               <button
+                type="button"
                 onClick={() => openEnrollLearnerModal()}
-                className="py-2 px-3.5 bg-blue-700 hover:bg-blue-800 text-white rounded-xl text-sm font-bold flex items-center space-x-1.5 transition"
+                className="flex-1 sm:flex-none min-h-[44px] py-2 px-3.5 bg-blue-700 hover:bg-blue-800 text-white rounded-xl text-sm font-bold flex items-center justify-center space-x-1.5 transition"
               >
-                <UserPlus className="w-4 h-4" />
+                <UserPlus className="w-4 h-4 shrink-0" />
                 <span>Enroll Learner</span>
               </button>
               <button
                 type="button"
                 onClick={() => setConfirmDeleteCohort(selectedCohort)}
                 title="Delete Cohort"
-                className="py-2 px-3 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-sm font-bold flex items-center space-x-1.5 transition"
+                className="min-h-[44px] py-2 px-3 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-sm font-bold flex items-center justify-center space-x-1.5 transition"
               >
-                <Trash2 className="w-4 h-4" />
+                <Trash2 className="w-4 h-4 shrink-0" />
                 <span className="hidden sm:inline">Delete</span>
               </button>
               <button
+                type="button"
                 onClick={() => setSelectedCohort(null)}
-                className="p-2 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-lg"
+                aria-label="Close cohort drawer"
+                className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded-xl transition"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -1128,53 +1352,58 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
           </div>
 
           {/* Drawer Tabs */}
-          <div className="flex flex-wrap gap-2 border-b border-slate-100 pb-3">
+          <div className="flex overflow-x-auto sm:flex-wrap gap-2 border-b border-slate-100 pb-3 sdlr-scroll-x">
             <button
+              type="button"
               onClick={() => setDrawerTab('structure')}
-              className={`px-3.5 py-2 rounded-lg text-sm font-bold flex items-center space-x-1.5 ${
-                drawerTab === 'structure' ? 'bg-emerald-700 text-white' : 'bg-slate-100 text-slate-700'
+              className={`shrink-0 min-h-[44px] px-3.5 py-2 rounded-xl text-sm font-bold flex items-center space-x-1.5 whitespace-nowrap transition ${
+                drawerTab === 'structure' ? 'bg-emerald-700 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200/70'
               }`}
             >
-              <FolderKanban className="w-4 h-4" />
+              <FolderKanban className="w-4 h-4 shrink-0" />
               <span>
-                Levels, Classes & Courses ({selectedCohortLevels.length} / {selectedCohortClasses.length})
+                Levels, Classes &amp; Courses ({selectedCohortLevels.length} / {selectedCohortClasses.length})
               </span>
             </button>
             <button
+              type="button"
               onClick={() => setDrawerTab('learners')}
-              className={`px-3.5 py-2 rounded-lg text-sm font-bold flex items-center space-x-1.5 ${
-                drawerTab === 'learners' ? 'bg-emerald-700 text-white' : 'bg-slate-100 text-slate-700'
+              className={`shrink-0 min-h-[44px] px-3.5 py-2 rounded-xl text-sm font-bold flex items-center space-x-1.5 whitespace-nowrap transition ${
+                drawerTab === 'learners' ? 'bg-emerald-700 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200/70'
               }`}
             >
-              <Users className="w-4 h-4" />
+              <Users className="w-4 h-4 shrink-0" />
               <span>Enrolled Learners ({enrolledLearners.length})</span>
             </button>
             <button
+              type="button"
               onClick={() => setDrawerTab('timetable')}
-              className={`px-3.5 py-2 rounded-lg text-sm font-bold flex items-center space-x-1.5 ${
-                drawerTab === 'timetable' ? 'bg-emerald-700 text-white' : 'bg-slate-100 text-slate-700'
+              className={`shrink-0 min-h-[44px] px-3.5 py-2 rounded-xl text-sm font-bold flex items-center space-x-1.5 whitespace-nowrap transition ${
+                drawerTab === 'timetable' ? 'bg-emerald-700 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200/70'
               }`}
             >
-              <CalendarDays className="w-4 h-4" />
-              <span>Weekly Timetable & Topics Taught</span>
+              <CalendarDays className="w-4 h-4 shrink-0" />
+              <span>Weekly Timetable &amp; Topics Taught</span>
             </button>
             <button
+              type="button"
               onClick={() => setDrawerTab('curriculum')}
-              className={`px-3.5 py-2 rounded-lg text-sm font-bold flex items-center space-x-1.5 ${
-                drawerTab === 'curriculum' ? 'bg-emerald-700 text-white' : 'bg-slate-100 text-slate-700'
+              className={`shrink-0 min-h-[44px] px-3.5 py-2 rounded-xl text-sm font-bold flex items-center space-x-1.5 whitespace-nowrap transition ${
+                drawerTab === 'curriculum' ? 'bg-emerald-700 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200/70'
               }`}
             >
-              <BookOpen className="w-4 h-4" />
+              <BookOpen className="w-4 h-4 shrink-0" />
               <span>Curriculum Snapshot</span>
             </button>
             <button
+              type="button"
               onClick={() => setDrawerTab('analytics')}
-              className={`px-3.5 py-2 rounded-lg text-sm font-bold flex items-center space-x-1.5 ${
-                drawerTab === 'analytics' ? 'bg-emerald-700 text-white' : 'bg-slate-100 text-slate-700'
+              className={`shrink-0 min-h-[44px] px-3.5 py-2 rounded-xl text-sm font-bold flex items-center space-x-1.5 whitespace-nowrap transition ${
+                drawerTab === 'analytics' ? 'bg-emerald-700 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200/70'
               }`}
             >
-              <ClipboardCheck className="w-4 h-4" />
-              <span>Attendance & Summary ({cohortRegisters.length})</span>
+              <ClipboardCheck className="w-4 h-4 shrink-0" />
+              <span>Attendance &amp; Summary ({cohortRegisters.length})</span>
             </button>
           </div>
 
@@ -1184,8 +1413,8 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-50 border border-slate-200 rounded-xl p-4">
                 <div>
                   <h4 className="text-base font-extrabold text-slate-900 flex items-center space-x-1.5">
-                    <Layers className="w-4 h-4 text-emerald-700" />
-                    <span>Cohort Levels & Classes Hierarchy</span>
+                    <Layers className="w-4 h-4 text-emerald-700 shrink-0" />
+                    <span>Cohort Levels &amp; Classes Hierarchy</span>
                   </h4>
                   <p className="text-sm text-slate-500 mt-0.5">
                     Create a training Level (e.g., <strong>August Holiday Bootcamp Training</strong>), then add Classes (e.g., <strong>Lower Primary, Upper Primary, Junior School, Senior School</strong>) with their own Courses Offered and Timetable.
@@ -1194,26 +1423,26 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                 <button
                   type="button"
                   onClick={handleOpenCreateLevel}
-                  className="py-2 px-4 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm flex items-center space-x-1.5 shadow-xs shrink-0 transition"
+                  className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 shadow-xs shrink-0 transition"
                 >
-                  <Plus className="w-4 h-4" />
+                  <Plus className="w-4 h-4 shrink-0" />
                   <span>Create Level</span>
                 </button>
               </div>
 
               {selectedCohortLevels.length === 0 ? (
-                <div className="p-8 text-center bg-slate-50 border border-dashed border-slate-300 rounded-2xl space-y-3">
+                <div className="p-6 sm:p-8 text-center bg-slate-50 border border-dashed border-slate-300 rounded-2xl space-y-3">
                   <Layers className="w-10 h-10 text-slate-300 mx-auto" />
                   <h4 className="text-base font-extrabold text-slate-800">
                     No Levels Created Inside {selectedCohort.name} Yet
                   </h4>
                   <p className="text-sm text-slate-500 max-w-md mx-auto">
-                    Start by creating a Level such as "August Holiday Bootcamp Training", then create classes like Lower Primary, Upper Primary, Junior School, or Senior School.
+                    Start by creating a Level such as &ldquo;August Holiday Bootcamp Training&rdquo;, then create classes like Lower Primary, Upper Primary, Junior School, or Senior School.
                   </p>
                   <button
                     type="button"
                     onClick={handleOpenCreateLevel}
-                    className="py-2 px-4 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm inline-flex items-center space-x-1.5"
+                    className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm inline-flex items-center justify-center space-x-1.5 transition"
                   >
                     <Plus className="w-4 h-4" />
                     <span>Create First Level</span>
@@ -1230,21 +1459,21 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                       >
                         {/* Level Header */}
                         <div className="bg-slate-50 border-b border-slate-200 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                          <div>
+                          <div className="min-w-0">
                             <div className="flex flex-wrap items-center gap-2">
                               {lvl.code && (
                                 <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 font-mono font-black text-xs uppercase">
                                   {lvl.code}
                                 </span>
                               )}
-                              <h5 className="text-base font-black text-slate-900">{lvl.name}</h5>
+                              <h5 className="text-base font-black text-slate-900 break-words">{lvl.name}</h5>
                               {lvl.termOrSeason && (
                                 <span className="px-2.5 py-0.5 rounded-full bg-blue-100 text-blue-800 text-xs font-bold">
                                   {lvl.termOrSeason}
                                 </span>
                               )}
                               {lvl.startDate && lvl.endDate && (
-                                <span className="text-xs text-slate-500 font-medium">
+                                <span className="text-xs text-slate-500 font-medium tabular-nums-sdlr">
                                   {lvl.startDate} to {lvl.endDate}
                                 </span>
                               )}
@@ -1254,28 +1483,30 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                             )}
                           </div>
 
-                          <div className="flex flex-wrap items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                             <button
                               type="button"
                               onClick={() => handleOpenCreateClass(lvl)}
-                              className="py-1.5 px-3 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-sm font-bold flex items-center space-x-1 transition"
+                              className="min-h-[44px] py-2 px-3.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-sm font-bold flex items-center space-x-1 transition"
                             >
-                              <Plus className="w-4 h-4" />
+                              <Plus className="w-4 h-4 shrink-0" />
                               <span>Add Class</span>
                             </button>
                             <button
                               type="button"
                               onClick={() => handleOpenEditLevel(lvl)}
-                              className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-200/60 rounded-lg"
+                              className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center text-slate-600 hover:text-slate-900 hover:bg-slate-200/60 rounded-lg transition"
                               title="Edit Level"
+                              aria-label="Edit Level"
                             >
                               <Edit2 className="w-4 h-4" />
                             </button>
                             <button
                               type="button"
                               onClick={() => setConfirmDeleteLevel(lvl)}
-                              className="p-1.5 text-slate-400 hover:text-rose-700 hover:bg-rose-50 rounded-lg"
+                              className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center text-slate-400 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition"
                               title="Delete Level"
+                              aria-label="Delete Level"
                             >
                               <Trash2 className="w-4 h-4" />
                             </button>
@@ -1283,7 +1514,7 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                         </div>
 
                         {/* Quick-Add Presets Bar */}
-                        <div className="px-4 py-2.5 bg-emerald-50/40 border-b border-slate-100 flex flex-wrap items-center gap-1.5 text-xs">
+                        <div className="px-4 py-2.5 bg-emerald-50/40 border-b border-slate-100 flex flex-wrap items-center gap-2 text-xs">
                           <span className="font-bold text-slate-600 mr-1">Quick-Add Class:</span>
                           {CLASS_LEVEL_PRESETS.map((preset) => {
                             const exists = lvlClasses.some(
@@ -1295,13 +1526,13 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                                 type="button"
                                 onClick={() => handleQuickCreatePresetClass(lvl, preset)}
                                 disabled={exists}
-                                className={`px-2.5 py-1 rounded-lg font-bold border transition flex items-center space-x-1 ${
+                                className={`min-h-[38px] px-2.5 py-1.5 rounded-lg font-bold border transition flex items-center space-x-1 ${
                                   exists
                                     ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-default'
                                     : 'bg-white hover:bg-emerald-100 text-emerald-900 border-emerald-200'
                                 }`}
                               >
-                                <Plus className="w-3.5 h-3.5" />
+                                <Plus className="w-3.5 h-3.5 shrink-0" />
                                 <span>{preset.name}</span>
                               </button>
                             );
@@ -1312,7 +1543,7 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                         <div className="p-4">
                           {lvlClasses.length === 0 ? (
                             <p className="text-sm text-slate-500 text-center py-4">
-                              No classes in this level yet. Use a quick-add button above or click "Add Class".
+                              No classes in this level yet. Use a quick-add button above or click &ldquo;Add Class&rdquo;.
                             </p>
                           ) : (
                             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
@@ -1348,8 +1579,9 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                                               e.stopPropagation();
                                               handleOpenEditClass(cls, lvl);
                                             }}
-                                            className="p-1 text-slate-500 hover:text-slate-900 rounded"
+                                            className="min-w-[36px] min-h-[36px] inline-flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg"
                                             title="Edit Class & Courses"
+                                            aria-label="Edit Class & Courses"
                                           >
                                             <Edit2 className="w-3.5 h-3.5" />
                                           </button>
@@ -1359,8 +1591,9 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                                               e.stopPropagation();
                                               setConfirmDeleteClass(cls);
                                             }}
-                                            className="p-1 text-slate-400 hover:text-rose-700 rounded"
+                                            className="min-w-[36px] min-h-[36px] inline-flex items-center justify-center text-slate-400 hover:text-rose-700 hover:bg-rose-50 rounded-lg"
                                             title="Delete Class"
+                                            aria-label="Delete Class"
                                           >
                                             <Trash2 className="w-3.5 h-3.5" />
                                           </button>
@@ -1376,7 +1609,7 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                                       )}
                                     </div>
 
-                                    <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs font-bold">
+                                    <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs font-bold tabular-nums-sdlr">
                                       <span className="text-emerald-800">
                                         {cls.coursesOffered?.length || 0} Courses
                                       </span>
@@ -1400,11 +1633,11 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
               {selectedClass && (
                 <div className="border-2 border-emerald-200 rounded-2xl bg-white shadow-sm overflow-hidden">
                   <div className="bg-gradient-to-r from-emerald-800 to-teal-800 p-4 sm:p-5 text-white flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div>
-                      <span className="text-xs font-black uppercase tracking-wider bg-white/15 px-2.5 py-0.5 rounded-full">
+                    <div className="min-w-0">
+                      <span className="text-xs font-black uppercase tracking-wider bg-white/15 px-2.5 py-0.5 rounded-full inline-block">
                         {selectedClassLevel?.name || selectedClass.levelName} • {selectedClass.code}
                       </span>
-                      <h4 className="text-lg font-black mt-1">
+                      <h4 className="text-lg font-black mt-1 break-words">
                         {selectedClass.name} Workspace
                       </h4>
                       <p className="text-sm text-emerald-100">
@@ -1413,64 +1646,64 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                         {selectedClass.coursesOffered?.length || 0} Courses Offered
                       </p>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto shrink-0">
                       {selectedClassLevel && (
                         <button
                           type="button"
                           onClick={() => handleOpenEditClass(selectedClass, selectedClassLevel)}
-                          className="py-1.5 px-3 bg-white text-emerald-950 font-bold rounded-xl text-sm flex items-center space-x-1.5 hover:bg-emerald-50"
+                          className="flex-1 sm:flex-none min-h-[44px] py-2 px-3 bg-white text-emerald-950 font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 hover:bg-emerald-50 transition"
                         >
-                          <Edit2 className="w-4 h-4" />
-                          <span>Edit Class & Courses</span>
+                          <Edit2 className="w-4 h-4 shrink-0" />
+                          <span>Edit Class &amp; Courses</span>
                         </button>
                       )}
                       <button
                         type="button"
                         onClick={() => openEnrollLearnerModal(selectedClass)}
-                        className="py-1.5 px-3 bg-amber-400 hover:bg-amber-300 text-slate-950 font-black rounded-xl text-sm flex items-center space-x-1.5"
+                        className="flex-1 sm:flex-none min-h-[44px] py-2 px-3 bg-amber-400 hover:bg-amber-300 text-slate-950 font-black rounded-xl text-sm flex items-center justify-center space-x-1.5 transition"
                       >
-                        <UserPlus className="w-4 h-4" />
+                        <UserPlus className="w-4 h-4 shrink-0" />
                         <span>Enroll Student Here</span>
                       </button>
                     </div>
                   </div>
 
                   {/* Class Workspace Sub-Tabs */}
-                  <div className="bg-slate-50 px-4 py-2.5 border-b border-slate-200 flex flex-wrap gap-2">
+                  <div className="bg-slate-50 px-4 py-2.5 border-b border-slate-200 flex overflow-x-auto sm:flex-wrap gap-2 sdlr-scroll-x">
                     <button
                       type="button"
                       onClick={() => setClassSubTab('courses')}
-                      className={`px-3.5 py-2 rounded-lg text-sm font-bold flex items-center space-x-1.5 ${
+                      className={`shrink-0 min-h-[44px] px-3.5 py-2 rounded-xl text-sm font-bold flex items-center space-x-1.5 whitespace-nowrap transition ${
                         classSubTab === 'courses'
                           ? 'bg-slate-900 text-white'
-                          : 'bg-white text-slate-700 border border-slate-200'
+                          : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
                       }`}
                     >
-                      <BookOpen className="w-4 h-4" />
+                      <BookOpen className="w-4 h-4 shrink-0" />
                       <span>Courses Offered ({selectedClass.coursesOffered?.length || 0})</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => setClassSubTab('timetable')}
-                      className={`px-3.5 py-2 rounded-lg text-sm font-bold flex items-center space-x-1.5 ${
+                      className={`shrink-0 min-h-[44px] px-3.5 py-2 rounded-xl text-sm font-bold flex items-center space-x-1.5 whitespace-nowrap transition ${
                         classSubTab === 'timetable'
                           ? 'bg-slate-900 text-white'
-                          : 'bg-white text-slate-700 border border-slate-200'
+                          : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
                       }`}
                     >
-                      <CalendarDays className="w-4 h-4" />
-                      <span>Class Timetable & What Is Taught</span>
+                      <CalendarDays className="w-4 h-4 shrink-0" />
+                      <span>Class Timetable &amp; What Is Taught</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => setClassSubTab('students')}
-                      className={`px-3.5 py-2 rounded-lg text-sm font-bold flex items-center space-x-1.5 ${
+                      className={`shrink-0 min-h-[44px] px-3.5 py-2 rounded-xl text-sm font-bold flex items-center space-x-1.5 whitespace-nowrap transition ${
                         classSubTab === 'students'
                           ? 'bg-slate-900 text-white'
-                          : 'bg-white text-slate-700 border border-slate-200'
+                          : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
                       }`}
                     >
-                      <GraduationCap className="w-4 h-4" />
+                      <GraduationCap className="w-4 h-4 shrink-0" />
                       <span>
                         Class Students (
                         {
@@ -1485,7 +1718,7 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                     </button>
                   </div>
 
-                  <div className="p-5">
+                  <div className="p-4 sm:p-5">
                     {classSubTab === 'courses' && (
                       <div className="space-y-4">
                         {isUpperJuniorSeniorTrack(selectedClass, selectedCohort) &&
@@ -1504,7 +1737,7 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                                 type="button"
                                 disabled={applyingOfficialTrack}
                                 onClick={() => handleApplyOfficialTrackToClass(selectedClass)}
-                                className="py-2 px-4 bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white rounded-xl text-sm font-bold shrink-0 transition"
+                                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white rounded-xl text-sm font-bold shrink-0 transition"
                               >
                                 {applyingOfficialTrack ? 'Applying...' : 'Apply 6-Week Curriculum & Timetable'}
                               </button>
@@ -1518,7 +1751,7 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                               <button
                                 type="button"
                                 onClick={() => handleOpenEditClass(selectedClass, selectedClassLevel)}
-                                className="py-2 px-4 bg-emerald-700 text-white rounded-lg text-sm font-bold"
+                                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-emerald-700 text-white rounded-xl text-sm font-bold"
                               >
                                 Add Courses Offered
                               </button>
@@ -1537,7 +1770,7 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                                   </span>
                                   {course.hoursPerWeek && (
                                     <span className="text-xs font-semibold text-slate-500 flex items-center space-x-1">
-                                      <Clock className="w-3.5 h-3.5" />
+                                      <Clock className="w-3.5 h-3.5 shrink-0" />
                                       <span>{course.hoursPerWeek}</span>
                                     </span>
                                   )}
@@ -1571,7 +1804,7 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                                   className="p-3 rounded-xl border border-slate-200 bg-white text-sm"
                                 >
                                   <strong className="text-slate-900">{la.title}</strong>
-                                  <p className="text-xs text-slate-500 mt-0.5">
+                                  <p className="text-xs text-slate-500 mt-0.5 tabular-nums-sdlr">
                                     {la.modules.length} module(s) •{' '}
                                     {la.modules.reduce((acc, m) => acc + m.topics.length, 0)} topic(s)
                                   </p>
@@ -1605,48 +1838,80 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                           (l.assignedClassIds || []).includes(selectedClass.id)
                       );
                       return classStudents.length === 0 ? (
-                        <div className="p-8 text-center bg-slate-50 rounded-xl text-sm text-slate-500 space-y-2">
+                        <div className="p-6 sm:p-8 text-center bg-slate-50 rounded-xl text-sm text-slate-500 space-y-3">
                           <p>No students enrolled in {selectedClass.name} yet.</p>
                           <button
                             type="button"
                             onClick={() => openEnrollLearnerModal(selectedClass)}
-                            className="py-2 px-4 bg-blue-700 text-white rounded-xl text-sm font-bold inline-flex items-center space-x-1.5"
+                            className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-blue-700 hover:bg-blue-800 text-white rounded-xl text-sm font-bold inline-flex items-center justify-center space-x-1.5 transition"
                           >
                             <UserPlus className="w-4 h-4" />
                             <span>Enroll Student into {selectedClass.name}</span>
                           </button>
                         </div>
                       ) : (
-                        <div className="overflow-x-auto border border-slate-200 rounded-xl">
-                          <table className="w-full text-left text-sm">
-                            <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 text-xs uppercase tracking-wider font-bold">
-                              <tr>
-                                <th className="py-3 px-4">#</th>
-                                <th className="py-3 px-4">Student Name</th>
-                                <th className="py-3 px-4">Digital ID</th>
-                                <th className="py-3 px-4">Grade</th>
-                                <th className="py-3 px-4">Courses & Timetable</th>
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y divide-slate-100">
-                              {classStudents.map((lr, idx) => (
-                                <tr key={lr.id} className="hover:bg-slate-50/70">
-                                  <td className="py-3 px-4 text-slate-400">{idx + 1}</td>
-                                  <td className="py-3 px-4 font-bold text-slate-900">{lr.fullName}</td>
-                                  <td className="py-3 px-4 font-mono text-blue-700">
-                                    {lr.digitalId || lr.learnerId}
-                                  </td>
-                                  <td className="py-3 px-4">{lr.grade || selectedClass.gradeBand || '—'}</td>
-                                  <td className="py-3 px-4">
-                                    <span className="px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold text-xs">
-                                      {selectedClass.coursesOffered?.length || 0} Courses • Class Timetable Active
+                        <>
+                          {/* Mobile Class Students Cards */}
+                          <div className="md:hidden divide-y divide-slate-200 border border-slate-200 rounded-xl overflow-hidden">
+                            {classStudents.map((lr, idx) => (
+                              <div key={lr.id} className="p-3.5 bg-white space-y-1.5">
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <span className="text-xs font-bold text-slate-400 mr-1.5 tabular-nums-sdlr">
+                                      #{idx + 1}
                                     </span>
-                                  </td>
+                                    <strong className="text-slate-900 text-sm break-words">
+                                      {lr.fullName}
+                                    </strong>
+                                  </div>
+                                  <span className="text-xs font-semibold text-slate-600 shrink-0">
+                                    {lr.grade || selectedClass.gradeBand || '—'}
+                                  </span>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-mono text-xs text-blue-700 bg-blue-50 px-2 py-0.5 rounded border border-blue-200 break-all">
+                                    {lr.digitalId || lr.learnerId}
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold text-xs">
+                                    {selectedClass.coursesOffered?.length || 0} Courses • Timetable Active
+                                  </span>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+
+                          {/* Desktop Class Students Table */}
+                          <div className="hidden md:block sdlr-scroll-x border border-slate-200 rounded-xl">
+                            <table className="w-full min-w-[620px] text-left text-sm">
+                              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 text-xs uppercase tracking-wider font-bold">
+                                <tr>
+                                  <th className="py-3 px-4">#</th>
+                                  <th className="py-3 px-4">Student Name</th>
+                                  <th className="py-3 px-4">Digital ID</th>
+                                  <th className="py-3 px-4">Grade</th>
+                                  <th className="py-3 px-4">Courses &amp; Timetable</th>
                                 </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
+                              </thead>
+                              <tbody className="divide-y divide-slate-100">
+                                {classStudents.map((lr, idx) => (
+                                  <tr key={lr.id} className="hover:bg-slate-50/70">
+                                    <td className="py-3 px-4 text-slate-400">{idx + 1}</td>
+                                    <td className="py-3 px-4 font-bold text-slate-900">{lr.fullName}</td>
+                                    <td className="py-3 px-4 font-mono text-blue-700">
+                                      {lr.digitalId || lr.learnerId}
+                                    </td>
+                                    <td className="py-3 px-4">{lr.grade || selectedClass.gradeBand || '—'}</td>
+                                    <td className="py-3 px-4">
+                                      <span className="px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold text-xs">
+                                        {selectedClass.coursesOffered?.length || 0} Courses • Class Timetable Active
+                                      </span>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </>
                       );
                     })()}
                   </div>
@@ -1660,60 +1925,122 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
             <div className="space-y-3">
               {enrolledLearners.length === 0 ? (
                 <div className="p-8 text-center text-sm text-slate-500 bg-slate-50 rounded-xl">
-                  No learners enrolled in this cohort yet. Click "Enroll Learner" or import learners via Learner Management.
+                  No learners enrolled in this cohort yet. Click &ldquo;Enroll Learner&rdquo; or import learners via Learner Management.
                 </div>
               ) : (
-                <div className="overflow-x-auto border border-slate-200 rounded-xl">
-                  <table className="w-full text-left text-sm">
-                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 text-xs uppercase tracking-wider font-bold">
-                      <tr>
-                        <th className="py-3 px-4">#</th>
-                        <th className="py-3 px-4">Learner Name</th>
-                        <th className="py-3 px-4">Digital ID</th>
-                        <th className="py-3 px-4">Level & Class</th>
-                        <th className="py-3 px-4">Guardian Contact</th>
-                        <th className="py-3 px-4 text-right">Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {enrolledLearners.map((lr, idx) => (
-                        <tr key={lr.id} className="hover:bg-slate-50/80">
-                          <td className="py-3 px-4 text-slate-400">{idx + 1}</td>
-                          <td className="py-3 px-4 font-bold text-slate-900">{lr.fullName}</td>
-                          <td className="py-3 px-4 text-blue-700 font-mono text-xs">{lr.digitalId || lr.learnerId}</td>
-                          <td className="py-3 px-4">
-                            {lr.className ? (
-                              <span className="px-2.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold text-xs">
-                                {lr.levelName ? `${lr.levelName} → ` : ''}
-                                {lr.className}
-                              </span>
-                            ) : (
-                              <span className="text-slate-400 text-xs">General Cohort</span>
-                            )}
-                          </td>
-                          <td className="py-3 px-4 text-slate-500">{lr.guardianContact || '—'}</td>
-                          <td className="py-3 px-4 text-right whitespace-nowrap space-x-1">
-                            <button
-                              onClick={() => generateBootcampCertificatePDF(lr, selectedCohort)}
-                              className="py-1.5 px-2.5 text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md transition inline-flex items-center space-x-1 text-xs font-semibold"
-                              title="Download Bootcamp Completion Certificate (PDF)"
-                            >
-                              <Award className="w-3.5 h-3.5 text-emerald-700" />
-                              <span>Certificate</span>
-                            </button>
-                            <button
-                              onClick={() => setConfirmRemoveLearner(lr)}
-                              className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-md transition inline-flex align-middle"
-                              title="Remove from cohort"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </td>
+                <>
+                  {/* Mobile Enrolled Learners Cards */}
+                  <div className="md:hidden divide-y divide-slate-200 border border-slate-200 rounded-xl overflow-hidden">
+                    {enrolledLearners.map((lr, idx) => (
+                      <div key={lr.id} className="p-4 bg-white space-y-2.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <span className="text-xs font-bold text-slate-400 mr-1.5 tabular-nums-sdlr">
+                              #{idx + 1}
+                            </span>
+                            <strong className="text-slate-900 text-base break-words">
+                              {lr.fullName}
+                            </strong>
+                          </div>
+                          <span className="font-mono text-xs text-blue-700 bg-blue-50 px-2 py-0.5 rounded border border-blue-200 break-all shrink-0">
+                            {lr.digitalId || lr.learnerId}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          {lr.className ? (
+                            <span className="px-2.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold">
+                              {lr.levelName ? `${lr.levelName} → ` : ''}
+                              {lr.className}
+                            </span>
+                          ) : (
+                            <span className="px-2.5 py-0.5 rounded bg-slate-100 text-slate-600 font-semibold">
+                              General Cohort
+                            </span>
+                          )}
+                          <span className="text-slate-500">
+                            Guardian: <strong className="text-slate-700">{lr.guardianContact || '—'}</strong>
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => generateBootcampCertificatePDF(lr, selectedCohort)}
+                            className="flex-1 min-h-[44px] py-2 px-3 text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-xl transition inline-flex items-center justify-center space-x-1.5 text-xs font-bold"
+                          >
+                            <Award className="w-4 h-4 text-emerald-700 shrink-0" />
+                            <span>Certificate (PDF)</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmRemoveLearner(lr)}
+                            className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center text-slate-500 hover:text-red-700 hover:bg-red-50 border border-slate-200 rounded-xl transition"
+                            title="Remove from cohort"
+                            aria-label={`Remove ${lr.fullName} from cohort`}
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Desktop Enrolled Learners Table */}
+                  <div className="hidden md:block sdlr-scroll-x border border-slate-200 rounded-xl">
+                    <table className="w-full min-w-[700px] text-left text-sm">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 text-xs uppercase tracking-wider font-bold">
+                        <tr>
+                          <th className="py-3 px-4">#</th>
+                          <th className="py-3 px-4">Learner Name</th>
+                          <th className="py-3 px-4">Digital ID</th>
+                          <th className="py-3 px-4">Level &amp; Class</th>
+                          <th className="py-3 px-4">Guardian Contact</th>
+                          <th className="py-3 px-4 text-right">Actions</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {enrolledLearners.map((lr, idx) => (
+                          <tr key={lr.id} className="hover:bg-slate-50/80">
+                            <td className="py-3 px-4 text-slate-400">{idx + 1}</td>
+                            <td className="py-3 px-4 font-bold text-slate-900">{lr.fullName}</td>
+                            <td className="py-3 px-4 text-blue-700 font-mono text-xs">{lr.digitalId || lr.learnerId}</td>
+                            <td className="py-3 px-4">
+                              {lr.className ? (
+                                <span className="px-2.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold text-xs">
+                                  {lr.levelName ? `${lr.levelName} → ` : ''}
+                                  {lr.className}
+                                </span>
+                              ) : (
+                                <span className="text-slate-400 text-xs">General Cohort</span>
+                              )}
+                            </td>
+                            <td className="py-3 px-4 text-slate-500">{lr.guardianContact || '—'}</td>
+                            <td className="py-3 px-4 text-right whitespace-nowrap space-x-1">
+                              <button
+                                type="button"
+                                onClick={() => generateBootcampCertificatePDF(lr, selectedCohort)}
+                                className="py-1.5 px-2.5 text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md transition inline-flex items-center space-x-1 text-xs font-semibold"
+                                title="Download Bootcamp Completion Certificate (PDF)"
+                              >
+                                <Award className="w-3.5 h-3.5 text-emerald-700" />
+                                <span>Certificate</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmRemoveLearner(lr)}
+                                className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-md transition inline-flex align-middle"
+                                title="Remove from cohort"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
               )}
             </div>
           )}
@@ -1773,26 +2100,26 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
 
           {/* TAB 4: ANALYTICS */}
           {drawerTab === 'analytics' && (
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
+            <div className="grid grid-cols-1 xs:grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
               <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200">
                 <span className="text-slate-500 block font-semibold">Total Submissions</span>
-                <span className="text-2xl font-black text-slate-900">{cohortRegisters.length}</span>
+                <span className="text-2xl font-black text-slate-900 tabular-nums-sdlr">{cohortRegisters.length}</span>
               </div>
               <div className="bg-emerald-50 p-3.5 rounded-xl border border-emerald-200">
                 <span className="text-emerald-800 block font-semibold">Present / Late</span>
-                <span className="text-2xl font-black text-emerald-900">
+                <span className="text-2xl font-black text-emerald-900 tabular-nums-sdlr">
                   {cohortRegisters.filter((r) => r.status === 'present' || r.status === 'late').length}
                 </span>
               </div>
               <div className="bg-blue-50 p-3.5 rounded-xl border border-blue-200">
                 <span className="text-blue-800 block font-semibold">Verified Entries</span>
-                <span className="text-2xl font-black text-blue-900">
+                <span className="text-2xl font-black text-blue-900 tabular-nums-sdlr">
                   {cohortRegisters.filter((r) => r.verificationStatus === 'verified').length}
                 </span>
               </div>
               <div className="bg-rose-50 p-3.5 rounded-xl border border-rose-200">
                 <span className="text-rose-800 block font-semibold">Needs Support</span>
-                <span className="text-2xl font-black text-rose-900">
+                <span className="text-2xl font-black text-rose-900 tabular-nums-sdlr">
                   {cohortRegisters.filter((r) => r.understandingLevel === 'needs_support').length}
                 </span>
               </div>
@@ -1802,766 +2129,758 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
       )}
 
       {/* CREATE / EDIT COHORT MODAL */}
-      {showCreateModal && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-lg w-full shadow-2xl border border-slate-200 overflow-hidden">
-            <div className="bg-gradient-to-r from-emerald-800 to-teal-800 p-5 text-white flex justify-between items-center">
-              <div>
-                <h3 className="font-extrabold text-base tracking-tight">
-                  {editingCohort ? 'Edit Cohort' : 'Create New Cohort'}
-                </h3>
-                <p className="text-emerald-100 text-sm">
-                  Sangurur Comprehensive School Academic Cohorts
-                </p>
+      <ResponsiveModal
+        open={showCreateModal}
+        onClose={() => setShowCreateModal(false)}
+        title={editingCohort ? 'Edit Cohort' : 'Create New Cohort'}
+        subtitle="Sangurur Comprehensive School Academic Cohorts"
+        headerVariant="emerald"
+        maxWidthClass="max-w-lg"
+        closeDisabled={submitting}
+      >
+        <form onSubmit={handleSaveCohort} className="p-4 sm:p-6 space-y-4">
+          {modalError && (
+            <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-sm text-rose-800">
+              {modalError}
+            </div>
+          )}
+
+          {!editingCohort && (
+            <div>
+              <span className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1.5">
+                Quick Holiday Session Presets:
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                {HOLIDAY_COHORT_PRESETS.map((preset) => (
+                  <button
+                    key={preset.key}
+                    type="button"
+                    onClick={() => applyHolidayPresetToCreateForm(preset)}
+                    className="min-h-[36px] px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-900 text-xs font-bold transition cursor-pointer"
+                  >
+                    {preset.label} ({preset.code})
+                  </button>
+                ))}
               </div>
-              <button
-                onClick={() => setShowCreateModal(false)}
-                className="text-white/70 hover:text-white"
-              >
-                <X className="w-5 h-5" />
-              </button>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-sm font-bold text-slate-700 mb-1">
+                Cohort Name
+              </label>
+              <input
+                type="text"
+                required
+                placeholder="e.g. Nov/Dec Computing Boot Camp"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
+              />
             </div>
 
-            <form onSubmit={handleSaveCohort} className="p-6 space-y-4 max-h-[80vh] overflow-y-auto">
-              {modalError && (
-                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-sm text-rose-800">
-                  {modalError}
-                </div>
-              )}
+            <div>
+              <label className="block text-sm font-bold text-slate-700 mb-1">
+                Unique Cohort Code
+              </label>
+              <input
+                type="text"
+                required
+                placeholder="e.g. COHORT-2026-A"
+                value={code}
+                onChange={(e) => setCode(e.target.value.toUpperCase())}
+                className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-mono uppercase focus:ring-2 focus:ring-emerald-600 outline-none"
+              />
+            </div>
+          </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div className="col-span-2 sm:col-span-1">
-                  <label className="block text-sm font-bold text-slate-700 mb-1">
-                    Cohort Name
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="e.g. Nov/Dec Computing Boot Camp"
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
-                  />
-                </div>
+          <div>
+            <label className="block text-sm font-bold text-slate-700 mb-1">
+              Programme / Department
+            </label>
+            <input
+              type="text"
+              required
+              placeholder="e.g. Junior Secondary CBC, STEM Club"
+              value={programme}
+              onChange={(e) => setProgramme(e.target.value)}
+              className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
+            />
+          </div>
 
-                <div className="col-span-2 sm:col-span-1">
-                  <label className="block text-sm font-bold text-slate-700 mb-1">
-                    Unique Cohort Code
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="e.g. COHORT-2026-A"
-                    value={code}
-                    onChange={(e) => setCode(e.target.value.toUpperCase())}
-                    className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-mono uppercase focus:ring-2 focus:ring-emerald-600 outline-none"
-                  />
-                </div>
-              </div>
+          {isAdmin && teachers.length > 0 && (
+            <div>
+              <label className="block text-sm font-bold text-slate-700 mb-1">
+                Assigned Teacher
+              </label>
+              <select
+                value={assignedTeacherId}
+                onChange={(e) => setAssignedTeacherId(e.target.value)}
+                className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
+              >
+                {teachers.map((t) => (
+                  <option key={t.uid} value={t.uid}>
+                    {t.fullName} ({t.email})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
+          <div>
+            <label className="block text-sm font-bold text-slate-700 mb-1">
+              Description
+            </label>
+            <textarea
+              rows={2}
+              placeholder="Short description of this learning class..."
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-sm font-bold text-slate-700 mb-1">
+                Learning Level
+              </label>
+              <input
+                type="text"
+                placeholder="e.g. Grade 7"
+                value={learningLevel}
+                onChange={(e) => setLearningLevel(e.target.value)}
+                className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-bold text-slate-700 mb-1">
+                Age Bracket *
+              </label>
+              <input
+                type="text"
+                required
+                list="cohort-age-brackets"
+                placeholder="e.g. 13–15 Years (Junior School)"
+                value={ageBracket}
+                onChange={(e) => setAgeBracket(e.target.value)}
+                className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
+              />
+              <datalist id="cohort-age-brackets">
+                {AGE_BRACKET_OPTIONS.map((opt) => (
+                  <option key={opt} value={opt} />
+                ))}
+              </datalist>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-sm font-bold text-slate-700 mb-1">
+                Start Date
+              </label>
+              <input
+                type="date"
+                required
+                value={startDate}
+                onChange={(e) => setStartDate(e.target.value)}
+                className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-bold text-slate-700 mb-1">
+                End Date
+              </label>
+              <input
+                type="date"
+                required
+                value={endDate}
+                onChange={(e) => setEndDate(e.target.value)}
+                className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-sm font-bold text-slate-700 mb-1">
+              Assign Curriculum (Versioned Snapshot)
+            </label>
+            <select
+              value={selectedCurriculumId}
+              onChange={(e) => setSelectedCurriculumId(e.target.value)}
+              className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
+            >
+              <option value="">Select a curriculum template...</option>
+              {curricula.map((curr) => (
+                <option key={curr.id} value={curr.id}>
+                  {curr.title} ({curr.category} • {curr.level})
+                </option>
+              ))}
+            </select>
+            <p className="text-xs text-slate-500 mt-1 italic">
+              * An immutable versioned snapshot is bound to this cohort so later edits won&apos;t alter past records.
+            </p>
+          </div>
+
+          <div className="pt-3 flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setShowCreateModal(false)}
+              className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 text-slate-600 hover:bg-slate-100 rounded-xl text-sm font-semibold transition"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submitting}
+              className="w-full sm:w-auto min-h-[44px] py-2.5 px-5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm shadow-md transition"
+            >
+              {submitting ? 'Saving...' : editingCohort ? 'Update Cohort' : 'Create Cohort'}
+            </button>
+          </div>
+        </form>
+      </ResponsiveModal>
+
+      {/* ENROLL LEARNER MODAL (Cohort -> Level -> Class) */}
+      <ResponsiveModal
+        open={Boolean(showAddLearnerModal && selectedCohort)}
+        onClose={() => setShowAddLearnerModal(false)}
+        title={selectedCohort ? `Enroll Learner into ${selectedCohort.name}` : 'Enroll Learner'}
+        headerVariant="blue"
+        maxWidthClass="max-w-md"
+      >
+        {selectedCohort && (
+          <div className="p-4 sm:p-6 space-y-4">
+            {selectedCohortClasses.length > 0 && (
               <div>
                 <label className="block text-sm font-bold text-slate-700 mb-1">
-                  Programme / Department
+                  Assign Level &amp; Class (Includes Full Courses &amp; Timetable):
+                </label>
+                <select
+                  value={enrollTargetClassId}
+                  onChange={(e) => {
+                    setEnrollTargetClassId(e.target.value);
+                    setSelectedLearnerToAdd('');
+                  }}
+                  className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-semibold focus:ring-2 focus:ring-blue-600 outline-none"
+                >
+                  <option value="">General Cohort Enrollment (No Specific Class)</option>
+                  {selectedCohortLevels.map((lvl) => {
+                    const clsList = selectedCohortClasses.filter((c) => c.levelId === lvl.id);
+                    if (clsList.length === 0) return null;
+                    return (
+                      <optgroup key={lvl.id} label={lvl.name}>
+                        {clsList.map((cls) => (
+                          <option key={cls.id} value={cls.id}>
+                            {cls.name} ({cls.coursesOffered?.length || 0} Courses)
+                          </option>
+                        ))}
+                      </optgroup>
+                    );
+                  })}
+                </select>
+              </div>
+            )}
+
+            <div>
+              <label className="block text-sm font-bold text-slate-700 mb-1">
+                Select Registered Learner:
+              </label>
+
+              {learnersEligibleForModal.length === 0 ? (
+                <p className="text-sm text-slate-500 bg-slate-50 p-3 rounded-xl">
+                  All registered learners are already enrolled in this selection.
+                </p>
+              ) : (
+                <select
+                  value={selectedLearnerToAdd}
+                  onChange={(e) => setSelectedLearnerToAdd(e.target.value)}
+                  className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-blue-600 outline-none"
+                >
+                  <option value="">Choose a learner...</option>
+                  {learnersEligibleForModal.map((lr) => (
+                    <option key={lr.id} value={lr.id}>
+                      {lr.fullName} ({lr.learnerId} - {lr.username})
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowAddLearnerModal(false)}
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 text-sm text-slate-600 font-semibold hover:bg-slate-100 rounded-xl transition"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!selectedLearnerToAdd}
+                onClick={handleAddLearner}
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm shadow-xs transition"
+              >
+                Confirm Enrollment
+              </button>
+            </div>
+          </div>
+        )}
+      </ResponsiveModal>
+
+      {/* CREATE / EDIT LEVEL MODAL */}
+      <ResponsiveModal
+        open={Boolean(showLevelModal && selectedCohort)}
+        onClose={() => setShowLevelModal(false)}
+        title={editingLevel ? `Edit Level: ${editingLevel.name}` : 'Create Level Inside Cohort'}
+        subtitle={
+          selectedCohort ? `Cohort: ${selectedCohort.name} (${selectedCohort.code})` : undefined
+        }
+        headerVariant="emerald"
+        maxWidthClass="max-w-lg"
+        closeDisabled={savingLevel}
+      >
+        {selectedCohort && (
+          <form onSubmit={handleSaveLevel} className="p-4 sm:p-6 space-y-4">
+            {levelError && (
+              <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-sm text-rose-800">
+                {levelError}
+              </div>
+            )}
+
+            <div>
+              <span className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1.5">
+                Quick Suggestions:
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                {LEVEL_NAME_SUGGESTIONS.map((sug) => (
+                  <button
+                    key={sug}
+                    type="button"
+                    onClick={() => setLevelName(sug)}
+                    className="min-h-[38px] px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-emerald-100 text-slate-700 hover:text-emerald-900 text-xs font-semibold transition"
+                  >
+                    {sug}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="sm:col-span-2">
+                <label className="block text-sm font-bold text-slate-700 mb-1">
+                  Level Name *
                 </label>
                 <input
                   type="text"
                   required
-                  placeholder="e.g. Junior Secondary CBC, STEM Club"
-                  value={programme}
-                  onChange={(e) => setProgramme(e.target.value)}
-                  className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
+                  placeholder="e.g. August Holiday Bootcamp Training"
+                  value={levelName}
+                  onChange={(e) => setLevelName(e.target.value)}
+                  className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
                 />
               </div>
-
-              {isAdmin && teachers.length > 0 && (
-                <div>
-                  <label className="block text-sm font-bold text-slate-700 mb-1">
-                    Assigned Teacher
-                  </label>
-                  <select
-                    value={assignedTeacherId}
-                    onChange={(e) => setAssignedTeacherId(e.target.value)}
-                    className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
-                  >
-                    {teachers.map((t) => (
-                      <option key={t.uid} value={t.uid}>
-                        {t.fullName} ({t.email})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
               <div>
                 <label className="block text-sm font-bold text-slate-700 mb-1">
-                  Description
-                </label>
-                <textarea
-                  rows={2}
-                  placeholder="Short description of this learning class..."
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                  className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-sm font-bold text-slate-700 mb-1">
-                    Learning Level
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="e.g. Grade 7"
-                    value={learningLevel}
-                    onChange={(e) => setLearningLevel(e.target.value)}
-                    className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-sm font-bold text-slate-700 mb-1">
-                    Age Bracket *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    list="cohort-age-brackets"
-                    placeholder="e.g. 13–15 Years (Junior School)"
-                    value={ageBracket}
-                    onChange={(e) => setAgeBracket(e.target.value)}
-                    className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
-                  />
-                  <datalist id="cohort-age-brackets">
-                    {AGE_BRACKET_OPTIONS.map((opt) => (
-                      <option key={opt} value={opt} />
-                    ))}
-                  </datalist>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-sm font-bold text-slate-700 mb-1">
-                    Start Date
-                  </label>
-                  <input
-                    type="date"
-                    required
-                    value={startDate}
-                    onChange={(e) => setStartDate(e.target.value)}
-                    className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-sm font-bold text-slate-700 mb-1">
-                    End Date
-                  </label>
-                  <input
-                    type="date"
-                    required
-                    value={endDate}
-                    onChange={(e) => setEndDate(e.target.value)}
-                    className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-sm font-bold text-slate-700 mb-1">
-                  Assign Curriculum (Versioned Snapshot)
-                </label>
-                <select
-                  value={selectedCurriculumId}
-                  onChange={(e) => setSelectedCurriculumId(e.target.value)}
-                  className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
-                >
-                  <option value="">Select a curriculum template...</option>
-                  {curricula.map((curr) => (
-                    <option key={curr.id} value={curr.id}>
-                      {curr.title} ({curr.category} • {curr.level})
-                    </option>
-                  ))}
-                </select>
-                <p className="text-xs text-slate-500 mt-1 italic">
-                  * An immutable versioned snapshot is bound to this cohort so later edits won't alter past records.
-                </p>
-              </div>
-
-              <div className="pt-3 flex items-center justify-end space-x-2">
-                <button
-                  type="button"
-                  onClick={() => setShowCreateModal(false)}
-                  className="py-2 px-4 text-slate-600 hover:text-slate-800 text-sm font-semibold"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="py-2.5 px-5 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm shadow-md transition"
-                >
-                  {submitting ? 'Saving...' : editingCohort ? 'Update Cohort' : 'Create Cohort'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* ENROLL LEARNER MODAL (Cohort -> Level -> Class) */}
-      {showAddLearnerModal && selectedCohort && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden">
-            <div className="bg-blue-800 p-4 text-white flex justify-between items-center">
-              <h3 className="font-extrabold text-base">
-                Enroll Learner into {selectedCohort.name}
-              </h3>
-              <button
-                onClick={() => setShowAddLearnerModal(false)}
-                className="text-white/70 hover:text-white"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="p-5 space-y-4">
-              {selectedCohortClasses.length > 0 && (
-                <div>
-                  <label className="block text-sm font-bold text-slate-700 mb-1">
-                    Assign Level & Class (Includes Full Courses & Timetable):
-                  </label>
-                  <select
-                    value={enrollTargetClassId}
-                    onChange={(e) => {
-                      setEnrollTargetClassId(e.target.value);
-                      setSelectedLearnerToAdd('');
-                    }}
-                    className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-semibold focus:ring-2 focus:ring-blue-600 outline-none"
-                  >
-                    <option value="">General Cohort Enrollment (No Specific Class)</option>
-                    {selectedCohortLevels.map((lvl) => {
-                      const clsList = selectedCohortClasses.filter((c) => c.levelId === lvl.id);
-                      if (clsList.length === 0) return null;
-                      return (
-                        <optgroup key={lvl.id} label={lvl.name}>
-                          {clsList.map((cls) => (
-                            <option key={cls.id} value={cls.id}>
-                              {cls.name} ({cls.coursesOffered?.length || 0} Courses)
-                            </option>
-                          ))}
-                        </optgroup>
-                      );
-                    })}
-                  </select>
-                </div>
-              )}
-
-              <div>
-                <label className="block text-sm font-bold text-slate-700 mb-1">
-                  Select Registered Learner:
-                </label>
-
-                {learnersEligibleForModal.length === 0 ? (
-                  <p className="text-sm text-slate-500 bg-slate-50 p-3 rounded-xl">
-                    All registered learners are already enrolled in this selection.
-                  </p>
-                ) : (
-                  <select
-                    value={selectedLearnerToAdd}
-                    onChange={(e) => setSelectedLearnerToAdd(e.target.value)}
-                    className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-blue-600 outline-none"
-                  >
-                    <option value="">Choose a learner...</option>
-                    {learnersEligibleForModal.map((lr) => (
-                      <option key={lr.id} value={lr.id}>
-                        {lr.fullName} ({lr.learnerId} - {lr.username})
-                      </option>
-                    ))}
-                  </select>
-                )}
-              </div>
-
-              <div className="flex justify-end space-x-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowAddLearnerModal(false)}
-                  className="py-2 px-3.5 text-sm text-slate-600 font-semibold"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  disabled={!selectedLearnerToAdd}
-                  onClick={handleAddLearner}
-                  className="py-2 px-4 bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm shadow-xs"
-                >
-                  Confirm Enrollment
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* CREATE / EDIT LEVEL MODAL */}
-      {showLevelModal && selectedCohort && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-lg w-full shadow-2xl border border-slate-200 overflow-hidden">
-            <div className="bg-emerald-800 p-5 text-white flex justify-between items-center">
-              <div>
-                <h3 className="font-extrabold text-base">
-                  {editingLevel ? `Edit Level: ${editingLevel.name}` : 'Create Level Inside Cohort'}
-                </h3>
-                <p className="text-sm text-emerald-100">
-                  Cohort: {selectedCohort.name} ({selectedCohort.code})
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowLevelModal(false)}
-                className="text-white/70 hover:text-white"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <form onSubmit={handleSaveLevel} className="p-6 space-y-4 max-h-[82vh] overflow-y-auto">
-              {levelError && (
-                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-sm text-rose-800">
-                  {levelError}
-                </div>
-              )}
-
-              <div>
-                <span className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1.5">
-                  Quick Suggestions:
-                </span>
-                <div className="flex flex-wrap gap-1.5">
-                  {LEVEL_NAME_SUGGESTIONS.map((sug) => (
-                    <button
-                      key={sug}
-                      type="button"
-                      onClick={() => setLevelName(sug)}
-                      className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-emerald-100 text-slate-700 hover:text-emerald-900 text-xs font-semibold transition"
-                    >
-                      {sug}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="sm:col-span-2">
-                  <label className="block text-sm font-bold text-slate-700 mb-1">
-                    Level Name *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="e.g. August Holiday Bootcamp Training"
-                    value={levelName}
-                    onChange={(e) => setLevelName(e.target.value)}
-                    className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-bold text-slate-700 mb-1">
-                    Level Code
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="AUG-2026"
-                    value={levelCode}
-                    onChange={(e) => setLevelCode(e.target.value.toUpperCase())}
-                    className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-mono uppercase focus:ring-2 focus:ring-emerald-600 outline-none"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-sm font-bold text-slate-700 mb-1">
-                  Term / Bootcamp Season
+                  Level Code
                 </label>
                 <input
                   type="text"
-                  placeholder="e.g. August Holiday 2026"
-                  value={levelTerm}
-                  onChange={(e) => setLevelTerm(e.target.value)}
-                  className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
+                  placeholder="AUG-2026"
+                  value={levelCode}
+                  onChange={(e) => setLevelCode(e.target.value.toUpperCase())}
+                  className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-mono uppercase focus:ring-2 focus:ring-emerald-600 outline-none"
                 />
               </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-sm font-bold text-slate-700 mb-1">Start Date</label>
-                  <input
-                    type="date"
-                    value={levelStartDate}
-                    onChange={(e) => setLevelStartDate(e.target.value)}
-                    className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-600"
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-bold text-slate-700 mb-1">End Date</label>
-                  <input
-                    type="date"
-                    value={levelEndDate}
-                    onChange={(e) => setLevelEndDate(e.target.value)}
-                    className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-600"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-sm font-bold text-slate-700 mb-1">Description</label>
-                <textarea
-                  rows={2}
-                  value={levelDescription}
-                  onChange={(e) => setLevelDescription(e.target.value)}
-                  className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-600"
-                />
-              </div>
-
-              <div className="flex justify-end space-x-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowLevelModal(false)}
-                  className="py-2 px-4 text-sm text-slate-600 font-semibold"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={savingLevel}
-                  className="py-2.5 px-5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm"
-                >
-                  {savingLevel ? 'Saving...' : editingLevel ? 'Update Level' : 'Create Level'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* CREATE / EDIT CLASS & COURSES MODAL */}
-      {showClassModal && selectedCohort && targetLevelForClass && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white rounded-2xl max-w-2xl w-full shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[92vh]">
-            <div className="bg-emerald-800 p-5 text-white flex justify-between items-center shrink-0">
-              <div>
-                <h3 className="font-extrabold text-base">
-                  {editingClass ? `Edit Class: ${editingClass.name}` : 'Create Class & Courses Offered'}
-                </h3>
-                <p className="text-sm text-emerald-100">
-                  {selectedCohort.name} → {targetLevelForClass.name}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowClassModal(false)}
-                className="text-white/70 hover:text-white"
-              >
-                <X className="w-5 h-5" />
-              </button>
             </div>
 
-            <form onSubmit={handleSaveClass} className="p-6 space-y-4 overflow-y-auto flex-1">
-              {classError && (
-                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-sm text-rose-800">
-                  {classError}
-                </div>
-              )}
+            <div>
+              <label className="block text-sm font-bold text-slate-700 mb-1">
+                Term / Bootcamp Season
+              </label>
+              <input
+                type="text"
+                placeholder="e.g. August Holiday 2026"
+                value={levelTerm}
+                onChange={(e) => setLevelTerm(e.target.value)}
+                className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
+              />
+            </div>
 
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <span className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1.5">
-                  Class Tier Presets:
-                </span>
-                <div className="flex flex-wrap gap-1.5">
-                  {CLASS_LEVEL_PRESETS.map((preset) => (
-                    <button
-                      key={preset.key}
-                      type="button"
-                      onClick={() => applyPresetToModal(preset)}
-                      className="px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-900 text-xs font-bold transition"
-                    >
-                      {preset.name} ({preset.gradeBand})
-                    </button>
+                <label className="block text-sm font-bold text-slate-700 mb-1">Start Date</label>
+                <input
+                  type="date"
+                  value={levelStartDate}
+                  onChange={(e) => setLevelStartDate(e.target.value)}
+                  className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-600"
+                />
+              </div>
+              <div>
+                <label className="block text-sm font-bold text-slate-700 mb-1">End Date</label>
+                <input
+                  type="date"
+                  value={levelEndDate}
+                  onChange={(e) => setLevelEndDate(e.target.value)}
+                  className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-600"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-sm font-bold text-slate-700 mb-1">Description</label>
+              <textarea
+                rows={2}
+                value={levelDescription}
+                onChange={(e) => setLevelDescription(e.target.value)}
+                className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-600"
+              />
+            </div>
+
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowLevelModal(false)}
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 text-sm text-slate-600 font-semibold hover:bg-slate-100 rounded-xl transition"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingLevel}
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm transition"
+              >
+                {savingLevel ? 'Saving...' : editingLevel ? 'Update Level' : 'Create Level'}
+              </button>
+            </div>
+          </form>
+        )}
+      </ResponsiveModal>
+
+      {/* CREATE / EDIT CLASS & COURSES MODAL */}
+      <ResponsiveModal
+        open={Boolean(showClassModal && selectedCohort && targetLevelForClass)}
+        onClose={() => setShowClassModal(false)}
+        title={editingClass ? `Edit Class: ${editingClass.name}` : 'Create Class & Courses Offered'}
+        subtitle={
+          selectedCohort && targetLevelForClass
+            ? `${selectedCohort.name} → ${targetLevelForClass.name}`
+            : undefined
+        }
+        headerVariant="emerald"
+        maxWidthClass="max-w-2xl"
+        closeDisabled={savingClass}
+      >
+        {selectedCohort && targetLevelForClass && (
+          <form onSubmit={handleSaveClass} className="p-4 sm:p-6 space-y-4">
+            {classError && (
+              <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-sm text-rose-800">
+                {classError}
+              </div>
+            )}
+
+            <div>
+              <span className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1.5">
+                Class Tier Presets:
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                {CLASS_LEVEL_PRESETS.map((preset) => (
+                  <button
+                    key={preset.key}
+                    type="button"
+                    onClick={() => applyPresetToModal(preset)}
+                    className="min-h-[38px] px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-900 text-xs font-bold transition"
+                  >
+                    {preset.name} ({preset.gradeBand})
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="sm:col-span-2">
+                <label className="block text-sm font-bold text-slate-700 mb-1">
+                  Class Name *
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. Lower Primary, Upper Primary, Junior School, Senior School"
+                  value={className}
+                  onChange={(e) => setClassName(e.target.value)}
+                  className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-semibold outline-none focus:ring-2 focus:ring-emerald-600"
+                />
+              </div>
+              <div>
+                <label className="block text-sm font-bold text-slate-700 mb-1">
+                  Class Code *
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="LP-AUG-01"
+                  value={classCode}
+                  onChange={(e) => setClassCode(e.target.value.toUpperCase())}
+                  className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-mono uppercase outline-none focus:ring-2 focus:ring-emerald-600"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-sm font-bold text-slate-700 mb-1">Grade Band</label>
+                <input
+                  type="text"
+                  placeholder="e.g. Grade 1 – Grade 3"
+                  value={classGradeBand}
+                  onChange={(e) => setClassGradeBand(e.target.value)}
+                  className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-600"
+                />
+              </div>
+              <div>
+                <label className="block text-sm font-bold text-slate-700 mb-1">Age Bracket</label>
+                <input
+                  type="text"
+                  list="cohort-age-brackets"
+                  placeholder="e.g. 6–9 Years"
+                  value={classAgeBracket}
+                  onChange={(e) => setClassAgeBracket(e.target.value)}
+                  className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-600"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-sm font-bold text-slate-700 mb-1">
+                  Curriculum Template
+                </label>
+                <select
+                  value={classCurriculumId}
+                  onChange={(e) => handleSyncCoursesFromCurriculum(e.target.value)}
+                  className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-600"
+                >
+                  <option value="">Select curriculum...</option>
+                  {curricula.map((curr) => (
+                    <option key={curr.id} value={curr.id}>
+                      {curr.title} ({curr.level})
+                    </option>
                   ))}
-                </div>
+                </select>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="sm:col-span-2">
-                  <label className="block text-sm font-bold text-slate-700 mb-1">
-                    Class Name *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="e.g. Lower Primary, Upper Primary, Junior School, Senior School"
-                    value={className}
-                    onChange={(e) => setClassName(e.target.value)}
-                    className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-semibold outline-none focus:ring-2 focus:ring-emerald-600"
-                  />
-                </div>
+              {teachers.length > 0 && (
                 <div>
                   <label className="block text-sm font-bold text-slate-700 mb-1">
-                    Class Code *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="LP-AUG-01"
-                    value={classCode}
-                    onChange={(e) => setClassCode(e.target.value.toUpperCase())}
-                    className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-mono uppercase outline-none focus:ring-2 focus:ring-emerald-600"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-sm font-bold text-slate-700 mb-1">Grade Band</label>
-                  <input
-                    type="text"
-                    placeholder="e.g. Grade 1 – Grade 3"
-                    value={classGradeBand}
-                    onChange={(e) => setClassGradeBand(e.target.value)}
-                    className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-600"
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-bold text-slate-700 mb-1">Age Bracket</label>
-                  <input
-                    type="text"
-                    list="cohort-age-brackets"
-                    placeholder="e.g. 6–9 Years"
-                    value={classAgeBracket}
-                    onChange={(e) => setClassAgeBracket(e.target.value)}
-                    className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-600"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-sm font-bold text-slate-700 mb-1">
-                    Curriculum Template
+                    Class Facilitator / Teacher
                   </label>
                   <select
-                    value={classCurriculumId}
-                    onChange={(e) => handleSyncCoursesFromCurriculum(e.target.value)}
-                    className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-600"
+                    value={classTeacherId}
+                    onChange={(e) => setClassTeacherId(e.target.value)}
+                    className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-600"
                   >
-                    <option value="">Select curriculum...</option>
-                    {curricula.map((curr) => (
-                      <option key={curr.id} value={curr.id}>
-                        {curr.title} ({curr.level})
+                    {teachers.map((t) => (
+                      <option key={t.uid} value={t.uid}>
+                        {t.fullName}
                       </option>
                     ))}
                   </select>
                 </div>
+              )}
+            </div>
 
-                {teachers.length > 0 && (
-                  <div>
-                    <label className="block text-sm font-bold text-slate-700 mb-1">
-                      Class Facilitator / Teacher
-                    </label>
-                    <select
-                      value={classTeacherId}
-                      onChange={(e) => setClassTeacherId(e.target.value)}
-                      className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-600"
-                    >
-                      {teachers.map((t) => (
-                        <option key={t.uid} value={t.uid}>
-                          {t.fullName}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-              </div>
-
-              {/* Courses Offered Builder */}
-              <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-sm font-extrabold text-slate-900 flex items-center space-x-1.5">
-                    <BookOpen className="w-4 h-4 text-emerald-700" />
-                    <span>Courses Offered in This Class ({classCourses.length})</span>
-                  </span>
-                  {classCurriculumId && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const chosen = curricula.find((c) => c.id === classCurriculumId);
-                        if (chosen) setClassCourses(buildDefaultCoursesFromCurriculum(chosen));
-                      }}
-                      className="text-xs font-bold text-blue-700 hover:underline"
-                    >
-                      Load Learning Areas as Courses
-                    </button>
-                  )}
-                </div>
-
-                {classCourses.length > 0 && (
-                  <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
-                    {classCourses.map((crs, idx) => (
-                      <div
-                        key={crs.id}
-                        className="flex items-center justify-between gap-2 bg-white border border-slate-200 rounded-lg px-3 py-2 text-sm"
-                      >
-                        <div className="min-w-0">
-                          <span className="font-mono text-xs font-bold text-emerald-800 bg-emerald-50 px-1.5 py-0.5 rounded mr-1.5">
-                            {crs.code || `CRS-${idx + 1}`}
-                          </span>
-                          <strong className="text-slate-900">{crs.title}</strong>
-                          {crs.hoursPerWeek && (
-                            <span className="text-slate-500 ml-2 text-xs">({crs.hoursPerWeek})</span>
-                          )}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setClassCourses((prev) => prev.filter((_, i) => i !== idx))
-                          }
-                          className="text-rose-600 hover:text-rose-800 p-1"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center pt-1">
-                  <input
-                    type="text"
-                    placeholder="Course Title (e.g. Scratch Coding)"
-                    value={newCourseTitle}
-                    onChange={(e) => setNewCourseTitle(e.target.value)}
-                    className="sm:col-span-5 px-2.5 py-2 bg-white border border-slate-300 rounded-lg text-sm outline-none"
-                  />
-                  <input
-                    type="text"
-                    placeholder="Code (CRS-01)"
-                    value={newCourseCode}
-                    onChange={(e) => setNewCourseCode(e.target.value.toUpperCase())}
-                    className="sm:col-span-2 px-2.5 py-2 bg-white border border-slate-300 rounded-lg text-sm font-mono outline-none"
-                  />
-                  <input
-                    type="text"
-                    placeholder="4 hrs/wk"
-                    value={newCourseHours}
-                    onChange={(e) => setNewCourseHours(e.target.value)}
-                    className="sm:col-span-3 px-2.5 py-2 bg-white border border-slate-300 rounded-lg text-sm outline-none"
-                  />
+            {/* Courses Offered Builder */}
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 sm:p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-sm font-extrabold text-slate-900 flex items-center space-x-1.5">
+                  <BookOpen className="w-4 h-4 text-emerald-700 shrink-0" />
+                  <span>Courses Offered in This Class ({classCourses.length})</span>
+                </span>
+                {classCurriculumId && (
                   <button
                     type="button"
-                    onClick={handleAddCourseToClassList}
-                    disabled={!newCourseTitle.trim()}
-                    className="sm:col-span-2 py-2 px-2.5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white rounded-lg text-sm font-bold"
+                    onClick={() => {
+                      const chosen = curricula.find((c) => c.id === classCurriculumId);
+                      if (chosen) setClassCourses(buildDefaultCoursesFromCurriculum(chosen));
+                    }}
+                    className="min-h-[36px] px-2 inline-flex items-center text-xs font-bold text-blue-700 hover:underline"
                   >
-                    + Add
+                    Load Learning Areas as Courses
                   </button>
-                </div>
+                )}
               </div>
 
-              <div className="flex justify-end space-x-2 pt-2 border-t border-slate-100">
+              {classCourses.length > 0 && (
+                <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                  {classCourses.map((crs, idx) => (
+                    <div
+                      key={crs.id}
+                      className="flex items-center justify-between gap-2 bg-white border border-slate-200 rounded-lg px-3 py-2 text-sm"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-mono text-xs font-bold text-emerald-800 bg-emerald-50 px-1.5 py-0.5 rounded mr-1.5">
+                          {crs.code || `CRS-${idx + 1}`}
+                        </span>
+                        <strong className="text-slate-900 break-words">{crs.title}</strong>
+                        {crs.hoursPerWeek && (
+                          <span className="text-slate-500 ml-2 text-xs">({crs.hoursPerWeek})</span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setClassCourses((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        aria-label={`Remove ${crs.title}`}
+                        className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center text-rose-600 hover:text-rose-800 hover:bg-rose-50 rounded-lg shrink-0 transition"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center pt-1">
+                <input
+                  type="text"
+                  placeholder="Course Title (e.g. Scratch Coding)"
+                  value={newCourseTitle}
+                  onChange={(e) => setNewCourseTitle(e.target.value)}
+                  className="w-full min-h-[44px] sm:col-span-5 px-2.5 py-2 bg-white border border-slate-300 rounded-xl text-sm outline-none"
+                />
+                <input
+                  type="text"
+                  placeholder="Code (CRS-01)"
+                  value={newCourseCode}
+                  onChange={(e) => setNewCourseCode(e.target.value.toUpperCase())}
+                  className="w-full min-h-[44px] sm:col-span-2 px-2.5 py-2 bg-white border border-slate-300 rounded-xl text-sm font-mono outline-none"
+                />
+                <input
+                  type="text"
+                  placeholder="4 hrs/wk"
+                  value={newCourseHours}
+                  onChange={(e) => setNewCourseHours(e.target.value)}
+                  className="w-full min-h-[44px] sm:col-span-3 px-2.5 py-2 bg-white border border-slate-300 rounded-xl text-sm outline-none"
+                />
                 <button
                   type="button"
-                  onClick={() => setShowClassModal(false)}
-                  className="py-2 px-4 text-sm text-slate-600 font-semibold"
+                  onClick={handleAddCourseToClassList}
+                  disabled={!newCourseTitle.trim()}
+                  className="w-full sm:w-auto min-h-[44px] sm:col-span-2 py-2 px-3 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white rounded-xl text-sm font-bold transition"
                 >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={savingClass}
-                  className="py-2.5 px-5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm"
-                >
-                  {savingClass ? 'Saving...' : editingClass ? 'Update Class' : 'Create Class'}
+                  + Add
                 </button>
               </div>
-            </form>
-          </div>
-        </div>
-      )}
+            </div>
+
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setShowClassModal(false)}
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 text-sm text-slate-600 font-semibold hover:bg-slate-100 rounded-xl transition"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingClass}
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm transition"
+              >
+                {savingClass ? 'Saving...' : editingClass ? 'Update Class' : 'Create Class'}
+              </button>
+            </div>
+          </form>
+        )}
+      </ResponsiveModal>
 
       {/* CONFIRM DELETE LEVEL MODAL */}
-      {confirmDeleteLevel && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl border border-slate-200 space-y-4">
-            <h3 className="text-base font-extrabold text-slate-900">Delete Level?</h3>
+      <ResponsiveModal
+        open={Boolean(confirmDeleteLevel)}
+        onClose={() => setConfirmDeleteLevel(null)}
+        title="Delete Level?"
+        icon={<Trash2 className="w-5 h-5" />}
+        headerVariant="rose"
+        maxWidthClass="max-w-sm"
+      >
+        {confirmDeleteLevel && (
+          <div className="p-5 sm:p-6 space-y-4">
             <p className="text-sm text-slate-600">
               Delete <strong>{confirmDeleteLevel.name}</strong> and any classes inside it?
             </p>
-            <div className="flex justify-end space-x-2 pt-2">
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-1">
               <button
                 type="button"
                 onClick={() => setConfirmDeleteLevel(null)}
-                className="py-2 px-4 text-sm text-slate-600 font-semibold"
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 text-sm text-slate-600 font-semibold hover:bg-slate-100 rounded-xl transition"
               >
                 Cancel
               </button>
               <button
                 type="button"
                 onClick={handleConfirmDeleteLevel}
-                className="py-2 px-4 bg-rose-700 hover:bg-rose-800 text-white font-bold rounded-xl text-sm"
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-rose-700 hover:bg-rose-800 text-white font-bold rounded-xl text-sm transition"
               >
                 Confirm Delete
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </ResponsiveModal>
 
       {/* CONFIRM DELETE CLASS MODAL */}
-      {confirmDeleteClass && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl border border-slate-200 space-y-4">
-            <h3 className="text-base font-extrabold text-slate-900">Delete Class?</h3>
+      <ResponsiveModal
+        open={Boolean(confirmDeleteClass)}
+        onClose={() => setConfirmDeleteClass(null)}
+        title="Delete Class?"
+        icon={<Trash2 className="w-5 h-5" />}
+        headerVariant="rose"
+        maxWidthClass="max-w-sm"
+      >
+        {confirmDeleteClass && (
+          <div className="p-5 sm:p-6 space-y-4">
             <p className="text-sm text-slate-600">
               Delete <strong>{confirmDeleteClass.name}</strong> ({confirmDeleteClass.code})?
             </p>
-            <div className="flex justify-end space-x-2 pt-2">
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-1">
               <button
                 type="button"
                 onClick={() => setConfirmDeleteClass(null)}
-                className="py-2 px-4 text-sm text-slate-600 font-semibold"
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 text-sm text-slate-600 font-semibold hover:bg-slate-100 rounded-xl transition"
               >
                 Cancel
               </button>
               <button
                 type="button"
                 onClick={handleConfirmDeleteClass}
-                className="py-2 px-4 bg-rose-700 hover:bg-rose-800 text-white font-bold rounded-xl text-sm"
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-rose-700 hover:bg-rose-800 text-white font-bold rounded-xl text-sm transition"
               >
                 Confirm Delete
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </ResponsiveModal>
 
       {/* CONFIRM DELETE COHORT MODAL */}
-      {confirmDeleteCohort && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
-            <div className="flex items-start space-x-3">
-              <div className="p-2.5 rounded-xl bg-rose-100 text-rose-700 shrink-0">
-                <Trash2 className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="text-base font-extrabold text-slate-900">
-                  Delete Cohort Permanently?
-                </h3>
-                <p className="text-sm text-slate-600 mt-1">
-                  You are about to delete <strong>{confirmDeleteCohort.name}</strong> ({confirmDeleteCohort.code}).
-                </p>
-              </div>
-            </div>
+      <ResponsiveModal
+        open={Boolean(confirmDeleteCohort)}
+        onClose={() => setConfirmDeleteCohort(null)}
+        title="Delete Cohort Permanently?"
+        icon={<Trash2 className="w-5 h-5" />}
+        headerVariant="rose"
+        maxWidthClass="max-w-md"
+        closeDisabled={deletingCohort}
+      >
+        {confirmDeleteCohort && (
+          <div className="p-5 sm:p-6 space-y-4">
+            <p className="text-sm text-slate-600">
+              You are about to delete <strong>{confirmDeleteCohort.name}</strong> ({confirmDeleteCohort.code}).
+            </p>
 
             <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-sm text-rose-900 space-y-1">
               <p className="font-bold">This will also remove:</p>
@@ -2577,12 +2896,12 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
               </p>
             </div>
 
-            <div className="flex justify-end space-x-2 pt-2">
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-1">
               <button
                 type="button"
                 disabled={deletingCohort}
                 onClick={() => setConfirmDeleteCohort(null)}
-                className="py-2 px-4 text-sm text-slate-600 font-semibold hover:text-slate-900"
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 text-sm text-slate-600 font-semibold hover:bg-slate-100 rounded-xl transition"
               >
                 Cancel
               </button>
@@ -2590,31 +2909,36 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                 type="button"
                 disabled={deletingCohort}
                 onClick={handleConfirmDeleteCohort}
-                className="py-2 px-4 bg-rose-700 hover:bg-rose-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm"
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-rose-700 hover:bg-rose-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm transition"
               >
                 {deletingCohort ? 'Deleting...' : 'Delete Cohort'}
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </ResponsiveModal>
 
       {/* CONFIRM REMOVE LEARNER MODAL */}
-      {confirmRemoveLearner && selectedCohort && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl border border-slate-200 space-y-4">
-            <h3 className="text-base font-extrabold text-slate-900">
-              Remove Learner from Cohort?
-            </h3>
+      <ResponsiveModal
+        open={Boolean(confirmRemoveLearner && selectedCohort)}
+        onClose={() => setConfirmRemoveLearner(null)}
+        title="Remove Learner from Cohort?"
+        icon={<Trash2 className="w-5 h-5" />}
+        headerVariant="rose"
+        maxWidthClass="max-w-sm"
+        closeDisabled={removingLearner}
+      >
+        {confirmRemoveLearner && selectedCohort && (
+          <div className="p-5 sm:p-6 space-y-4">
             <p className="text-sm text-slate-600">
               Remove <strong>{confirmRemoveLearner.fullName}</strong> ({confirmRemoveLearner.learnerId}) from{' '}
               <strong>{selectedCohort.name}</strong>? Historical attendance logs remain preserved.
             </p>
-            <div className="flex justify-end space-x-2 pt-2">
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-1">
               <button
                 type="button"
                 onClick={() => setConfirmRemoveLearner(null)}
-                className="py-2 px-4 text-sm text-slate-600 font-semibold"
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 text-sm text-slate-600 font-semibold hover:bg-slate-100 rounded-xl transition"
               >
                 Cancel
               </button>
@@ -2622,14 +2946,14 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                 type="button"
                 disabled={removingLearner}
                 onClick={handleConfirmRemoveLearner}
-                className="py-2 px-4 bg-rose-700 hover:bg-rose-800 text-white font-bold rounded-xl text-sm"
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-rose-700 hover:bg-rose-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm transition"
               >
                 {removingLearner ? 'Removing...' : 'Confirm Remove'}
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </ResponsiveModal>
     </div>
   );
 };

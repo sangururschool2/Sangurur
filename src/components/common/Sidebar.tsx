@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { SchoolLogo } from './SchoolLogo';
 import {
   LayoutDashboard,
@@ -65,6 +65,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
       return next;
     });
   };
+
+  useEffect(() => {
+    if (!mobileOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && onCloseMobile) {
+        onCloseMobile();
+      }
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', handleKey);
+    };
+  }, [mobileOpen, onCloseMobile]);
 
   const navItems = [
     {
@@ -143,13 +160,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {/* Mobile Backdrop */}
       {mobileOpen && (
         <div
-          className="fixed inset-x-0 top-16 bottom-0 z-20 bg-black/50 backdrop-blur-xs lg:hidden"
+          className="fixed inset-x-0 top-16 bottom-0 z-20 bg-black/55 backdrop-blur-xs lg:hidden"
           onClick={onCloseMobile}
+          aria-hidden="true"
         />
       )}
 
       <aside
-        className={`fixed top-16 bottom-0 left-0 z-30 w-64 ${
+        aria-label="Teacher navigation"
+        className={`fixed top-16 bottom-0 left-0 z-30 w-72 max-w-[85vw] ${
           collapsed ? 'lg:w-20' : 'lg:w-64'
         } bg-gradient-to-b from-emerald-900 via-emerald-800 to-emerald-950 text-white border-r border-emerald-950/60 shrink-0 flex flex-col justify-between py-4 overflow-y-auto transition-all duration-200 ease-in-out lg:sticky lg:top-16 lg:z-20 lg:h-[calc(100vh-4rem)] lg:translate-x-0 ${
           mobileOpen ? 'translate-x-0 shadow-2xl' : '-translate-x-full'
@@ -174,7 +193,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 onClick={toggleCollapsed}
                 title={collapsed ? 'Expand navigation sidebar' : 'Collapse navigation sidebar'}
                 aria-label={collapsed ? 'Expand navigation sidebar' : 'Collapse navigation sidebar'}
-                className="hidden lg:inline-flex p-1.5 rounded-lg text-emerald-100 hover:text-white hover:bg-emerald-700/60 transition-colors"
+                className="hidden lg:inline-flex p-1.5 rounded-lg text-emerald-100 hover:text-white hover:bg-emerald-700/60 transition-colors cursor-pointer"
               >
                 {collapsed ? (
                   <PanelLeftOpen className="w-4 h-4" />
@@ -186,10 +205,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <button
                   type="button"
                   onClick={onCloseMobile}
-                  className="lg:hidden p-1 rounded-lg text-emerald-100 hover:text-white hover:bg-emerald-700/60"
+                  className="lg:hidden min-w-[44px] min-h-[44px] inline-flex items-center justify-center -mr-2 rounded-xl text-emerald-100 hover:text-white hover:bg-emerald-700/60 cursor-pointer"
                   aria-label="Close navigation menu"
                 >
-                  <X className="w-4 h-4" />
+                  <X className="w-5 h-5" />
                 </button>
               )}
             </div>
@@ -207,9 +226,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   key={item.id}
                   onClick={() => handleSelect(item.id)}
                   title={collapsed ? item.label : undefined}
-                  className={`relative w-full flex items-center ${
+                  className={`relative w-full min-h-[44px] flex items-center ${
                     collapsed ? 'lg:justify-center lg:px-2' : 'justify-between px-3'
-                  } px-3 py-2.5 rounded-xl text-left text-sm font-semibold transition-all ${
+                  } px-3 py-2.5 rounded-xl text-left text-sm font-semibold transition-all cursor-pointer ${
                     isActive
                       ? 'bg-white text-emerald-900 shadow-sm'
                       : 'text-emerald-50 hover:bg-emerald-700/60 hover:text-white'

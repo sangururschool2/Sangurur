@@ -262,21 +262,21 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   ];
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5 sm:space-y-6">
       {/* Top Header Card */}
-      <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="flex items-start space-x-3.5">
+      <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="flex items-start space-x-3.5 min-w-0">
           <div className="bg-white p-0.5 rounded-xl border border-slate-200 shrink-0 hidden sm:block">
             <SchoolLogo className="w-12 h-12" />
           </div>
-          <div>
-            <div className="flex items-center space-x-2">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="px-2.5 py-0.5 text-xs font-bold rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
                 Official Reporting Dossier
               </span>
               <span className="text-sm text-slate-500 font-medium">Sangurur Comprehensive School</span>
             </div>
-            <h2 className="text-xl font-extrabold text-slate-900 tracking-tight mt-1">
+            <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 tracking-tight mt-1">
               Reports & Multi-Format Exports
             </h2>
             <p className="text-sm text-slate-500">
@@ -286,42 +286,43 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         </div>
 
         {/* Export Buttons */}
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2 shrink-0">
           <button
             onClick={handleExportPDF}
-            className="py-2.5 px-4 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-sm flex items-center space-x-1.5 transition shadow-xs"
+            className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-sm inline-flex items-center justify-center space-x-1.5 transition shadow-xs cursor-pointer"
           >
-            <Printer className="w-4 h-4 text-amber-300" />
+            <Printer className="w-4 h-4 text-amber-300 shrink-0" />
             <span>Generate PDF Report</span>
           </button>
 
           <button
             onClick={handleExportExcel}
-            className="py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm flex items-center space-x-1.5 transition shadow-xs"
+            className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm inline-flex items-center justify-center space-x-1.5 transition shadow-xs cursor-pointer"
           >
-            <FileSpreadsheet className="w-4 h-4" />
+            <FileSpreadsheet className="w-4 h-4 shrink-0" />
             <span>Export Excel (.xlsx)</span>
           </button>
 
           <button
             onClick={handleExportCSV}
-            className="py-2.5 px-4 bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 font-bold rounded-xl text-sm flex items-center space-x-1.5 transition shadow-xs"
+            className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 font-bold rounded-xl text-sm inline-flex items-center justify-center space-x-1.5 transition shadow-xs cursor-pointer"
           >
-            <Download className="w-4 h-4" />
+            <Download className="w-4 h-4 shrink-0" />
             <span>Export CSV</span>
           </button>
         </div>
       </div>
 
       {/* Report Selection Grid */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
         {reportList.map((rep) => {
           const isSelected = selectedReport === rep.id;
           return (
-            <div
+            <button
+              type="button"
               key={rep.id}
               onClick={() => setSelectedReport(rep.id)}
-              className={`p-3.5 rounded-xl border-2 cursor-pointer transition-all ${
+              className={`text-left min-h-[44px] p-3.5 rounded-xl border-2 cursor-pointer transition-all ${
                 isSelected
                   ? 'border-emerald-700 bg-emerald-50/70 shadow-xs ring-1 ring-emerald-600'
                   : 'border-slate-200 hover:border-slate-300 bg-white'
@@ -329,13 +330,13 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             >
               <h4 className="font-extrabold text-slate-900 text-sm">{rep.title}</h4>
               <p className="text-xs text-slate-500 mt-1">{rep.desc}</p>
-            </div>
+            </button>
           );
         })}
       </div>
 
       {/* Filter Parameters */}
-      <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs grid grid-cols-1 sm:grid-cols-3 gap-3 text-sm">
+      <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-sm">
         <div>
           <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">
             Target Cohort:
@@ -343,7 +344,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           <select
             value={selectedCohortId}
             onChange={(e) => setSelectedCohortId(e.target.value)}
-            className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800 outline-none"
+            className="w-full min-h-[44px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-base sm:text-sm font-bold text-slate-800 outline-none"
           >
             <option value="all">All School Cohorts</option>
             {cohorts.map((c) => (
@@ -365,7 +366,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
               type="date"
               value={selectedDate}
               onChange={(e) => setSelectedDate(e.target.value)}
-              className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800 outline-none"
+              className="w-full min-h-[44px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-base sm:text-sm font-bold text-slate-800 outline-none"
             />
           </div>
         )}
@@ -379,7 +380,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             <select
               value={activeLearner?.id || ''}
               onChange={(e) => setSelectedLearnerId(e.target.value)}
-              className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800 outline-none"
+              className="w-full min-h-[44px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-base sm:text-sm font-bold text-slate-800 outline-none"
             >
               {cohortFilteredLearners.length === 0 ? (
                 <option value="">No learners in cohort</option>
@@ -401,11 +402,11 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           <div className="bg-white p-0.5 rounded-lg border border-slate-200 shrink-0">
             <SchoolLogo className="w-9 h-9" />
           </div>
-          <div>
-            <span className="text-sm font-bold text-slate-800">
+          <div className="min-w-0">
+            <span className="text-sm font-bold text-slate-800 block tabular-nums-sdlr">
               Live Preview: {reportData.length} Records in Selection
             </span>
-            <p className="text-xs text-slate-500">
+            <p className="text-xs text-slate-500 break-words">
               Institution: Sangurur Comprehensive School • Motto: THINK, CODE, CHANGE THE WORLD
             </p>
           </div>
@@ -418,44 +419,83 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             <p>Try switching date or cohort to preview records.</p>
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold">
-                <tr>
-                  <th className="py-2.5 px-3">#</th>
-                  <th className="py-2.5 px-3">Date</th>
-                  <th className="py-2.5 px-3">Learner Name</th>
-                  <th className="py-2.5 px-3">Cohort</th>
-                  <th className="py-2.5 px-3">Attendance</th>
-                  <th className="py-2.5 px-3">Topic Covered</th>
-                  <th className="py-2.5 px-3">Understanding</th>
-                  <th className="py-2.5 px-3">Learner Reflection</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 text-slate-700">
-                {reportData.slice(0, 15).map((r, idx) => (
-                  <tr key={r.id} className="hover:bg-slate-50/80">
-                    <td className="py-2 px-3 text-slate-400">{idx + 1}</td>
-                    <td className="py-2 px-3 font-semibold text-slate-900">{r.date}</td>
-                    <td className="py-2 px-3 font-bold text-slate-900">{r.learnerName}</td>
-                    <td className="py-2 px-3">{r.cohortCode}</td>
-                    <td className="py-2 px-3">
-                      <span className="font-bold uppercase text-xs text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded-full">
-                        {r.status}
+          <>
+            {/* Mobile Preview Cards */}
+            <div className="md:hidden divide-y divide-slate-100">
+              {reportData.slice(0, 15).map((r, idx) => (
+                <div key={r.id} className="p-4 space-y-1.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="text-xs text-slate-400 font-bold mr-1.5 tabular-nums-sdlr">
+                        #{idx + 1}
                       </span>
-                    </td>
-                    <td className="py-2 px-3 max-w-[150px] truncate">{r.topicTitle || '—'}</td>
-                    <td className="py-2 px-3 font-bold text-blue-700 uppercase">
-                      {r.understandingLevel ? r.understandingLevel.replace('_', ' ') : '—'}
-                    </td>
-                    <td className="py-2 px-3 max-w-xs truncate text-slate-500">
-                      {r.reflectionLearned || '—'}
-                    </td>
+                      <strong className="text-sm text-slate-900">{r.learnerName}</strong>
+                      <p className="text-xs text-slate-500 tabular-nums-sdlr">
+                        {r.date} • {r.cohortCode}
+                      </p>
+                    </div>
+                    <span className="font-bold uppercase text-xs text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded-full shrink-0">
+                      {r.status}
+                    </span>
+                  </div>
+                  <div className="text-xs text-slate-700 space-y-0.5">
+                    <p className="break-words">
+                      <strong>Topic:</strong> {r.topicTitle || '—'}
+                    </p>
+                    <p>
+                      <strong>Understanding:</strong>{' '}
+                      <span className="font-bold text-blue-700 uppercase">
+                        {r.understandingLevel ? r.understandingLevel.replace('_', ' ') : '—'}
+                      </span>
+                    </p>
+                    {r.reflectionLearned && (
+                      <p className="text-slate-500 break-words">{r.reflectionLearned}</p>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Desktop Table */}
+            <div className="hidden md:block sdlr-scroll-x">
+              <table className="w-full min-w-[820px] text-left text-sm">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold">
+                  <tr>
+                    <th className="py-2.5 px-3">#</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Date</th>
+                    <th className="py-2.5 px-3">Learner Name</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Cohort</th>
+                    <th className="py-2.5 px-3">Attendance</th>
+                    <th className="py-2.5 px-3">Topic Covered</th>
+                    <th className="py-2.5 px-3">Understanding</th>
+                    <th className="py-2.5 px-3">Learner Reflection</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-slate-700">
+                  {reportData.slice(0, 15).map((r, idx) => (
+                    <tr key={r.id} className="hover:bg-slate-50/80">
+                      <td className="py-2 px-3 text-slate-400 tabular-nums-sdlr">{idx + 1}</td>
+                      <td className="py-2 px-3 font-semibold text-slate-900 whitespace-nowrap tabular-nums-sdlr">{r.date}</td>
+                      <td className="py-2 px-3 font-bold text-slate-900">{r.learnerName}</td>
+                      <td className="py-2 px-3 whitespace-nowrap">{r.cohortCode}</td>
+                      <td className="py-2 px-3">
+                        <span className="font-bold uppercase text-xs text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded-full">
+                          {r.status}
+                        </span>
+                      </td>
+                      <td className="py-2 px-3 max-w-[150px] truncate">{r.topicTitle || '—'}</td>
+                      <td className="py-2 px-3 font-bold text-blue-700 uppercase whitespace-nowrap">
+                        {r.understandingLevel ? r.understandingLevel.replace('_', ' ') : '—'}
+                      </td>
+                      <td className="py-2 px-3 max-w-xs truncate text-slate-500">
+                        {r.reflectionLearned || '—'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </div>
     </div>

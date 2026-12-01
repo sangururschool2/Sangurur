@@ -20,6 +20,7 @@ import {
 } from '../../services/dataService';
 import { generateWeeklyTimetablePDF } from '../../services/pdfReportGenerator';
 import { exportWeeklyTimetableToExcel } from '../../services/excelService';
+import { ResponsiveModal } from '../common/ResponsiveUI';
 import {
   CalendarDays,
   Plus,
@@ -543,15 +544,15 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:flex xl:flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => handleLoadNovDecTemplate(false)}
             disabled={seeding || !selectedCohort}
-            className="py-2 px-3.5 bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 font-bold rounded-xl text-sm flex items-center space-x-1.5 transition disabled:opacity-50"
+            className="w-full xl:w-auto min-h-[44px] py-2 px-3.5 bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition disabled:opacity-50 cursor-pointer"
           >
-            <Sparkles className="w-4 h-4 text-blue-600" />
-            <span>{seeding ? 'Syncing...' : 'Load Nov/Dec Holiday Weekly Template'}</span>
+            <Sparkles className="w-4 h-4 text-blue-600 shrink-0" />
+            <span>{seeding ? 'Syncing...' : 'Load Nov/Dec Holiday Template'}</span>
           </button>
 
           {entries.length > 0 && isUpperJuniorSeniorTrack(activeClass, selectedCohort) && (
@@ -560,9 +561,9 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
               onClick={() => handleLoadNovDecTemplate(true)}
               disabled={seeding || !selectedCohort}
               title="Replace existing Nov/Dec Holiday 2026 weeks with the 6-week Office/Azure, AI/C, C++/Arduino, DBMS, Python/Java/JS, and Libraries/Projects schedule"
-              className="py-2 px-3.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 font-bold rounded-xl text-sm flex items-center space-x-1.5 transition disabled:opacity-50"
+              className="w-full xl:w-auto min-h-[44px] py-2 px-3.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition disabled:opacity-50 cursor-pointer"
             >
-              <RefreshCw className={`w-4 h-4 text-amber-700 ${seeding ? 'animate-spin' : ''}`} />
+              <RefreshCw className={`w-4 h-4 text-amber-700 shrink-0 ${seeding ? 'animate-spin' : ''}`} />
               <span>{seeding ? 'Updating...' : 'Apply Official 6-Week Schedule'}</span>
             </button>
           )}
@@ -571,9 +572,9 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
             type="button"
             onClick={handleExportPDF}
             disabled={filteredEntries.length === 0 || !selectedCohort}
-            className="py-2 px-3.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 font-bold rounded-xl text-sm flex items-center space-x-1.5 transition disabled:opacity-50"
+            className="w-full xl:w-auto min-h-[44px] py-2 px-3.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition disabled:opacity-50 cursor-pointer"
           >
-            <FileDown className="w-4 h-4 text-rose-600" />
+            <FileDown className="w-4 h-4 text-rose-600 shrink-0" />
             <span>Export PDF</span>
           </button>
 
@@ -581,9 +582,9 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
             type="button"
             onClick={handleExportExcel}
             disabled={filteredEntries.length === 0 || !selectedCohort}
-            className="py-2 px-3.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 font-bold rounded-xl text-sm flex items-center space-x-1.5 transition disabled:opacity-50"
+            className="w-full xl:w-auto min-h-[44px] py-2 px-3.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition disabled:opacity-50 cursor-pointer"
           >
-            <FileSpreadsheet className="w-4 h-4 text-emerald-700" />
+            <FileSpreadsheet className="w-4 h-4 text-emerald-700 shrink-0" />
             <span>Export Excel</span>
           </button>
 
@@ -591,9 +592,9 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
             type="button"
             onClick={openAddWeekModal}
             disabled={!selectedCohort}
-            className="py-2 px-4 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm flex items-center space-x-1.5 shadow-xs transition disabled:opacity-50"
+            className="w-full sm:col-span-2 xl:col-span-1 xl:w-auto min-h-[44px] py-2 px-4 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 shadow-xs transition disabled:opacity-50 cursor-pointer"
           >
-            <Plus className="w-4 h-4" />
+            <Plus className="w-4 h-4 shrink-0" />
             <span>Add Week</span>
           </button>
         </div>
@@ -622,7 +623,7 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
                 setSelectedCohortId(e.target.value);
                 setSelectedClassId('AUTO');
               }}
-              className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm font-semibold bg-white outline-none focus:ring-2 focus:ring-emerald-600"
+              className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm font-semibold bg-white outline-none focus:ring-2 focus:ring-emerald-600"
             >
               {cohorts.map((c) => (
                 <option key={c.id} value={c.id}>
@@ -641,7 +642,7 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
             <select
               value={activeClass?.id || 'COHORT_WIDE'}
               onChange={(e) => setSelectedClassId(e.target.value)}
-              className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm font-semibold bg-white outline-none focus:ring-2 focus:ring-emerald-600"
+              className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm font-semibold bg-white outline-none focus:ring-2 focus:ring-emerald-600"
             >
               {levelsForCohort.map((lvl) => {
                 const lvlClasses = classesForCohort.filter((c) => c.levelId === lvl.id);
@@ -676,7 +677,7 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
           <select
             value={termFilter}
             onChange={(e) => setTermFilter(e.target.value)}
-            className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm font-semibold bg-white outline-none focus:ring-2 focus:ring-emerald-600"
+            className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm font-semibold bg-white outline-none focus:ring-2 focus:ring-emerald-600"
           >
             <option value="ALL">All Programmes & Terms ({entries.length} Weeks)</option>
             {availableTerms.map((term) => (
@@ -687,7 +688,7 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
           </select>
         </div>
 
-        <div className="flex items-center justify-between md:justify-end gap-3 text-sm bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2">
+        <div className="min-h-[44px] flex items-center justify-between md:justify-end gap-3 text-sm bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2 tabular-nums-sdlr">
           <div>
             <span className="text-slate-500 block text-xs font-bold uppercase">Today (EAT)</span>
             <span className="font-extrabold text-slate-900">{nairobiToday}</span>
@@ -783,7 +784,7 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 pt-1">
+          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-2.5 pt-1">
             {(activeWeekEntry.topics || []).map((slot) => (
               <div
                 key={slot.id}
@@ -814,18 +815,18 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
           <p className="text-sm text-slate-500 max-w-md mx-auto">
             Load the 6-week Nov/Dec Holiday Bootcamp schedule or click "Add Week" to organize different topics week by week.
           </p>
-          <div className="flex justify-center gap-2 pt-2">
+          <div className="flex flex-col sm:flex-row justify-center gap-2 pt-2">
             <button
               type="button"
               onClick={() => handleLoadNovDecTemplate(false)}
-              className="py-2 px-4 bg-blue-700 hover:bg-blue-800 text-white font-bold rounded-xl text-sm"
+              className="w-full sm:w-auto min-h-[44px] py-2 px-4 bg-blue-700 hover:bg-blue-800 text-white font-bold rounded-xl text-sm cursor-pointer"
             >
               Load Nov/Dec Holiday Template
             </button>
             <button
               type="button"
               onClick={openAddWeekModal}
-              className="py-2 px-4 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm"
+              className="w-full sm:w-auto min-h-[44px] py-2 px-4 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm cursor-pointer"
             >
               Create Custom Week
             </button>
@@ -844,7 +845,7 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
               >
                 {/* Week Header */}
                 <div className="p-4 sm:p-5 bg-slate-50 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="space-y-1">
+                  <div className="space-y-1 min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="px-2.5 py-0.5 rounded-full bg-slate-900 text-white text-xs font-black uppercase">
                         Week {entry.weekNumber}
@@ -852,7 +853,7 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
                       <span className="px-2.5 py-0.5 rounded-full bg-blue-100 text-blue-800 text-xs font-bold">
                         {entry.programmeTerm}
                       </span>
-                      <span className="px-2.5 py-0.5 rounded-full bg-slate-200 text-slate-700 text-xs font-semibold">
+                      <span className="px-2.5 py-0.5 rounded-full bg-slate-200 text-slate-700 text-xs font-semibold tabular-nums-sdlr">
                         {entry.startDate} to {entry.endDate}
                       </span>
                       {isCurrentWeek && (
@@ -861,17 +862,17 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
                         </span>
                       )}
                     </div>
-                    <h3 className="text-base font-extrabold text-slate-900">{entry.weekLabel}</h3>
+                    <h3 className="text-base font-extrabold text-slate-900 break-words">{entry.weekLabel}</h3>
                     {entry.weeklyTheme && (
                       <p className="text-sm text-slate-600">{entry.weeklyTheme}</p>
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0 w-full sm:w-auto">
                     <button
                       type="button"
                       onClick={() => openEditWeekModal(entry)}
-                      className="py-1.5 px-3 bg-white hover:bg-slate-100 border border-slate-300 rounded-xl text-sm font-bold text-slate-700 flex items-center space-x-1 transition"
+                      className="flex-1 sm:flex-initial min-h-[44px] py-2 px-3 bg-white hover:bg-slate-100 border border-slate-300 rounded-xl text-sm font-bold text-slate-700 flex items-center justify-center space-x-1 transition cursor-pointer"
                     >
                       <Edit3 className="w-3.5 h-3.5 text-blue-600" />
                       <span>Edit Week</span>
@@ -879,7 +880,7 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
                     <button
                       type="button"
                       onClick={() => setEntryToDelete(entry)}
-                      className="py-1.5 px-3 bg-white hover:bg-rose-50 border border-rose-200 rounded-xl text-sm font-bold text-rose-700 flex items-center space-x-1 transition"
+                      className="flex-1 sm:flex-initial min-h-[44px] py-2 px-3 bg-white hover:bg-rose-50 border border-rose-200 rounded-xl text-sm font-bold text-rose-700 flex items-center justify-center space-x-1 transition cursor-pointer"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                       <span>Delete</span>
@@ -887,9 +888,43 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
                   </div>
                 </div>
 
-                {/* Week Topics Table */}
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse text-sm">
+                {/* Mobile Day-Slot Cards */}
+                <div className="md:hidden divide-y divide-slate-100">
+                  {(entry.topics || []).map((slot) => (
+                    <div key={slot.id} className="p-4 space-y-2 text-sm">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="px-2.5 py-0.5 rounded-md bg-slate-900 text-white text-xs font-extrabold uppercase">
+                          {slot.dayOfWeek}
+                        </span>
+                        <span className="text-slate-600 font-mono text-xs tabular-nums-sdlr">
+                          {slot.timeSlot}
+                        </span>
+                      </div>
+                      <p className="font-extrabold text-emerald-900 text-sm break-words">
+                        {slot.topicTitle}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-semibold">
+                          {slot.learningArea || 'Computing'}
+                        </span>
+                        <span className="inline-flex items-center space-x-1 text-slate-600 font-medium">
+                          <User className="w-3.5 h-3.5 text-slate-400" />
+                          <span>{slot.facilitator || currentTeacherName}</span>
+                        </span>
+                      </div>
+                      {slot.practicalActivity && (
+                        <p className="text-xs text-slate-600 bg-slate-50 p-2 rounded-lg border border-slate-200/80">
+                          <strong className="text-slate-700">Practical: </strong>
+                          {slot.practicalActivity}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                {/* Desktop Week Topics Table */}
+                <div className="hidden md:block sdlr-scroll-x">
+                  <table className="w-full min-w-[760px] text-left border-collapse text-sm">
                     <thead>
                       <tr className="bg-white text-slate-500 font-bold border-b border-slate-200 uppercase text-xs tracking-wider">
                         <th className="py-2.5 px-4 w-28">Day</th>
@@ -906,7 +941,7 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
                           <td className="py-3 px-4 font-extrabold text-slate-900 whitespace-nowrap">
                             {slot.dayOfWeek}
                           </td>
-                          <td className="py-3 px-4 text-slate-600 font-mono text-xs whitespace-nowrap">
+                          <td className="py-3 px-4 text-slate-600 font-mono text-xs whitespace-nowrap tabular-nums-sdlr">
                             {slot.timeSlot}
                           </td>
                           <td className="py-3 px-4 font-bold text-emerald-900">
@@ -934,14 +969,14 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
 
                 {/* What Is Taught During This Week (Daily Register Summary) */}
                 <div className="px-4 py-3 bg-emerald-50/50 border-t border-slate-200 flex flex-col gap-2">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
                     <span className="text-xs font-extrabold uppercase tracking-wider text-emerald-900 flex items-center space-x-1.5">
-                      <BookOpen className="w-3.5 h-3.5 text-emerald-700" />
+                      <BookOpen className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
                       <span>
                         What Was Taught During Week {entry.weekNumber} ({entry.startDate} to {entry.endDate})
                       </span>
                     </span>
-                    <span className="text-xs font-bold text-slate-500">
+                    <span className="text-xs font-bold text-slate-500 tabular-nums-sdlr">
                       {entry.topics?.length || 0} Planned • {(taughtByWeekMap[entry.id] || []).length} Logged in Registers
                     </span>
                   </div>
@@ -954,12 +989,12 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
                       {(taughtByWeekMap[entry.id] || []).map((t, tIdx) => (
                         <span
                           key={`${entry.id}_taught_${tIdx}`}
-                          className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-lg bg-white border border-emerald-200 text-xs text-slate-800 shadow-2xs"
+                          className="inline-flex flex-wrap items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-emerald-200 text-xs text-slate-800 shadow-2xs"
                         >
                           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                           <strong className="text-emerald-900">{t.topicTitle}</strong>
                           <span className="text-slate-400">({t.learningArea})</span>
-                          <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold text-xs">
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold text-xs tabular-nums-sdlr">
                             {t.learnersCount} learner{t.learnersCount === 1 ? '' : 's'}
                           </span>
                         </span>
@@ -974,336 +1009,324 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
       )}
 
       {/* Add / Edit Week Modal */}
-      {showWeekModal && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white rounded-2xl max-w-4xl w-full shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[92vh]">
-            <div className="bg-emerald-800 p-5 text-white flex items-center justify-between">
-              <div className="flex items-center space-x-2">
-                <CalendarDays className="w-5 h-5 text-amber-300" />
-                <div>
-                  <h3 className="font-extrabold text-base">
-                    {editingEntry ? `Edit ${editingEntry.weekLabel}` : 'Add Weekly Timetable Schedule'}
-                  </h3>
-                  <p className="text-xs text-emerald-100">
-                    Cohort: {selectedCohort?.name} ({selectedCohort?.code})
-                    {activeClass ? ` • Class: ${activeClass.name} (${activeLevel?.name || activeClass.levelName})` : ''}
-                  </p>
+      <ResponsiveModal
+        open={showWeekModal}
+        onClose={() => setShowWeekModal(false)}
+        maxWidthClass="max-w-4xl"
+        headerVariant="emerald"
+        icon={<CalendarDays className="w-5 h-5 text-amber-300" />}
+        title={editingEntry ? `Edit ${editingEntry.weekLabel}` : 'Add Weekly Timetable Schedule'}
+        subtitle={
+          selectedCohort
+            ? `Cohort: ${selectedCohort.name} (${selectedCohort.code})${
+                activeClass ? ` • Class: ${activeClass.name} (${activeLevel?.name || activeClass.levelName})` : ''
+              }`
+            : undefined
+        }
+      >
+        <form onSubmit={handleSaveWeek} className="p-4 sm:p-6 space-y-5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+            <div>
+              <label className="block text-sm font-bold text-slate-700 mb-1">
+                Programme / Holiday Term *
+              </label>
+              <select
+                value={formTerm}
+                onChange={(e) => setFormTerm(e.target.value)}
+                className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm font-semibold outline-none focus:ring-2 focus:ring-emerald-600"
+              >
+                {PROGRAMME_TERMS.map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+                <option value="CUSTOM">Custom Term Name...</option>
+              </select>
+              {formTerm === 'CUSTOM' && (
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g., Dec Coding Bootcamp"
+                  value={formCustomTerm}
+                  onChange={(e) => setFormCustomTerm(e.target.value)}
+                  className="mt-2 w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-600"
+                />
+              )}
+            </div>
+
+            <div>
+              <label className="block text-sm font-bold text-slate-700 mb-1">
+                Week Number *
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={52}
+                required
+                value={formWeekNumber}
+                onChange={(e) => setFormWeekNumber(Number(e.target.value))}
+                className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-emerald-600"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-bold text-slate-700 mb-1">
+                Week Start Date *
+              </label>
+              <input
+                type="date"
+                required
+                value={formStartDate}
+                onChange={(e) => setFormStartDate(e.target.value)}
+                className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm font-semibold outline-none focus:ring-2 focus:ring-emerald-600"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-bold text-slate-700 mb-1">
+                Week End Date *
+              </label>
+              <input
+                type="date"
+                required
+                value={formEndDate}
+                onChange={(e) => setFormEndDate(e.target.value)}
+                className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm font-semibold outline-none focus:ring-2 focus:ring-emerald-600"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+            <div>
+              <label className="block text-sm font-bold text-slate-700 mb-1">
+                Week Title / Label *
+              </label>
+              <input
+                type="text"
+                required
+                placeholder="e.g., Week 3: Web Design Mastery — HTML5 & CSS"
+                value={formWeekLabel}
+                onChange={(e) => setFormWeekLabel(e.target.value)}
+                className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm font-semibold outline-none focus:ring-2 focus:ring-emerald-600"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-bold text-slate-700 mb-1">
+                Weekly Focus / Learning Theme
+              </label>
+              <input
+                type="text"
+                placeholder="e.g., Building responsive multi-page school club sites"
+                value={formTheme}
+                onChange={(e) => setFormTheme(e.target.value)}
+                className="w-full min-h-[44px] px-3 py-2 border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-600"
+              />
+            </div>
+          </div>
+
+          {/* Curriculum Topic Quick-Insert */}
+          {cohortCurriculumTopics.length > 0 && (
+            <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-3.5 space-y-2.5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <span className="text-sm font-bold text-blue-950 flex items-center space-x-1.5">
+                  <BookOpen className="w-4 h-4 text-blue-700 shrink-0" />
+                  <span>
+                    Quick-Insert from{' '}
+                    {activeClass?.curriculumSnapshot?.curriculumTitle ||
+                      selectedCohort?.curriculumSnapshot?.curriculumTitle ||
+                      (activeClass ? `${activeClass.name} Courses` : 'Curriculum')}
+                    :
+                  </span>
+                </span>
+                <div className="flex flex-col xs:flex-row items-stretch xs:items-center gap-2 text-sm">
+                  <select
+                    value={quickPickDay}
+                    onChange={(e) => setQuickPickDay(e.target.value as TimetableDayOfWeek)}
+                    className="w-full xs:w-auto min-h-[44px] px-2.5 py-2 border border-blue-200 rounded-lg bg-white text-sm font-semibold"
+                  >
+                    {DAYS_OF_WEEK.map((d) => (
+                      <option key={d} value={d}>{d}</option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    value={quickPickTime}
+                    onChange={(e) => setQuickPickTime(e.target.value)}
+                    className="w-full xs:w-32 min-h-[44px] px-2.5 py-2 border border-blue-200 rounded-lg bg-white text-sm font-mono"
+                  />
                 </div>
               </div>
+              <div className="flex flex-wrap gap-1.5">
+                {cohortCurriculumTopics.map((ct) => (
+                  <button
+                    key={ct.id}
+                    type="button"
+                    onClick={() => addCurriculumTopicSlot(ct)}
+                    className="min-h-[38px] text-xs bg-white hover:bg-blue-100 text-blue-900 border border-blue-200 px-2.5 py-1.5 rounded-lg font-semibold transition flex items-center space-x-1 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                    <span>{ct.title}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Topic Slots List */}
+          <div className="space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-700 flex items-center space-x-1.5">
+                <Layers className="w-4 h-4 text-emerald-700 shrink-0" />
+                <span>Daily Topics for Week {formWeekNumber} ({formTopics.length})</span>
+              </h4>
               <button
                 type="button"
-                onClick={() => setShowWeekModal(false)}
-                className="text-white/70 hover:text-white"
+                onClick={addEmptyTopicSlot}
+                className="w-full sm:w-auto min-h-[44px] py-2 px-3.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-sm font-bold flex items-center justify-center space-x-1.5 cursor-pointer"
               >
-                <X className="w-5 h-5" />
+                <Plus className="w-4 h-4" />
+                <span>Add Topic Slot</span>
               </button>
             </div>
 
-            <form onSubmit={handleSaveWeek} className="p-5 sm:p-6 overflow-y-auto space-y-5 flex-1">
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-                <div>
-                  <label className="block text-sm font-bold text-slate-700 mb-1">
-                    Programme / Holiday Term *
-                  </label>
-                  <select
-                    value={formTerm}
-                    onChange={(e) => setFormTerm(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm font-semibold outline-none focus:ring-2 focus:ring-emerald-600"
-                  >
-                    {PROGRAMME_TERMS.map((t) => (
-                      <option key={t} value={t}>
-                        {t}
-                      </option>
-                    ))}
-                    <option value="CUSTOM">Custom Term Name...</option>
-                  </select>
-                  {formTerm === 'CUSTOM' && (
-                    <input
-                      type="text"
-                      required
-                      placeholder="e.g., Dec Coding Bootcamp"
-                      value={formCustomTerm}
-                      onChange={(e) => setFormCustomTerm(e.target.value)}
-                      className="mt-2 w-full px-3 py-2 border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-600"
-                    />
-                  )}
-                </div>
-
-                <div>
-                  <label className="block text-sm font-bold text-slate-700 mb-1">
-                    Week Number *
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={52}
-                    required
-                    value={formWeekNumber}
-                    onChange={(e) => setFormWeekNumber(Number(e.target.value))}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-emerald-600"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-sm font-bold text-slate-700 mb-1">
-                    Week Start Date *
-                  </label>
-                  <input
-                    type="date"
-                    required
-                    value={formStartDate}
-                    onChange={(e) => setFormStartDate(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm font-semibold outline-none focus:ring-2 focus:ring-emerald-600"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-sm font-bold text-slate-700 mb-1">
-                    Week End Date *
-                  </label>
-                  <input
-                    type="date"
-                    required
-                    value={formEndDate}
-                    onChange={(e) => setFormEndDate(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm font-semibold outline-none focus:ring-2 focus:ring-emerald-600"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                <div>
-                  <label className="block text-sm font-bold text-slate-700 mb-1">
-                    Week Title / Label *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="e.g., Week 3: Web Design Mastery — HTML5 & CSS"
-                    value={formWeekLabel}
-                    onChange={(e) => setFormWeekLabel(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm font-semibold outline-none focus:ring-2 focus:ring-emerald-600"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-sm font-bold text-slate-700 mb-1">
-                    Weekly Focus / Learning Theme
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="e.g., Building responsive multi-page school club sites"
-                    value={formTheme}
-                    onChange={(e) => setFormTheme(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-600"
-                  />
-                </div>
-              </div>
-
-              {/* Curriculum Topic Quick-Insert */}
-              {cohortCurriculumTopics.length > 0 && (
-                <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-3.5 space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-sm font-bold text-blue-950 flex items-center space-x-1.5">
-                      <BookOpen className="w-4 h-4 text-blue-700" />
-                      <span>
-                        Quick-Insert from{' '}
-                        {activeClass?.curriculumSnapshot?.curriculumTitle ||
-                          selectedCohort?.curriculumSnapshot?.curriculumTitle ||
-                          (activeClass ? `${activeClass.name} Courses` : 'Curriculum')}
-                        :
-                      </span>
-                    </span>
-                    <div className="flex items-center space-x-2 text-sm">
+            <div className="space-y-2.5">
+              {formTopics.map((slot, idx) => (
+                <div
+                  key={slot.id}
+                  className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5"
+                >
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                    <div className="sm:col-span-2">
+                      <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">Day</label>
                       <select
-                        value={quickPickDay}
-                        onChange={(e) => setQuickPickDay(e.target.value as TimetableDayOfWeek)}
-                        className="px-2.5 py-1.5 border border-blue-200 rounded-lg bg-white text-sm font-semibold"
+                        value={slot.dayOfWeek}
+                        onChange={(e) => updateTopicField(idx, 'dayOfWeek', e.target.value)}
+                        className="w-full min-h-[44px] px-2.5 py-2 border border-slate-300 rounded-lg bg-white text-sm font-semibold"
                       >
                         {DAYS_OF_WEEK.map((d) => (
                           <option key={d} value={d}>{d}</option>
                         ))}
                       </select>
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">Time</label>
                       <input
                         type="text"
-                        value={quickPickTime}
-                        onChange={(e) => setQuickPickTime(e.target.value)}
-                        className="w-32 px-2.5 py-1.5 border border-blue-200 rounded-lg bg-white text-sm font-mono"
+                        value={slot.timeSlot}
+                        onChange={(e) => updateTopicField(idx, 'timeSlot', e.target.value)}
+                        placeholder="08:30 - 10:00"
+                        className="w-full min-h-[44px] px-2.5 py-2 border border-slate-300 rounded-lg bg-white text-sm font-mono"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-5">
+                      <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">Topic Title *</label>
+                      <input
+                        type="text"
+                        required
+                        value={slot.topicTitle}
+                        onChange={(e) => updateTopicField(idx, 'topicTitle', e.target.value)}
+                        placeholder="e.g., Conditional Branching: if, elif, else"
+                        className="w-full min-h-[44px] px-2.5 py-2 border border-slate-300 rounded-lg bg-white text-sm font-semibold"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">Learning Area</label>
+                      <input
+                        type="text"
+                        value={slot.learningArea}
+                        onChange={(e) => updateTopicField(idx, 'learningArea', e.target.value)}
+                        placeholder="e.g., Python"
+                        className="w-full min-h-[44px] px-2.5 py-2 border border-slate-300 rounded-lg bg-white text-sm"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-1 flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => removeTopicSlot(idx)}
+                        className="min-w-[44px] min-h-[44px] inline-flex items-center justify-center text-rose-600 hover:bg-rose-100 rounded-lg cursor-pointer"
+                        title="Remove topic slot"
+                        aria-label="Remove topic slot"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">
+                        Practical Activity / Lab Exercise
+                      </label>
+                      <input
+                        type="text"
+                        value={slot.practicalActivity || ''}
+                        onChange={(e) => updateTopicField(idx, 'practicalActivity', e.target.value)}
+                        placeholder="e.g., Build a grade calculator program"
+                        className="w-full min-h-[44px] px-2.5 py-2 border border-slate-300 rounded-lg bg-white text-sm"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">
+                        Facilitator
+                      </label>
+                      <input
+                        type="text"
+                        value={slot.facilitator || ''}
+                        onChange={(e) => updateTopicField(idx, 'facilitator', e.target.value)}
+                        placeholder={currentTeacherName}
+                        className="w-full min-h-[44px] px-2.5 py-2 border border-slate-300 rounded-lg bg-white text-sm"
                       />
                     </div>
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    {cohortCurriculumTopics.map((ct) => (
-                      <button
-                        key={ct.id}
-                        type="button"
-                        onClick={() => addCurriculumTopicSlot(ct)}
-                        className="text-xs bg-white hover:bg-blue-100 text-blue-900 border border-blue-200 px-2.5 py-1.5 rounded-lg font-semibold transition flex items-center space-x-1"
-                      >
-                        <Plus className="w-3.5 h-3.5 text-blue-600" />
-                        <span>{ct.title}</span>
-                      </button>
-                    ))}
-                  </div>
                 </div>
-              )}
-
-              {/* Topic Slots List */}
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-700 flex items-center space-x-1.5">
-                    <Layers className="w-4 h-4 text-emerald-700" />
-                    <span>Daily Topics for Week {formWeekNumber} ({formTopics.length})</span>
-                  </h4>
-                  <button
-                    type="button"
-                    onClick={addEmptyTopicSlot}
-                    className="py-2 px-3.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-sm font-bold flex items-center space-x-1.5"
-                  >
-                    <Plus className="w-4 h-4" />
-                    <span>Add Topic Slot</span>
-                  </button>
-                </div>
-
-                <div className="space-y-2.5">
-                  {formTopics.map((slot, idx) => (
-                    <div
-                      key={slot.id}
-                      className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5"
-                    >
-                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center">
-                        <div className="sm:col-span-2">
-                          <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">Day</label>
-                          <select
-                            value={slot.dayOfWeek}
-                            onChange={(e) => updateTopicField(idx, 'dayOfWeek', e.target.value)}
-                            className="w-full px-2.5 py-2 border border-slate-300 rounded-lg bg-white text-sm font-semibold"
-                          >
-                            {DAYS_OF_WEEK.map((d) => (
-                              <option key={d} value={d}>{d}</option>
-                            ))}
-                          </select>
-                        </div>
-
-                        <div className="sm:col-span-2">
-                          <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">Time</label>
-                          <input
-                            type="text"
-                            value={slot.timeSlot}
-                            onChange={(e) => updateTopicField(idx, 'timeSlot', e.target.value)}
-                            placeholder="08:30 - 10:00"
-                            className="w-full px-2.5 py-2 border border-slate-300 rounded-lg bg-white text-sm font-mono"
-                          />
-                        </div>
-
-                        <div className="sm:col-span-5">
-                          <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">Topic Title *</label>
-                          <input
-                            type="text"
-                            required
-                            value={slot.topicTitle}
-                            onChange={(e) => updateTopicField(idx, 'topicTitle', e.target.value)}
-                            placeholder="e.g., Conditional Branching: if, elif, else"
-                            className="w-full px-2.5 py-2 border border-slate-300 rounded-lg bg-white text-sm font-semibold"
-                          />
-                        </div>
-
-                        <div className="sm:col-span-2">
-                          <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">Learning Area</label>
-                          <input
-                            type="text"
-                            value={slot.learningArea}
-                            onChange={(e) => updateTopicField(idx, 'learningArea', e.target.value)}
-                            placeholder="e.g., Python"
-                            className="w-full px-2.5 py-2 border border-slate-300 rounded-lg bg-white text-sm"
-                          />
-                        </div>
-
-                        <div className="sm:col-span-1 flex justify-end pt-5">
-                          <button
-                            type="button"
-                            onClick={() => removeTopicSlot(idx)}
-                            className="p-1.5 text-rose-600 hover:bg-rose-100 rounded-lg"
-                            title="Remove topic slot"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                        <div>
-                          <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">
-                            Practical Activity / Lab Exercise
-                          </label>
-                          <input
-                            type="text"
-                            value={slot.practicalActivity || ''}
-                            onChange={(e) => updateTopicField(idx, 'practicalActivity', e.target.value)}
-                            placeholder="e.g., Build a grade calculator program"
-                            className="w-full px-2.5 py-2 border border-slate-300 rounded-lg bg-white text-sm"
-                          />
-                        </div>
-
-                        <div>
-                          <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">
-                            Facilitator
-                          </label>
-                          <input
-                            type="text"
-                            value={slot.facilitator || ''}
-                            onChange={(e) => updateTopicField(idx, 'facilitator', e.target.value)}
-                            placeholder={currentTeacherName}
-                            className="w-full px-2.5 py-2 border border-slate-300 rounded-lg bg-white text-sm"
-                          />
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              <div className="flex justify-end space-x-2 pt-3 border-t border-slate-200">
-                <button
-                  type="button"
-                  onClick={() => setShowWeekModal(false)}
-                  className="py-2 px-4 text-sm font-semibold text-slate-600 hover:text-slate-900"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={savingWeek}
-                  className="py-2.5 px-6 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm shadow-sm"
-                >
-                  {savingWeek ? 'Saving Week...' : editingEntry ? 'Update Week Schedule' : 'Save Week Schedule'}
-                </button>
-              </div>
-            </form>
+              ))}
+            </div>
           </div>
-        </div>
-      )}
+
+          <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-3 border-t border-slate-200">
+            <button
+              type="button"
+              onClick={() => setShowWeekModal(false)}
+              className="w-full sm:w-auto min-h-[44px] py-2 px-4 text-sm font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-xl transition cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={savingWeek}
+              className="w-full sm:w-auto min-h-[44px] py-2.5 px-6 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm shadow-sm cursor-pointer"
+            >
+              {savingWeek ? 'Saving Week...' : editingEntry ? 'Update Week Schedule' : 'Save Week Schedule'}
+            </button>
+          </div>
+        </form>
+      </ResponsiveModal>
 
       {/* Delete Confirmation Modal */}
-      {entryToDelete && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
-            <div className="flex items-center space-x-3 text-rose-700">
-              <div className="w-10 h-10 rounded-xl bg-rose-100 flex items-center justify-center shrink-0">
-                <AlertTriangle className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="text-base font-extrabold text-slate-900">Delete Week Entry?</h3>
-                <p className="text-sm text-slate-500">
-                  Remove {entryToDelete.weekLabel} ({entryToDelete.programmeTerm}) from the timetable?
-                </p>
-              </div>
-            </div>
-            <div className="flex justify-end space-x-2 pt-2">
+      <ResponsiveModal
+        open={Boolean(entryToDelete)}
+        onClose={() => setEntryToDelete(null)}
+        maxWidthClass="max-w-md"
+        headerVariant="rose"
+        icon={<AlertTriangle className="w-5 h-5 text-white" />}
+        title="Delete Week Entry?"
+      >
+        {entryToDelete && (
+          <div className="p-4 sm:p-6 space-y-4">
+            <p className="text-sm text-slate-600">
+              Remove <strong>{entryToDelete.weekLabel}</strong> ({entryToDelete.programmeTerm}) from the timetable?
+            </p>
+            <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-2">
               <button
                 type="button"
                 onClick={() => setEntryToDelete(null)}
-                className="py-2 px-4 text-sm font-semibold text-slate-600"
+                className="w-full sm:w-auto min-h-[44px] py-2 px-4 text-sm font-semibold text-slate-600 hover:bg-slate-100 rounded-xl transition cursor-pointer"
               >
                 Cancel
               </button>
@@ -1311,14 +1334,14 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
                 type="button"
                 disabled={deleting}
                 onClick={confirmDeleteWeek}
-                className="py-2 px-4 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-xl text-sm"
+                className="w-full sm:w-auto min-h-[44px] py-2 px-4 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-xl text-sm cursor-pointer"
               >
                 {deleting ? 'Deleting...' : 'Delete Week'}
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </ResponsiveModal>
     </div>
   );
 };

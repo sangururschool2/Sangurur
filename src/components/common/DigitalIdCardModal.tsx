@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { Learner } from '../../types';
 import { SchoolLogo } from './SchoolLogo';
 import { generateDigitalIdCardPDF } from '../../services/pdfReportGenerator';
@@ -17,52 +17,69 @@ export const DigitalIdCardModal: React.FC<DigitalIdCardModalProps> = ({
 }) => {
   const digitalId = learner.digitalId || learner.learnerId || learner.username;
 
+  useEffect(() => {
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.body.style.overflow = prev;
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [onClose]);
+
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden">
+    <div
+      className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs overflow-y-auto flex items-end sm:items-center justify-center p-2 sm:p-4"
+      role="dialog"
+      aria-modal="true"
+    >
+      <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[92dvh] my-auto">
         {/* Modal Top Controls */}
-        <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
-          <div className="flex items-center space-x-2 text-sm font-extrabold text-slate-800 uppercase tracking-wider">
-            <ShieldCheck className="w-4 h-4 text-emerald-700" />
-            <span>Official Digital Learner ID Card</span>
+        <div className="px-4 sm:px-5 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center space-x-2 text-xs sm:text-sm font-extrabold text-slate-800 uppercase tracking-wider min-w-0">
+            <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
+            <span className="truncate">Official Digital Learner ID Card</span>
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close Digital ID Card"
-            className="text-slate-400 hover:text-slate-700 p-1 rounded-lg"
+            className="min-w-[44px] min-h-[44px] -mr-2 inline-flex items-center justify-center text-slate-500 hover:text-slate-800 hover:bg-slate-200/60 rounded-xl transition cursor-pointer shrink-0"
           >
-            <X className="w-4 h-4" />
+            <X className="w-5 h-5" />
           </button>
         </div>
 
         {/* Printable ID Card Visual Preview */}
-        <div className="p-6 bg-slate-100/70">
+        <div className="p-3.5 sm:p-6 bg-slate-100/70 overflow-y-auto flex-1 min-h-0">
           <div className="bg-white rounded-2xl border-2 border-emerald-800 shadow-md overflow-hidden">
             {/* Top School Band with Unmodified Logo on Clean White Panel */}
-            <div className="bg-white border-b-2 border-emerald-700 px-4 py-3 flex items-center space-x-3">
-              <SchoolLogo className="w-14 h-14 shrink-0" />
+            <div className="bg-white border-b-2 border-emerald-700 px-3.5 sm:px-4 py-3 flex items-center space-x-3">
+              <SchoolLogo className="w-12 h-12 sm:w-14 sm:h-14 shrink-0" />
               <div className="min-w-0">
-                <h3 className="text-sm font-black text-slate-900 tracking-tight leading-tight">
+                <h3 className="text-sm sm:text-base font-black text-slate-900 tracking-tight leading-tight">
                   SANGURUR COMPREHENSIVE SCHOOL
                 </h3>
-                <p className="text-xs font-bold text-emerald-700 uppercase tracking-wider">
+                <p className="text-xs font-bold text-emerald-800 uppercase tracking-wider mt-0.5">
                   Motto: Think, Code, Change the World
                 </p>
-                <p className="text-xs text-slate-500 font-medium">
+                <p className="text-xs text-slate-600 font-semibold">
                   Sangurur Digital Learner Register (SDLR)
                 </p>
               </div>
             </div>
 
             {/* Card Body */}
-            <div className="p-4 space-y-3">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <span className="text-xs uppercase font-bold text-slate-400 tracking-wider block">
+            <div className="p-3.5 sm:p-4 space-y-3">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <span className="text-xs uppercase font-bold text-slate-600 tracking-wider block">
                     Learner Full Name
                   </span>
-                  <p className="text-lg font-black text-slate-900 leading-snug">
+                  <p className="text-base sm:text-lg font-black text-slate-900 leading-snug break-words">
                     {learner.fullName}
                   </p>
                 </div>
@@ -72,35 +89,35 @@ export const DigitalIdCardModal: React.FC<DigitalIdCardModalProps> = ({
                 </span>
               </div>
 
-              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 flex items-center justify-between">
-                <div>
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
                   <span className="text-xs uppercase font-bold text-blue-800 tracking-wider block">
                     Official Digital ID (Username)
                   </span>
-                  <span className="font-mono font-black text-base text-slate-900">
+                  <span className="font-mono font-black text-sm sm:text-base text-slate-900 break-all">
                     {digitalId}
                   </span>
                 </div>
-                <div className="text-right">
-                  <span className="text-xs uppercase font-bold text-slate-400 tracking-wider block">
+                <div className="text-left sm:text-right shrink-0">
+                  <span className="text-xs uppercase font-bold text-slate-600 tracking-wider block">
                     Role
                   </span>
                   <span className="text-sm font-bold text-emerald-800">LEARNER</span>
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3 text-sm pt-1">
-                <div>
-                  <span className="text-xs uppercase font-bold text-slate-400 block">
+              <div className="grid grid-cols-1 xs:grid-cols-2 sm:grid-cols-2 gap-3 text-sm pt-1">
+                <div className="min-w-0">
+                  <span className="text-xs uppercase font-bold text-slate-600 block">
                     Assigned Cohort
                   </span>
-                  <span className="font-bold text-slate-800">{cohortName}</span>
+                  <span className="font-bold text-slate-900 break-words">{cohortName}</span>
                 </div>
-                <div>
-                  <span className="text-xs uppercase font-bold text-slate-400 block">
+                <div className="min-w-0">
+                  <span className="text-xs uppercase font-bold text-slate-600 block">
                     Gender / Age
                   </span>
-                  <span className="font-semibold text-slate-700 capitalize">
+                  <span className="font-semibold text-slate-800 capitalize">
                     {learner.gender || '—'} {learner.age ? `• ${learner.age} yrs` : ''}
                   </span>
                 </div>
@@ -108,28 +125,28 @@ export const DigitalIdCardModal: React.FC<DigitalIdCardModalProps> = ({
             </div>
 
             {/* Bottom Accent Strip */}
-            <div className="bg-emerald-800 text-white px-4 py-1.5 flex items-center justify-between text-xs font-semibold">
-              <span>OFFICIAL STUDENT CREDENTIAL</span>
-              <span>EAT (Africa/Nairobi)</span>
+            <div className="bg-emerald-800 text-white px-3.5 sm:px-4 py-1.5 flex items-center justify-between gap-2 text-xs font-semibold">
+              <span className="truncate">OFFICIAL STUDENT CREDENTIAL</span>
+              <span className="shrink-0">EAT (Africa/Nairobi)</span>
             </div>
           </div>
         </div>
 
         {/* Actions */}
-        <div className="px-6 py-4 bg-white border-t border-slate-200 flex items-center justify-end space-x-2">
+        <div className="px-4 sm:px-6 py-3 sm:py-4 bg-white border-t border-slate-200 flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2 shrink-0">
           <button
             type="button"
             onClick={onClose}
-            className="py-2 px-4 text-sm font-semibold text-slate-600 hover:bg-slate-100 rounded-xl transition"
+            className="w-full sm:w-auto min-h-[44px] py-2 px-4 text-sm font-semibold text-slate-600 hover:bg-slate-100 rounded-xl transition cursor-pointer"
           >
             Close
           </button>
           <button
             type="button"
             onClick={() => generateDigitalIdCardPDF(learner, cohortName)}
-            className="py-2 px-4 bg-blue-700 hover:bg-blue-800 text-white font-bold rounded-xl text-sm flex items-center space-x-1.5 shadow-sm transition"
+            className="w-full sm:w-auto min-h-[44px] py-2 px-4 bg-blue-700 hover:bg-blue-800 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 shadow-sm transition cursor-pointer"
           >
-            <Printer className="w-4 h-4 text-amber-300" />
+            <Printer className="w-4 h-4 text-amber-300 shrink-0" />
             <span>Download ID Card (PDF)</span>
           </button>
         </div>

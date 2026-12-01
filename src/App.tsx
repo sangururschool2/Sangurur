@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { Header } from './components/common/Header';
 import { Sidebar, TeacherTab } from './components/common/Sidebar';
@@ -28,6 +28,7 @@ import {
   getTeachers,
   purgeLegacyDemoRecordsIfAdmin,
 } from './services/dataService';
+import { isLearnerInCohort } from './utils/cohortUtils';
 import {
   Cohort,
   CohortLevel,
@@ -37,7 +38,7 @@ import {
   DailyRegister,
   Teacher,
 } from './types';
-import { School, Loader2 } from 'lucide-react';
+import { School, Loader2, AlertTriangle, RefreshCw } from 'lucide-react';
 
 const MainApplication: React.FC = () => {
   const { role, teacherProfile, teacherToken, learnerProfile, loading } = useAuth();
@@ -55,11 +56,16 @@ const MainApplication: React.FC = () => {
   const [registers, setRegisters] = useState<DailyRegister[]>([]);
   const [teachers, setTeachers] = useState<Teacher[]>([]);
   const [dataLoading, setDataLoading] = useState<boolean>(false);
+  const [dataError, setDataError] = useState<{ message: string; isQuotaExceeded: boolean } | null>(null);
+  const hasPurgedLegacyRef = useRef<boolean>(false);
+  const loadInFlightRef = useRef<Promise<void> | null>(null);
 
-  // Curriculum to customize in builder & optional initial grade/school filters from dashboard
+  // Curriculum to customize in builder & optional initial grade/school/cohort filters from dashboard
   const [builderCurriculum, setBuilderCurriculum] = useState<Curriculum | null>(null);
   const [learnerGradeFilter, setLearnerGradeFilter] = useState<string>('all');
   const [learnerSchoolFilter, setLearnerSchoolFilter] = useState<string>('all');
+  const [learnerCohortFilter, setLearnerCohortFilter] = useState<string>('all');
+  const [attendanceCohortFilter, setAttendanceCohortFilter] = useState<string>('all');
 
   // Learner first-time login modal state
   const [showFirstLoginModal, setShowFirstLoginModal] = useState<boolean>(false);
@@ -76,65 +82,97 @@ const MainApplication: React.FC = () => {
   // Load all system data for staff/teachers (enforcing cohort isolation for non-admin teachers)
   const loadSystemData = async () => {
     if (!teacherProfile) return;
-    setDataLoading(true);
-    try {
-      await purgeLegacyDemoRecordsIfAdmin();
-      const hasSchoolWideAccess =
-        teacherProfile.role === 'admin' ||
-        teacherProfile.role === 'super_admin' ||
-        teacherProfile.uid === 'teacher_default_staff';
-
-      const [scopedCohorts, lrData, currData, teacherList] = await Promise.all([
-        getCohorts(teacherProfile.uid, hasSchoolWideAccess),
-        getLearners(),
-        getCurricula(),
-        getTeachers(),
-      ]);
-
-      const scopedCohortIds = scopedCohorts.map((c) => c.id);
-      const cohortScopeFilter = hasSchoolWideAccess ? undefined : { cohortIds: scopedCohortIds };
-      const [regData, levelData, classData] = await Promise.all([
-        getDailyRegisters(cohortScopeFilter),
-        getCohortLevels(cohortScopeFilter),
-        getCohortClasses(cohortScopeFilter),
-      ]);
-
-      const scopedCohortIdSet = new Set(scopedCohortIds);
-      const scopedLearners = hasSchoolWideAccess
-        ? lrData
-        : lrData.filter((l) => (l.assignedCohortIds || []).some((id) => scopedCohortIdSet.has(id)));
-      const scopedRegisters = hasSchoolWideAccess
-        ? regData
-        : regData.filter((r) => scopedCohortIdSet.has(r.cohortId));
-
-      setCohorts(scopedCohorts);
-      setCohortLevels(levelData);
-      setCohortClasses(classData);
-      setLearners(scopedLearners);
-      setCurricula(currData);
-      setRegisters(scopedRegisters);
-      setTeachers(teacherList);
-    } catch (err) {
-      console.error('Error loading initial SDLR data:', err);
-    } finally {
-      setDataLoading(false);
+    if (loadInFlightRef.current) {
+      return loadInFlightRef.current;
     }
+
+    const run = (async () => {
+      setDataLoading(true);
+      setDataError(null);
+      try {
+        if (!hasPurgedLegacyRef.current) {
+          hasPurgedLegacyRef.current = true;
+          await purgeLegacyDemoRecordsIfAdmin();
+        }
+        const hasSchoolWideAccess =
+          teacherProfile.role === 'admin' ||
+          teacherProfile.role === 'super_admin' ||
+          teacherProfile.uid === 'teacher_default_staff';
+
+        const [scopedCohorts, currData, teacherList] = await Promise.all([
+          getCohorts(teacherProfile.uid, hasSchoolWideAccess),
+          getCurricula(),
+          getTeachers(),
+        ]);
+
+        const scopedCohortIds = scopedCohorts.map((c) => c.id);
+        const cohortScopeFilter = hasSchoolWideAccess ? undefined : { cohortIds: scopedCohortIds };
+        const [lrData, regData, levelData, classData] = await Promise.all([
+          getLearners(hasSchoolWideAccess ? undefined : scopedCohortIds),
+          getDailyRegisters(cohortScopeFilter),
+          getCohortLevels(cohortScopeFilter),
+          getCohortClasses(cohortScopeFilter),
+        ]);
+
+        const scopedCohortIdSet = new Set(scopedCohortIds);
+        const scopedLearners = hasSchoolWideAccess
+          ? lrData
+          : lrData.filter((l) => scopedCohorts.some((c) => isLearnerInCohort(l, c)));
+        const scopedRegisters = hasSchoolWideAccess
+          ? regData
+          : regData.filter((r) => scopedCohortIdSet.has(r.cohortId));
+
+        setCohorts(scopedCohorts);
+        setCohortLevels(levelData);
+        setCohortClasses(classData);
+        setLearners(scopedLearners);
+        setCurricula(currData);
+        setRegisters(scopedRegisters);
+        setTeachers(teacherList);
+      } catch (err: any) {
+        const rawMsg = err instanceof Error ? err.message : String(err || '');
+        const isQuotaExceeded =
+          rawMsg.includes('RESOURCE_EXHAUSTED') ||
+          rawMsg.includes('Quota limit exceeded') ||
+          rawMsg.includes('Quota exceeded');
+
+        if (isQuotaExceeded) {
+          setDataError({
+            isQuotaExceeded: true,
+            message:
+              'The Firestore database has reached its free daily read limit. Daily quotas reset automatically tomorrow, or you can upgrade the database plan in the Firebase Console.',
+          });
+        } else {
+          console.error('Error loading initial SDLR data:', err);
+          setDataError({
+            isQuotaExceeded: false,
+            message: 'Unable to load school records from Firestore right now. Please try again.',
+          });
+        }
+      } finally {
+        setDataLoading(false);
+        loadInFlightRef.current = null;
+      }
+    })();
+
+    loadInFlightRef.current = run;
+    return run;
   };
 
   useEffect(() => {
-    if (role && role !== 'learner' && teacherProfile) {
+    if (role && role !== 'learner' && teacherProfile?.uid) {
       loadSystemData();
     }
-  }, [role, teacherProfile]);
+  }, [role, teacherProfile?.uid]);
 
   // Loading spinner
   if (loading) {
     return (
-      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-4">
+      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-4 text-center">
         <div className="w-14 h-14 rounded-2xl bg-emerald-700 text-white flex items-center justify-center shadow-lg ring-4 ring-emerald-600/20 mb-4 animate-pulse">
           <School className="w-8 h-8" />
         </div>
-        <h2 className="text-lg font-extrabold text-slate-900 tracking-tight">
+        <h2 className="text-base sm:text-lg font-extrabold text-slate-900 tracking-tight">
           SANGURUR COMPREHENSIVE SCHOOL
         </h2>
         <p className="text-sm font-semibold text-emerald-700 uppercase tracking-wider mt-0.5">
@@ -157,7 +195,7 @@ const MainApplication: React.FC = () => {
   if (role === 'learner') {
     if (showFirstLoginModal || learnerProfile?.mustChangePassword || learnerProfile?.isFirstLogin) {
       return (
-        <div className="min-h-screen bg-slate-900 flex flex-col justify-between">
+        <div className="min-h-screen bg-slate-900 flex flex-col justify-between overflow-x-clip">
           <Header />
           <FirstLoginModal
             onSuccess={() => {
@@ -170,9 +208,9 @@ const MainApplication: React.FC = () => {
     }
 
     return (
-      <div className="min-h-screen bg-slate-50 flex flex-col">
+      <div className="min-h-screen bg-slate-50 flex flex-col overflow-x-clip">
         <Header />
-        <main className="flex-1 flex flex-col">
+        <main className="flex-1 flex flex-col min-w-0">
           <LearnerDashboard
             forceOpenCohortSelect={showCohortSelectAfterPassword}
             onCohortSelected={() => setShowCohortSelectAfterPassword(false)}
@@ -198,24 +236,38 @@ const MainApplication: React.FC = () => {
 
   const handleSelectGradeFilterFromDashboard = (levelFilter: string) => {
     setLearnerSchoolFilter('all');
+    setLearnerCohortFilter('all');
     setLearnerGradeFilter(levelFilter);
     setCurrentTab('learners');
   };
 
   const handleSelectSchoolFilterFromDashboard = (schoolFilter: string) => {
     setLearnerGradeFilter('all');
+    setLearnerCohortFilter('all');
     setLearnerSchoolFilter(schoolFilter);
     setCurrentTab('learners');
   };
 
+  const handleOpenCohortRegistry = (cohortId: string) => {
+    setLearnerGradeFilter('all');
+    setLearnerSchoolFilter('all');
+    setLearnerCohortFilter(cohortId || 'all');
+    setCurrentTab('learners');
+  };
+
+  const handleOpenCohortRegister = (cohortId: string) => {
+    setAttendanceCohortFilter(cohortId || 'all');
+    setCurrentTab('attendance');
+  };
+
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col">
+    <div className="min-h-screen bg-slate-50 flex flex-col overflow-x-clip">
       <Header
         showMenuButton={true}
         onToggleMobileMenu={() => setMobileMenuOpen((prev) => !prev)}
       />
 
-      <div className="flex-1 flex relative">
+      <div className="flex-1 flex relative min-w-0">
         <Sidebar
           currentTab={currentTab}
           onSelectTab={(tab) => {
@@ -231,7 +283,33 @@ const MainApplication: React.FC = () => {
         />
 
         {/* Tab Content Area */}
-        <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 w-full">
+        <main className="flex-1 min-w-0 p-3 sm:p-5 md:p-6 xl:p-8 w-full">
+          <div className="w-full max-w-[1600px] mx-auto">
+          {dataError && (
+            <div className="mb-6 bg-amber-50 border border-amber-300 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+              <div className="flex items-start space-x-3">
+                <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                <div className="text-sm text-amber-950 space-y-1">
+                  <p className="font-extrabold">
+                    {dataError.isQuotaExceeded
+                      ? 'Firestore Daily Free Read Quota Reached'
+                      : 'Database Connection Notice'}
+                  </p>
+                  <p className="text-amber-900">{dataError.message}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={loadSystemData}
+                disabled={dataLoading}
+                className="py-2 px-3.5 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-xl text-xs font-bold inline-flex items-center space-x-1.5 shrink-0 self-start sm:self-auto transition"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${dataLoading ? 'animate-spin' : ''}`} />
+                <span>Retry</span>
+              </button>
+            </div>
+          )}
+
           {dataLoading && cohorts.length === 0 ? (
             <div className="py-16 flex flex-col items-center justify-center text-slate-500 space-y-2">
               <Loader2 className="w-7 h-7 animate-spin text-emerald-600" />
@@ -250,6 +328,8 @@ const MainApplication: React.FC = () => {
                   onVerifyRegister={handleVerifyRegister}
                   onSelectGradeFilter={handleSelectGradeFilterFromDashboard}
                   onSelectSchoolFilter={handleSelectSchoolFilterFromDashboard}
+                  onOpenCohortRegistry={handleOpenCohortRegistry}
+                  onOpenCohortRegister={handleOpenCohortRegister}
                 />
               )}
 
@@ -270,6 +350,8 @@ const MainApplication: React.FC = () => {
                     teacherProfile?.uid === 'teacher_default_staff'
                   }
                   onRefresh={loadSystemData}
+                  onOpenCohortRegistry={handleOpenCohortRegistry}
+                  onOpenCohortRegister={handleOpenCohortRegister}
                 />
               )}
 
@@ -279,9 +361,11 @@ const MainApplication: React.FC = () => {
                   cohorts={cohorts}
                   cohortLevels={cohortLevels}
                   cohortClasses={cohortClasses}
+                  registers={registers}
                   onRefresh={loadSystemData}
                   initialGradeFilter={learnerGradeFilter}
                   initialSchoolFilter={learnerSchoolFilter}
+                  initialCohortFilter={learnerCohortFilter}
                 />
               )}
 
@@ -314,6 +398,7 @@ const MainApplication: React.FC = () => {
                   currentTeacherId={teacherProfile?.uid || 'teacher_staff'}
                   currentTeacherName={teacherProfile?.fullName || 'Staff Teacher'}
                   onRefresh={loadSystemData}
+                  initialCohortFilter={attendanceCohortFilter}
                 />
               )}
 
@@ -347,6 +432,7 @@ const MainApplication: React.FC = () => {
               {currentTab === 'settings' && <SettingsView />}
             </>
           )}
+          </div>
         </main>
       </div>
     </div>

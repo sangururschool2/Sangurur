@@ -337,24 +337,26 @@ export const CurriculumBuilderView: React.FC<CurriculumBuilderViewProps> = ({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2 shrink-0">
           {curriculumId && (
             <button
+              type="button"
               onClick={() => handleSave(true)}
               disabled={saving}
-              className="py-2 px-3.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-sm flex items-center space-x-1.5 transition border border-slate-200"
+              className="w-full sm:w-auto min-h-[44px] py-2 px-3.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition border border-slate-200 cursor-pointer"
             >
-              <Copy className="w-4 h-4 text-blue-700" />
+              <Copy className="w-4 h-4 text-blue-700 shrink-0" />
               <span>Save As New Copy</span>
             </button>
           )}
 
           <button
+            type="button"
             onClick={() => handleSave(false)}
             disabled={saving}
-            className="py-2 px-4 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm flex items-center space-x-1.5 transition shadow-xs"
+            className="w-full sm:w-auto min-h-[44px] py-2 px-4 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition shadow-xs cursor-pointer"
           >
-            <Save className="w-4 h-4" />
+            <Save className="w-4 h-4 shrink-0" />
             <span>{saving ? 'Saving...' : isPublished ? 'Save & Publish Curriculum' : 'Save Draft'}</span>
           </button>
         </div>
@@ -375,17 +377,17 @@ export const CurriculumBuilderView: React.FC<CurriculumBuilderViewProps> = ({
       )}
 
       {/* Curriculum Metadata Form */}
-      <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-4">
-        <div className="flex items-center justify-between">
+      <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-xs space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <h3 className="text-sm font-bold uppercase tracking-wider text-slate-600">
             Curriculum Overview & Classification
           </h3>
-          <label className="inline-flex items-center space-x-2 text-sm font-semibold text-slate-700 cursor-pointer">
+          <label className="inline-flex items-center space-x-2 text-sm font-semibold text-slate-700 cursor-pointer min-h-[44px]">
             <input
               type="checkbox"
               checked={isPublished}
               onChange={(e) => setIsPublished(e.target.checked)}
-              className="rounded text-emerald-600 focus:ring-emerald-600"
+              className="w-4 h-4 rounded text-emerald-600 focus:ring-emerald-600"
             />
             <span>Published for Cohort Assignment</span>
           </label>
@@ -401,7 +403,7 @@ export const CurriculumBuilderView: React.FC<CurriculumBuilderViewProps> = ({
               required
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-bold text-slate-900 focus:ring-2 focus:ring-emerald-600 outline-none"
+              className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-bold text-slate-900 focus:ring-2 focus:ring-emerald-600 outline-none"
             />
           </div>
 
@@ -413,7 +415,7 @@ export const CurriculumBuilderView: React.FC<CurriculumBuilderViewProps> = ({
               type="text"
               value={category}
               onChange={(e) => setCategory(e.target.value)}
-              className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
+              className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
             />
           </div>
         </div>
@@ -439,7 +441,7 @@ export const CurriculumBuilderView: React.FC<CurriculumBuilderViewProps> = ({
               type="text"
               value={level}
               onChange={(e) => setLevel(e.target.value)}
-              className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
+              className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
             />
           </div>
         </div>
@@ -447,16 +449,16 @@ export const CurriculumBuilderView: React.FC<CurriculumBuilderViewProps> = ({
 
       {/* Curriculum Hierarchy Builder */}
       <div className="space-y-4">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <h3 className="text-base font-extrabold text-slate-900 flex items-center space-x-2">
-            <Layers className="w-4 h-4 text-emerald-700" />
+            <Layers className="w-4 h-4 text-emerald-700 shrink-0" />
             <span>Curriculum Hierarchy (Learning Areas & Modules)</span>
           </h3>
 
           <button
             type="button"
             onClick={addLearningArea}
-            className="py-2 px-3.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-sm font-bold flex items-center space-x-1 shadow-xs transition"
+            className="w-full sm:w-auto min-h-[44px] py-2 px-3.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-sm font-bold flex items-center justify-center space-x-1 shadow-xs transition cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             <span>Add Learning Area</span>
@@ -466,12 +468,12 @@ export const CurriculumBuilderView: React.FC<CurriculumBuilderViewProps> = ({
         {learningAreas.map((area, aIndex) => (
           <div
             key={area.id}
-            className="bg-white rounded-2xl border-2 border-slate-200 p-5 space-y-4 shadow-xs"
+            className="bg-white rounded-2xl border-2 border-slate-200 p-3.5 sm:p-5 space-y-4 shadow-xs"
           >
             {/* Learning Area Header */}
-            <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
-              <div className="flex-1 space-y-2">
-                <div className="flex items-center space-x-2">
+            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 border-b border-slate-100 pb-3">
+              <div className="flex-1 min-w-0 space-y-2">
+                <div className="flex items-center space-x-2 min-w-0">
                   <span className="w-6 h-6 rounded-lg bg-emerald-700 text-white font-black text-xs flex items-center justify-center shrink-0">
                     {aIndex + 1}
                   </span>
@@ -483,7 +485,7 @@ export const CurriculumBuilderView: React.FC<CurriculumBuilderViewProps> = ({
                       updated[aIndex].title = e.target.value;
                       setLearningAreas(updated);
                     }}
-                    className="font-extrabold text-slate-900 text-base bg-transparent border-b border-dashed border-slate-300 focus:border-emerald-600 outline-none flex-1 py-0.5"
+                    className="font-extrabold text-slate-900 text-base bg-transparent border-b border-dashed border-slate-300 focus:border-emerald-600 outline-none flex-1 min-w-0 py-1"
                   />
                 </div>
                 <input
@@ -495,42 +497,45 @@ export const CurriculumBuilderView: React.FC<CurriculumBuilderViewProps> = ({
                     updated[aIndex].description = e.target.value;
                     setLearningAreas(updated);
                   }}
-                  className="w-full text-sm text-slate-500 bg-transparent border-b border-dashed border-slate-200 outline-none py-0.5"
+                  className="w-full text-sm text-slate-500 bg-transparent border-b border-dashed border-slate-200 outline-none py-1"
                 />
               </div>
 
-              <div className="flex items-center space-x-1.5 shrink-0">
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                 <button
                   type="button"
                   disabled={aIndex === 0}
                   onClick={() => moveLearningArea(aIndex, 'up')}
-                  className="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-20"
+                  className="min-w-[40px] min-h-[40px] sm:min-w-[44px] sm:min-h-[44px] inline-flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg disabled:opacity-20 cursor-pointer"
                   title="Move Learning Area Up"
+                  aria-label="Move Learning Area Up"
                 >
-                  <ArrowUp className="w-3.5 h-3.5" />
+                  <ArrowUp className="w-4 h-4" />
                 </button>
                 <button
                   type="button"
                   disabled={aIndex === learningAreas.length - 1}
                   onClick={() => moveLearningArea(aIndex, 'down')}
-                  className="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-20"
+                  className="min-w-[40px] min-h-[40px] sm:min-w-[44px] sm:min-h-[44px] inline-flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg disabled:opacity-20 cursor-pointer"
                   title="Move Learning Area Down"
+                  aria-label="Move Learning Area Down"
                 >
-                  <ArrowDown className="w-3.5 h-3.5" />
+                  <ArrowDown className="w-4 h-4" />
                 </button>
                 <button
                   type="button"
                   onClick={() => addModule(area.id)}
-                  className="py-1.5 px-2.5 bg-blue-50 text-blue-700 hover:bg-blue-100 font-bold rounded-lg text-xs flex items-center space-x-1"
+                  className="min-h-[44px] py-1.5 px-3 bg-blue-50 text-blue-700 hover:bg-blue-100 font-bold rounded-lg text-xs flex items-center space-x-1 cursor-pointer"
                 >
-                  <Plus className="w-3 h-3" />
+                  <Plus className="w-3.5 h-3.5" />
                   <span>Add Module</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => removeLearningArea(area.id)}
-                  className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-lg"
+                  className="min-w-[40px] min-h-[40px] sm:min-w-[44px] sm:min-h-[44px] inline-flex items-center justify-center text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-lg cursor-pointer"
                   title="Delete Learning Area"
+                  aria-label="Delete Learning Area"
                 >
                   <Trash2 className="w-4 h-4" />
                 </button>
@@ -538,16 +543,16 @@ export const CurriculumBuilderView: React.FC<CurriculumBuilderViewProps> = ({
             </div>
 
             {/* Modules List */}
-            <div className="space-y-4 pl-4 border-l-2 border-emerald-100">
+            <div className="space-y-4 pl-2.5 sm:pl-4 border-l-2 border-emerald-100">
               {area.modules.map((mod, mIndex) => (
                 <div
                   key={mod.id}
-                  className="bg-slate-50/80 rounded-xl p-4 border border-slate-200 space-y-3"
+                  className="bg-slate-50/80 rounded-xl p-3 sm:p-4 border border-slate-200 space-y-3"
                 >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex-1 space-y-1">
-                      <div className="flex items-center space-x-2">
-                        <span className="text-sm font-bold text-blue-800">
+                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
+                    <div className="flex-1 min-w-0 space-y-1">
+                      <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 min-w-0">
+                        <span className="text-sm font-bold text-blue-800 shrink-0">
                           Module {aIndex + 1}.{mIndex + 1}:
                         </span>
                         <input
@@ -558,44 +563,48 @@ export const CurriculumBuilderView: React.FC<CurriculumBuilderViewProps> = ({
                             updated[aIndex].modules[mIndex].title = e.target.value;
                             setLearningAreas(updated);
                           }}
-                          className="font-bold text-slate-900 text-sm bg-transparent border-b border-dashed border-slate-300 focus:border-blue-600 outline-none flex-1 py-0.5"
+                          className="font-bold text-slate-900 text-sm bg-transparent border-b border-dashed border-slate-300 focus:border-blue-600 outline-none flex-1 min-w-0 py-1"
                         />
                       </div>
                     </div>
 
-                    <div className="flex items-center space-x-1.5 shrink-0">
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                       <button
                         type="button"
                         disabled={mIndex === 0}
                         onClick={() => moveModule(area.id, mIndex, 'up')}
-                        className="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-20"
+                        className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 rounded-lg disabled:opacity-20 cursor-pointer"
                         title="Move Module Up"
+                        aria-label="Move Module Up"
                       >
-                        <ArrowUp className="w-3.5 h-3.5" />
+                        <ArrowUp className="w-4 h-4" />
                       </button>
                       <button
                         type="button"
                         disabled={mIndex === area.modules.length - 1}
                         onClick={() => moveModule(area.id, mIndex, 'down')}
-                        className="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-20"
+                        className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 rounded-lg disabled:opacity-20 cursor-pointer"
                         title="Move Module Down"
+                        aria-label="Move Module Down"
                       >
-                        <ArrowDown className="w-3.5 h-3.5" />
+                        <ArrowDown className="w-4 h-4" />
                       </button>
                       <button
                         type="button"
                         onClick={() => addTopic(area.id, mod.id)}
-                        className="py-1 px-2.5 bg-emerald-100 hover:bg-emerald-200 text-emerald-800 font-bold rounded-md text-xs flex items-center space-x-1"
+                        className="min-h-[40px] py-1.5 px-3 bg-emerald-100 hover:bg-emerald-200 text-emerald-800 font-bold rounded-md text-xs flex items-center space-x-1 cursor-pointer"
                       >
-                        <Plus className="w-3 h-3" />
+                        <Plus className="w-3.5 h-3.5" />
                         <span>Add Topic</span>
                       </button>
                       <button
                         type="button"
                         onClick={() => removeModule(area.id, mod.id)}
-                        className="p-1 text-slate-400 hover:text-red-700"
+                        className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-lg cursor-pointer"
+                        title="Delete Module"
+                        aria-label="Delete Module"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <Trash2 className="w-4 h-4" />
                       </button>
                     </div>
                   </div>
@@ -607,8 +616,8 @@ export const CurriculumBuilderView: React.FC<CurriculumBuilderViewProps> = ({
                         key={topic.id}
                         className="bg-white rounded-lg p-3 border border-slate-200 shadow-2xs space-y-2"
                       >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="flex-1 space-y-1">
+                        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+                          <div className="flex-1 min-w-0 space-y-1">
                             <input
                               type="text"
                               value={topic.title}
@@ -618,7 +627,7 @@ export const CurriculumBuilderView: React.FC<CurriculumBuilderViewProps> = ({
                                 updated[aIndex].modules[mIndex].topics[tIndex].title = e.target.value;
                                 setLearningAreas(updated);
                               }}
-                              className="font-bold text-slate-900 text-sm w-full bg-transparent border-b border-slate-200 focus:border-emerald-600 outline-none py-0.5"
+                              className="font-bold text-slate-900 text-sm w-full bg-transparent border-b border-slate-200 focus:border-emerald-600 outline-none py-1"
                             />
                             <input
                               type="text"
@@ -629,35 +638,39 @@ export const CurriculumBuilderView: React.FC<CurriculumBuilderViewProps> = ({
                                 updated[aIndex].modules[mIndex].topics[tIndex].description = e.target.value;
                                 setLearningAreas(updated);
                               }}
-                              className="text-xs text-slate-500 w-full bg-transparent outline-none py-0.5"
+                              className="text-xs text-slate-500 w-full bg-transparent outline-none py-1"
                             />
                           </div>
 
-                          <div className="flex items-center space-x-1 shrink-0">
+                          <div className="flex items-center space-x-1 shrink-0 self-end sm:self-start">
                             <button
                               type="button"
                               disabled={tIndex === 0}
                               onClick={() => moveTopic(area.id, mod.id, tIndex, 'up')}
-                              className="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-20"
+                              className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg disabled:opacity-20 cursor-pointer"
                               title="Move Topic Up"
+                              aria-label="Move Topic Up"
                             >
-                              <ArrowUp className="w-3.5 h-3.5" />
+                              <ArrowUp className="w-4 h-4" />
                             </button>
                             <button
                               type="button"
                               disabled={tIndex === mod.topics.length - 1}
                               onClick={() => moveTopic(area.id, mod.id, tIndex, 'down')}
-                              className="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-20"
+                              className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg disabled:opacity-20 cursor-pointer"
                               title="Move Topic Down"
+                              aria-label="Move Topic Down"
                             >
-                              <ArrowDown className="w-3.5 h-3.5" />
+                              <ArrowDown className="w-4 h-4" />
                             </button>
                             <button
                               type="button"
                               onClick={() => removeTopic(area.id, mod.id, topic.id)}
-                              className="p-1 text-slate-400 hover:text-red-700"
+                              className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-lg cursor-pointer"
+                              title="Delete Topic"
+                              aria-label="Delete Topic"
                             >
-                              <Trash2 className="w-3.5 h-3.5" />
+                              <Trash2 className="w-4 h-4" />
                             </button>
                           </div>
                         </div>
@@ -673,7 +686,7 @@ export const CurriculumBuilderView: React.FC<CurriculumBuilderViewProps> = ({
                                 updated[aIndex].modules[mIndex].topics[tIndex].expectedDuration = e.target.value;
                                 setLearningAreas(updated);
                               }}
-                              className="w-full text-slate-700 bg-slate-50 p-1.5 rounded-md border border-slate-200 outline-none text-sm"
+                              className="w-full min-h-[40px] text-slate-700 bg-slate-50 p-2 rounded-md border border-slate-200 outline-none text-sm"
                             />
                           </div>
                           <div>
@@ -687,7 +700,7 @@ export const CurriculumBuilderView: React.FC<CurriculumBuilderViewProps> = ({
                                 updated[aIndex].modules[mIndex].topics[tIndex].practicalActivities = e.target.value;
                                 setLearningAreas(updated);
                               }}
-                              className="w-full text-slate-700 bg-slate-50 p-1.5 rounded-md border border-slate-200 outline-none text-sm"
+                              className="w-full min-h-[40px] text-slate-700 bg-slate-50 p-2 rounded-md border border-slate-200 outline-none text-sm"
                             />
                           </div>
                           <div>
@@ -704,7 +717,7 @@ export const CurriculumBuilderView: React.FC<CurriculumBuilderViewProps> = ({
                                   .filter(Boolean);
                                 setLearningAreas(updated);
                               }}
-                              className="w-full text-slate-700 bg-slate-50 p-1.5 rounded-md border border-slate-200 outline-none text-sm"
+                              className="w-full min-h-[40px] text-slate-700 bg-slate-50 p-2 rounded-md border border-slate-200 outline-none text-sm"
                             />
                           </div>
                         </div>

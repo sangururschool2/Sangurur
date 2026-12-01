@@ -111,7 +111,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLearnerLoginSuccess }) =
   };
 
   return (
-    <div className="relative h-dvh overflow-hidden bg-slate-950 flex flex-col justify-between">
+    <div className="relative min-h-dvh overflow-x-clip bg-slate-950 flex flex-col justify-between">
       {/* Full-bleed Home / Login Page Background Image */}
       <div className="fixed inset-0 z-0 pointer-events-none select-none">
         <img
@@ -119,26 +119,26 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLearnerLoginSuccess }) =
           alt="Sangurur Comprehensive School coding classroom with learners at computers"
           className="w-full h-full object-cover object-center"
         />
-        <div className="absolute inset-0 bg-slate-950/40 backdrop-blur-[1px]" />
+        <div className="absolute inset-0 bg-slate-950/45 backdrop-blur-[1px]" />
       </div>
 
       {/* Top Banner */}
-      <div className="relative z-10 shrink-0 w-full bg-gradient-to-r from-emerald-900/95 via-emerald-800/95 to-teal-800/95 backdrop-blur-md border-b border-emerald-700/70 py-2 px-4 sm:px-6 lg:px-8 shadow-md">
-        <div className="w-full flex items-center justify-between">
-          <div className="flex items-center space-x-3">
+      <div className="relative z-10 shrink-0 w-full bg-gradient-to-r from-emerald-900/95 via-emerald-800/95 to-teal-800/95 backdrop-blur-md border-b border-emerald-700/70 py-2 px-3 sm:px-6 lg:px-8 shadow-md">
+        <div className="w-full flex items-center justify-between gap-2">
+          <div className="flex items-center space-x-2.5 sm:space-x-3 min-w-0">
             <div className="bg-white p-0.5 rounded-xl border border-white/40 shadow-xs shrink-0">
-              <SchoolLogo className="w-9 h-9 sm:w-10 sm:h-10" />
+              <SchoolLogo className="w-8 h-8 sm:w-10 sm:h-10" />
             </div>
-            <div>
-              <h1 className="text-base sm:text-lg font-extrabold text-white tracking-tight leading-tight">
+            <div className="min-w-0">
+              <h1 className="text-sm sm:text-lg font-extrabold text-white tracking-tight leading-tight truncate">
                 SANGURUR COMPREHENSIVE SCHOOL
               </h1>
-              <p className="text-xs font-semibold text-emerald-100 tracking-wider uppercase">
+              <p className="text-xs font-semibold text-emerald-100 tracking-wider uppercase truncate">
                 Motto: Think, Code, Change the World
               </p>
             </div>
           </div>
-          <div className="text-right hidden sm:block">
+          <div className="text-right hidden sm:block shrink-0">
             <span className="text-sm font-semibold text-emerald-100">
               Sangurur Digital Learner Register (SDLR)
             </span>
@@ -147,8 +147,8 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLearnerLoginSuccess }) =
       </div>
 
       {/* Main Content Card */}
-      <div className="relative z-10 flex-1 min-h-0 flex items-center justify-center px-4 py-2 sm:px-6 sm:py-3">
-        <div className="relative w-full max-w-lg max-h-full flex flex-col rounded-2xl shadow-2xl border border-white/60 overflow-hidden bg-slate-900">
+      <div className="relative z-10 flex-1 flex items-center justify-center px-3 py-4 sm:px-6 sm:py-6">
+        <div className="relative w-full max-w-lg flex flex-col rounded-2xl shadow-2xl border border-white/60 overflow-hidden bg-slate-900">
           {/* Login Card Background Image */}
           <div className="absolute inset-0 z-0 pointer-events-none select-none">
             <img
@@ -159,11 +159,11 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLearnerLoginSuccess }) =
           </div>
 
           {/* Header Strip */}
-          <div className="relative z-10 shrink-0 bg-gradient-to-r from-emerald-900/85 via-emerald-800/85 to-teal-800/80 backdrop-blur-[2px] px-5 pt-3.5 pb-3 text-white text-center border-b border-white/20">
+          <div className="relative z-10 shrink-0 bg-gradient-to-r from-emerald-900/85 via-emerald-800/85 to-teal-800/80 backdrop-blur-[2px] px-4 pt-3.5 pb-3 sm:px-5 text-white text-center border-b border-white/20">
             <div className="inline-flex bg-white p-1.5 rounded-2xl shadow-sm mb-2">
-              <SchoolLogo className="w-14 h-14 sm:w-16 sm:h-16" />
+              <SchoolLogo className="w-12 h-12 sm:w-16 sm:h-16" />
             </div>
-            <h2 className="text-lg sm:text-xl font-black tracking-tight leading-tight">
+            <h2 className="text-base sm:text-xl font-black tracking-tight leading-tight">
               SANGURUR DIGITAL LEARNER REGISTER
             </h2>
             <p className="text-emerald-100 text-xs sm:text-sm mt-0.5 font-medium">
@@ -171,20 +171,20 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLearnerLoginSuccess }) =
             </p>
 
             {/* Portal Switch Tabs */}
-            <div className="mt-3 grid grid-cols-2 p-1 bg-black/20 rounded-xl">
+            <div className="mt-3 grid grid-cols-2 p-1 bg-black/25 rounded-xl gap-1">
               <button
                 type="button"
                 onClick={() => {
                   setActivePortal('learner');
                   setError(null);
                 }}
-                className={`py-1.5 px-3 rounded-lg text-sm font-bold transition-all flex items-center justify-center space-x-1.5 ${
+                className={`min-h-[44px] py-2 px-2.5 sm:px-3 rounded-lg text-xs sm:text-sm font-bold transition-all flex items-center justify-center space-x-1.5 cursor-pointer ${
                   activePortal === 'learner'
                     ? 'bg-white text-emerald-900 shadow-sm'
-                    : 'text-white/80 hover:text-white'
+                    : 'text-white/85 hover:text-white'
                 }`}
               >
-                <User className="w-4 h-4" />
+                <User className="w-4 h-4 shrink-0" />
                 <span>Learner Portal</span>
               </button>
 
@@ -194,29 +194,29 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLearnerLoginSuccess }) =
                   setActivePortal('teacher');
                   setError(null);
                 }}
-                className={`py-1.5 px-3 rounded-lg text-sm font-bold transition-all flex items-center justify-center space-x-1.5 ${
+                className={`min-h-[44px] py-2 px-2.5 sm:px-3 rounded-lg text-xs sm:text-sm font-bold transition-all flex items-center justify-center space-x-1.5 cursor-pointer ${
                   activePortal === 'teacher'
                     ? 'bg-white text-emerald-900 shadow-sm'
-                    : 'text-white/80 hover:text-white'
+                    : 'text-white/85 hover:text-white'
                 }`}
               >
-                <ShieldCheck className="w-4 h-4" />
+                <ShieldCheck className="w-4 h-4 shrink-0" />
                 <span>Teacher & Staff</span>
               </button>
             </div>
           </div>
 
-          <div className="relative z-10 flex-1 min-h-0 overflow-y-auto px-5 py-4 sm:px-6 sm:py-5 bg-white/80 backdrop-blur-[3px]">
+          <div className="relative z-10 px-4 py-4 sm:px-6 sm:py-5 bg-white/85 backdrop-blur-[3px]">
             {error && (
               <div className="mb-3 p-2.5 bg-rose-50/95 border border-rose-200 rounded-xl flex items-start space-x-2 text-sm text-rose-800">
                 <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                <span className="flex-1">{error}</span>
+                <span className="flex-1 break-words">{error}</span>
               </div>
             )}
 
             {/* LEARNER LOGIN FORM */}
             {activePortal === 'learner' && (
-              <form onSubmit={handleLearnerSubmit} className="space-y-3">
+              <form onSubmit={handleLearnerSubmit} className="space-y-3.5">
                 {adminSdkActive === false ? (
                   <div className="bg-amber-50/95 border border-amber-200 rounded-xl p-2.5 text-xs text-amber-950">
                     <p className="font-bold">Server Admin SDK Inactive</p>
@@ -227,7 +227,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLearnerLoginSuccess }) =
                 ) : (
                   <div className="bg-blue-50/90 border border-blue-200 rounded-xl p-2.5 text-sm text-blue-900">
                     <p className="font-bold flex items-center space-x-1">
-                      <Sparkles className="w-4 h-4 text-blue-600" />
+                      <Sparkles className="w-4 h-4 text-blue-600 shrink-0" />
                       <span>Welcome to your Daily Register!</span>
                     </p>
                     <p className="mt-0.5 text-xs text-slate-700">
@@ -254,7 +254,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLearnerLoginSuccess }) =
                       placeholder="e.g. SG-LRN-2026-001"
                       value={username}
                       onChange={(e) => setUsername(e.target.value)}
-                      className="w-full pl-9 pr-3 py-2 bg-white/95 border border-slate-300 rounded-xl text-sm font-mono focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600 outline-none transition"
+                      className="w-full min-h-[44px] pl-9 pr-3 py-2.5 bg-white/95 border border-slate-300 rounded-xl text-base sm:text-sm font-mono focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600 outline-none transition"
                     />
                   </div>
                 </div>
@@ -277,13 +277,13 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLearnerLoginSuccess }) =
                       placeholder="••••••••"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
-                      className="w-full pl-9 pr-10 py-2 bg-white/95 border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600 outline-none transition"
+                      className="w-full min-h-[44px] pl-9 pr-12 py-2.5 bg-white/95 border border-slate-300 rounded-xl text-base sm:text-sm focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600 outline-none transition"
                     />
                     <button
                       type="button"
                       onClick={() => setShowLearnerPassword((prev) => !prev)}
                       aria-label={showLearnerPassword ? 'Hide password' : 'Show password'}
-                      className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-slate-600"
+                      className="absolute inset-y-0 right-0 w-11 flex items-center justify-center text-slate-500 hover:text-slate-700 cursor-pointer"
                     >
                       {showLearnerPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                     </button>
@@ -296,7 +296,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLearnerLoginSuccess }) =
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="w-full py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold rounded-xl shadow-md transition-all flex items-center justify-center space-x-2 text-base"
+                  className="w-full min-h-[46px] py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold rounded-xl shadow-md transition-all flex items-center justify-center space-x-2 text-base cursor-pointer"
                 >
                   <span>{submitting ? 'Verifying...' : 'Sign In as Learner'}</span>
                   <ArrowRight className="w-4 h-4" />
@@ -306,10 +306,10 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLearnerLoginSuccess }) =
 
             {/* TEACHER & STAFF PORTAL */}
             {activePortal === 'teacher' && (
-              <div className="space-y-2.5">
+              <div className="space-y-3">
                 <div className="bg-emerald-50/90 border border-emerald-200 rounded-xl p-2.5 text-sm text-emerald-900">
                   <p className="font-bold flex items-center space-x-1">
-                    <ShieldCheck className="w-4 h-4 text-emerald-700" />
+                    <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
                     <span>Sangurur Staff & Administrator Access</span>
                   </p>
                   <p className="mt-0.5 text-xs text-slate-700">
@@ -319,7 +319,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLearnerLoginSuccess }) =
                   </p>
                 </div>
 
-                <form onSubmit={handleTeacherSubmit} className="space-y-2.5">
+                <form onSubmit={handleTeacherSubmit} className="space-y-3">
                   <div>
                     <label className="block text-xs font-bold text-slate-800 uppercase tracking-wider mb-1">
                       Username
@@ -338,7 +338,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLearnerLoginSuccess }) =
                         placeholder="e.g. Teacher"
                         value={teacherUsername}
                         onChange={(e) => setTeacherUsername(e.target.value)}
-                        className="w-full pl-9 pr-3 py-2 bg-white/95 border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600 outline-none transition"
+                        className="w-full min-h-[44px] pl-9 pr-3 py-2.5 bg-white/95 border border-slate-300 rounded-xl text-base sm:text-sm focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600 outline-none transition"
                       />
                     </div>
                   </div>
@@ -361,13 +361,13 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLearnerLoginSuccess }) =
                         placeholder="••••••••"
                         value={teacherPassword}
                         onChange={(e) => setTeacherPassword(e.target.value)}
-                        className="w-full pl-9 pr-10 py-2 bg-white/95 border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600 outline-none transition"
+                        className="w-full min-h-[44px] pl-9 pr-12 py-2.5 bg-white/95 border border-slate-300 rounded-xl text-base sm:text-sm focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600 outline-none transition"
                       />
                       <button
                         type="button"
                         onClick={() => setShowTeacherPassword((prev) => !prev)}
                         aria-label={showTeacherPassword ? 'Hide password' : 'Show password'}
-                        className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-slate-600"
+                        className="absolute inset-y-0 right-0 w-11 flex items-center justify-center text-slate-500 hover:text-slate-700 cursor-pointer"
                       >
                         {showTeacherPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                       </button>
@@ -377,7 +377,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLearnerLoginSuccess }) =
                   <button
                     type="submit"
                     disabled={teacherSubmitting || googleSubmitting}
-                    className="w-full py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold rounded-xl shadow-md transition-all flex items-center justify-center space-x-2 text-base"
+                    className="w-full min-h-[46px] py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold rounded-xl shadow-md transition-all flex items-center justify-center space-x-2 text-base cursor-pointer"
                   >
                     <span>{teacherSubmitting ? 'Signing In...' : 'Sign In as Teacher'}</span>
                     <ArrowRight className="w-4 h-4" />
@@ -396,9 +396,9 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLearnerLoginSuccess }) =
                   type="button"
                   onClick={handleGoogleTeacherLogin}
                   disabled={loading || googleSubmitting || teacherSubmitting}
-                  className="w-full py-2 px-4 bg-white/95 hover:bg-white disabled:opacity-60 disabled:cursor-not-allowed border border-slate-300 text-slate-800 font-semibold rounded-xl shadow-xs transition-all flex items-center justify-center space-x-2 text-sm"
+                  className="w-full min-h-[44px] py-2.5 px-4 bg-white/95 hover:bg-white disabled:opacity-60 disabled:cursor-not-allowed border border-slate-300 text-slate-800 font-semibold rounded-xl shadow-xs transition-all flex items-center justify-center space-x-2 text-sm cursor-pointer"
                 >
-                  <svg className="w-4 h-4" viewBox="0 0 24 24">
+                  <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24">
                     <path
                       fill="#4285F4"
                       d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
@@ -423,7 +423,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLearnerLoginSuccess }) =
           </div>
 
           {/* Footer note */}
-          <div className="relative z-10 shrink-0 bg-white/85 backdrop-blur-xs px-5 py-2 border-t border-slate-200/80 text-center text-xs text-slate-700">
+          <div className="relative z-10 shrink-0 bg-white/85 backdrop-blur-xs px-4 sm:px-5 py-2 border-t border-slate-200/80 text-center text-xs text-slate-700">
             <span>Sangurur Comprehensive School • Kenya • </span>
             <span className="font-bold text-emerald-800">Think, Code, Change the World</span>
           </div>
@@ -431,7 +431,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLearnerLoginSuccess }) =
       </div>
 
       {/* Page Footer */}
-      <footer className="relative z-10 shrink-0 text-center py-2 text-xs text-slate-200 border-t border-white/15 bg-slate-950/65 backdrop-blur-md">
+      <footer className="relative z-10 shrink-0 text-center py-2 px-3 text-xs text-slate-200 border-t border-white/15 bg-slate-950/65 backdrop-blur-md">
         © 2026 Sangurur Comprehensive School • SDLR System v2.6.4 • Secure Education Records
       </footer>
     </div>

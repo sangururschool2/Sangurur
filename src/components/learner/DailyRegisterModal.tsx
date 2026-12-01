@@ -170,6 +170,19 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
     }
   }, [errorMessage]);
 
+  useEffect(() => {
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.body.style.overflow = prev;
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [onClose]);
+
   const isToday = selectedDate === nairobiToday;
 
   // Lookup existing register for the currently selectedDate
@@ -431,22 +444,26 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
   // Strict Duplicate Lock ONLY when selectedDate is TODAY and today is already submitted
   if (isToday && existingForSelectedDate) {
     return (
-      <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-        <div className="bg-white rounded-2xl max-w-md w-full p-6 text-center shadow-2xl border border-slate-200">
-          <div className="w-16 h-16 bg-emerald-100 text-emerald-700 rounded-full flex items-center justify-center mx-auto mb-4 ring-8 ring-emerald-50">
-            <CheckCircle className="w-9 h-9" />
+      <div
+        className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs overflow-y-auto flex items-end sm:items-center justify-center p-2 sm:p-4"
+        role="dialog"
+        aria-modal="true"
+      >
+        <div className="bg-white rounded-2xl max-w-md w-full p-5 sm:p-6 text-center shadow-2xl border border-slate-200 max-h-[92dvh] overflow-y-auto my-auto">
+          <div className="w-14 h-14 sm:w-16 sm:h-16 bg-emerald-100 text-emerald-700 rounded-full flex items-center justify-center mx-auto mb-3 sm:mb-4 ring-8 ring-emerald-50">
+            <CheckCircle className="w-8 h-8 sm:w-9 sm:h-9" />
           </div>
-          <h3 className="text-xl font-black text-slate-900">Today’s Register Completed!</h3>
+          <h3 className="text-lg sm:text-xl font-black text-slate-900">Today’s Register Completed!</h3>
           <p className="text-sm font-semibold text-emerald-800 mt-2 bg-emerald-50 p-2.5 rounded-xl border border-emerald-200">
             Your register for today ({nairobiToday}) has already been submitted.
           </p>
 
-          <div className="mt-4 text-left bg-slate-50 p-4 rounded-xl text-sm space-y-1.5 border border-slate-200">
-            <div className="flex justify-between">
+          <div className="mt-4 text-left bg-slate-50 p-3.5 sm:p-4 rounded-xl text-sm space-y-2 border border-slate-200">
+            <div className="flex flex-wrap justify-between gap-2">
               <span className="text-slate-500">Date:</span>
               <span className="font-bold text-slate-800">{existingForSelectedDate.date} (EAT)</span>
             </div>
-            <div className="flex justify-between">
+            <div className="flex flex-wrap justify-between gap-2">
               <span className="text-slate-500">Attendance:</span>
               <span className="font-bold uppercase text-emerald-700">
                 {existingForSelectedDate.status}
@@ -454,27 +471,27 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
               </span>
             </div>
             {existingForSelectedDate.didStudy === false ? (
-              <div className="flex justify-between">
+              <div className="flex flex-wrap justify-between gap-2">
                 <span className="text-slate-500">Reason:</span>
-                <span className="font-bold text-amber-800">
+                <span className="font-bold text-amber-800 break-words text-right">
                   {existingForSelectedDate.nonStudyReason || 'Did not study'}
                 </span>
               </div>
             ) : (
               <>
-                <div className="flex justify-between">
+                <div className="flex flex-wrap justify-between gap-2">
                   <span className="text-slate-500">Area Learned:</span>
-                  <span className="font-bold text-slate-800 truncate max-w-[200px]">
+                  <span className="font-bold text-slate-800 break-words text-right">
                     {existingForSelectedDate.learningAreaTitle || '—'}
                   </span>
                 </div>
-                <div className="flex justify-between">
+                <div className="flex flex-wrap justify-between gap-2">
                   <span className="text-slate-500">Topic Covered:</span>
-                  <span className="font-bold text-slate-800 truncate max-w-[200px]">
+                  <span className="font-bold text-slate-800 break-words text-right">
                     {existingForSelectedDate.topicTitle || 'N/A'}
                   </span>
                 </div>
-                <div className="flex justify-between">
+                <div className="flex flex-wrap justify-between gap-2">
                   <span className="text-slate-500">Understanding:</span>
                   <span className="font-bold uppercase text-blue-700">
                     {existingForSelectedDate.understandingLevel?.replace('_', ' ') || 'GOOD'}
@@ -492,15 +509,15 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                 setStep(1);
                 setErrorMessage(null);
               }}
-              className="w-full py-2.5 bg-blue-50 hover:bg-blue-100 text-blue-900 border border-blue-200 font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition"
+              className="w-full min-h-[44px] py-2.5 px-4 bg-blue-50 hover:bg-blue-100 text-blue-900 border border-blue-200 font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition cursor-pointer"
             >
-              <History className="w-4 h-4 text-blue-700" />
+              <History className="w-4 h-4 text-blue-700 shrink-0" />
               <span>Mark or Update a Previous Day</span>
             </button>
             <button
               type="button"
               onClick={onClose}
-              className="w-full py-2.5 bg-slate-800 text-white font-bold rounded-xl text-sm hover:bg-slate-900 transition"
+              className="w-full min-h-[44px] py-2.5 px-4 bg-slate-800 text-white font-bold rounded-xl text-sm hover:bg-slate-900 transition cursor-pointer"
             >
               Close & Return to Dashboard
             </button>
@@ -732,34 +749,40 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
-      <div className="bg-white rounded-2xl max-w-2xl w-full shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[92vh]">
+    <div
+      className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs overflow-y-auto flex items-end sm:items-center justify-center p-2 sm:p-4"
+      role="dialog"
+      aria-modal="true"
+    >
+      <div className="bg-white rounded-2xl max-w-2xl w-full shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[92dvh] my-auto">
         {/* Top Header */}
-        <div className="bg-gradient-to-r from-emerald-800 via-teal-700 to-blue-800 p-4 sm:p-5 text-white flex items-center justify-between">
-          <div className="flex items-center space-x-3">
-            <div className="w-10 h-10 rounded-xl bg-white/10 flex items-center justify-center ring-1 ring-white/20">
-              <FileCheck className="w-6 h-6 text-emerald-200" />
+        <div className="bg-gradient-to-r from-emerald-800 via-teal-700 to-blue-800 px-4 py-3.5 sm:p-5 text-white flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center space-x-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-white/10 flex items-center justify-center ring-1 ring-white/20 shrink-0">
+              <FileCheck className="w-5 h-5 sm:w-6 sm:h-6 text-emerald-200" />
             </div>
-            <div>
-              <h3 className="font-extrabold text-base tracking-tight">
+            <div className="min-w-0">
+              <h3 className="font-extrabold text-sm sm:text-base tracking-tight truncate">
                 {isToday ? 'Daily Digital Register' : `Previous Day Register (${selectedDate})`}
               </h3>
-              <p className="text-emerald-100 text-xs">
+              <p className="text-emerald-100 text-xs truncate">
                 Sangurur Comprehensive School • {cohort.name} ({cohort.code})
                 {cohortClass ? ` • ${cohortLevel?.name || cohortClass.levelName} → ${cohortClass.name}` : ''}
               </p>
             </div>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="p-1 rounded-lg text-white/70 hover:text-white hover:bg-white/10"
+            aria-label="Close register modal"
+            className="min-w-[44px] min-h-[44px] -mr-2 inline-flex items-center justify-center rounded-xl text-white/80 hover:text-white hover:bg-white/10 shrink-0 cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
         {/* Multi-Step Progress Tracker */}
-        <div className="bg-slate-100 px-4 py-2.5 border-b border-slate-200 flex items-center justify-between text-xs font-bold text-slate-600">
+        <div className="bg-slate-100 px-4 py-2.5 border-b border-slate-200 flex flex-col xs:flex-row xs:items-center sm:flex-row sm:items-center justify-between gap-2 text-xs font-bold text-slate-600 shrink-0">
           <div className="flex items-center space-x-2">
             {[1, 2, 3, 4, 5].map((s) => {
               const skipped = !didStudy && (s === 2 || s === 3);
@@ -781,7 +804,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
               );
             })}
           </div>
-          <span className="text-emerald-800 font-bold uppercase tracking-wider text-xs">
+          <span className="text-emerald-800 font-bold uppercase tracking-wider text-xs leading-snug">
             {step === 1 && 'Section A: Date, Attendance & Study Status'}
             {step === 2 && 'Section B: Area & Topic Learned'}
             {step === 3 && 'Section C: Understanding Level'}
@@ -791,7 +814,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
         </div>
 
         {/* Modal Body */}
-        <div ref={modalBodyRef} className="p-5 sm:p-6 flex-1 overflow-y-auto space-y-5">
+        <div ref={modalBodyRef} className="p-4 sm:p-6 flex-1 min-h-0 overflow-y-auto space-y-5">
           {errorMessage && (
             <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl text-sm text-rose-800 flex items-center space-x-2">
               <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
@@ -804,17 +827,17 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
             <div className="space-y-4">
               {/* Learner Metadata */}
               <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 grid grid-cols-1 sm:grid-cols-3 gap-3 text-sm">
-                <div>
+                <div className="min-w-0">
                   <span className="text-slate-500 text-xs block font-semibold">Learner</span>
-                  <span className="font-bold text-slate-900">{learner.fullName}</span>
+                  <span className="font-bold text-slate-900 break-words">{learner.fullName}</span>
                 </div>
-                <div>
+                <div className="min-w-0">
                   <span className="text-slate-500 text-xs block font-semibold">Digital ID</span>
-                  <span className="font-bold font-mono text-slate-900">{learner.learnerId}</span>
+                  <span className="font-bold font-mono text-slate-900 break-all">{learner.learnerId}</span>
                 </div>
-                <div>
+                <div className="min-w-0">
                   <span className="text-slate-500 text-xs block font-semibold">Cohort & Class</span>
-                  <span className="font-bold text-slate-900">
+                  <span className="font-bold text-slate-900 break-words">
                     {cohort.name}
                     {cohortClass ? ` • ${cohortClass.name}` : ''}
                   </span>
@@ -822,20 +845,20 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
               </div>
 
               {/* Register Date Picker (Today or Previous Day) */}
-              <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-4 space-y-2.5">
+              <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-3.5 sm:p-4 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="text-xs font-bold text-blue-950 uppercase tracking-wider flex items-center space-x-1.5">
-                    <Calendar className="w-4 h-4 text-blue-700" />
+                    <Calendar className="w-4 h-4 text-blue-700 shrink-0" />
                     <span>Select Register Date (Today or Previous Day)</span>
                   </label>
-                  <div className="flex items-center space-x-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
                     <button
                       type="button"
                       onClick={() => {
                         setSelectedDate(nairobiToday);
                         setErrorMessage(null);
                       }}
-                      className={`px-2.5 py-1 rounded-lg text-xs font-bold border transition ${
+                      className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer ${
                         selectedDate === nairobiToday
                           ? 'bg-blue-700 text-white border-blue-700'
                           : 'bg-white text-blue-800 border-blue-200 hover:bg-blue-100'
@@ -849,7 +872,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                         setSelectedDate(nairobiYesterday);
                         setErrorMessage(null);
                       }}
-                      className={`px-2.5 py-1 rounded-lg text-xs font-bold border transition ${
+                      className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer ${
                         selectedDate === nairobiYesterday
                           ? 'bg-blue-700 text-white border-blue-700'
                           : 'bg-white text-blue-800 border-blue-200 hover:bg-blue-100'
@@ -872,7 +895,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                         setErrorMessage(null);
                       }
                     }}
-                    className="px-3 py-2 bg-white border border-blue-300 rounded-xl text-sm font-bold text-slate-900 outline-none focus:ring-2 focus:ring-blue-600"
+                    className="w-full sm:w-auto min-h-[44px] px-3 py-2 bg-white border border-blue-300 rounded-xl text-base sm:text-sm font-bold text-slate-900 outline-none focus:ring-2 focus:ring-blue-600"
                   />
                   <span className="text-xs text-blue-900 font-medium">
                     {isToday
@@ -1019,7 +1042,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                             key={reason}
                             type="button"
                             onClick={() => setSelectedReasonChip(reason)}
-                            className={`px-3 py-1.5 rounded-lg text-sm font-bold border transition ${
+                            className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs sm:text-sm font-bold border transition cursor-pointer ${
                               active
                                 ? 'bg-amber-600 text-white border-amber-700 shadow-xs'
                                 : 'bg-white text-slate-700 border-amber-200 hover:bg-amber-100'
@@ -1042,7 +1065,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                           placeholder="e.g., Projector fault / Lab locked for exams..."
                           value={customReasonText}
                           onChange={(e) => setCustomReasonText(e.target.value)}
-                          className="w-full px-3 py-2 bg-white border border-amber-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-amber-600"
+                          className="w-full min-h-[44px] px-3 py-2 bg-white border border-amber-300 rounded-xl text-base sm:text-sm outline-none focus:ring-2 focus:ring-amber-600"
                         />
                       </div>
                     )}
@@ -1097,7 +1120,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                         userModifiedTopicRef.current = true;
                         setCustomAreaTitle(e.target.value);
                       }}
-                      className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-sm font-semibold outline-none focus:ring-2 focus:ring-emerald-600"
+                      className="w-full min-h-[44px] px-3 py-2 bg-white border border-slate-300 rounded-xl text-base sm:text-sm font-semibold outline-none focus:ring-2 focus:ring-emerald-600"
                     />
                   </div>
                   <div>
@@ -1112,7 +1135,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                         userModifiedTopicRef.current = true;
                         setCustomTopicTitle(e.target.value);
                       }}
-                      className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-sm font-semibold outline-none focus:ring-2 focus:ring-emerald-600"
+                      className="w-full min-h-[44px] px-3 py-2 bg-white border border-slate-300 rounded-xl text-base sm:text-sm font-semibold outline-none focus:ring-2 focus:ring-emerald-600"
                     />
                   </div>
                 </div>
@@ -1131,7 +1154,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                             userModifiedTopicRef.current = true;
                             setSelectedAreaFilter('ALL');
                           }}
-                          className={`px-2.5 py-1 rounded-lg text-xs font-bold border transition ${
+                          className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer ${
                             selectedAreaFilter === 'ALL'
                               ? 'bg-emerald-700 text-white border-emerald-700'
                               : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
@@ -1151,7 +1174,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                               );
                               if (firstInArea) setSelectedTopicId(firstInArea.topic.id);
                             }}
-                            className={`px-2.5 py-1 rounded-lg text-xs font-bold border transition ${
+                            className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer ${
                               selectedAreaFilter === area
                                 ? 'bg-emerald-700 text-white border-emerald-700'
                                 : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
@@ -1438,7 +1461,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                       }
                       value={reflectionLearned}
                       onChange={(e) => setReflectionLearned(e.target.value)}
-                      className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
+                      className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-base sm:text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
                     />
                   </div>
 
@@ -1453,7 +1476,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                           placeholder="e.g., Created my responsive holiday portfolio page..."
                           value={reflectionActivity}
                           onChange={(e) => setReflectionActivity(e.target.value)}
-                          className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
+                          className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-base sm:text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
                         />
                       </div>
 
@@ -1466,7 +1489,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                           placeholder="e.g., Positioning cards cleanly on small screens..."
                           value={reflectionDifficult}
                           onChange={(e) => setReflectionDifficult(e.target.value)}
-                          className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
+                          className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-base sm:text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
                         />
                       </div>
 
@@ -1479,7 +1502,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                           placeholder="e.g., Please demonstrate media queries once more..."
                           value={reflectionTeacherExplain}
                           onChange={(e) => setReflectionTeacherExplain(e.target.value)}
-                          className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
+                          className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-base sm:text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
                         />
                       </div>
                     </>
@@ -1507,24 +1530,24 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
               </div>
 
               <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100 text-sm">
-                <div className="p-3 flex justify-between items-center">
+                <div className="p-3 flex flex-wrap justify-between items-center gap-2">
                   <span className="text-slate-500 font-medium">Register Date:</span>
                   <span className="font-bold text-slate-900">{selectedDate} (EAT)</span>
                 </div>
-                <div className="p-3 flex justify-between items-center">
+                <div className="p-3 flex flex-wrap justify-between items-center gap-2">
                   <span className="text-slate-500 font-medium">Learner:</span>
-                  <span className="font-bold text-slate-900">
+                  <span className="font-bold text-slate-900 break-words text-right">
                     {learner.fullName} ({learner.learnerId})
                   </span>
                 </div>
-                <div className="p-3 flex justify-between items-center">
+                <div className="p-3 flex flex-wrap justify-between items-center gap-2">
                   <span className="text-slate-500 font-medium">Class / Cohort:</span>
-                  <span className="font-bold text-slate-900 text-right">
+                  <span className="font-bold text-slate-900 break-words text-right">
                     {cohort.name} ({cohort.code})
                     {cohortClass ? ` • ${cohortLevel?.name || cohortClass.levelName} → ${cohortClass.name}` : ''}
                   </span>
                 </div>
-                <div className="p-3 flex justify-between items-center">
+                <div className="p-3 flex flex-wrap justify-between items-center gap-2">
                   <span className="text-slate-500 font-medium">Attendance & Study:</span>
                   <span
                     className={`font-black uppercase px-2.5 py-0.5 rounded-full text-xs ${
@@ -1540,24 +1563,24 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                 </div>
 
                 {!didStudy ? (
-                  <div className="p-3 flex justify-between items-center bg-amber-50/50">
+                  <div className="p-3 flex flex-wrap justify-between items-center gap-2 bg-amber-50/50">
                     <span className="text-slate-500 font-medium">Reason Did Not Study:</span>
-                    <span className="font-bold text-amber-900">{effectiveNonStudyReason}</span>
+                    <span className="font-bold text-amber-900 break-words text-right">{effectiveNonStudyReason}</span>
                   </div>
                 ) : (
                   <>
-                    <div className="p-3 flex justify-between items-center">
+                    <div className="p-3 flex flex-wrap justify-between items-center gap-2">
                       <span className="text-slate-500 font-medium flex items-center space-x-1">
-                        <BookOpen className="w-4 h-4 text-emerald-700" />
+                        <BookOpen className="w-4 h-4 text-emerald-700 shrink-0" />
                         <span>Area Learned:</span>
                       </span>
-                      <span className="font-bold text-emerald-900">{resolvedAreaTitle}</span>
+                      <span className="font-bold text-emerald-900 break-words text-right">{resolvedAreaTitle}</span>
                     </div>
-                    <div className="p-3 flex justify-between items-center">
+                    <div className="p-3 flex flex-wrap justify-between items-center gap-2">
                       <span className="text-slate-500 font-medium">Topic Covered:</span>
-                      <span className="font-bold text-slate-900">{resolvedTopicTitle || 'N/A'}</span>
+                      <span className="font-bold text-slate-900 break-words text-right">{resolvedTopicTitle || 'N/A'}</span>
                     </div>
-                    <div className="p-3 flex justify-between items-center">
+                    <div className="p-3 flex flex-wrap justify-between items-center gap-2">
                       <span className="text-slate-500 font-medium">Understanding Level:</span>
                       <span className="font-black uppercase text-xs text-blue-800 bg-blue-100 px-2.5 py-0.5 rounded-full">
                         {understandingLevel.replace('_', ' ')}
@@ -1569,7 +1592,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                 {reflectionLearned && (
                   <div className="p-3">
                     <span className="text-slate-500 font-medium block">Notes / What you learned:</span>
-                    <span className="text-slate-800 italic mt-0.5 block">{reflectionLearned}</span>
+                    <span className="text-slate-800 italic mt-0.5 block break-words">{reflectionLearned}</span>
                   </div>
                 )}
               </div>
@@ -1579,28 +1602,28 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
 
         {/* Sticky Error Feedback Above Footer */}
         {errorMessage && (
-          <div className="px-4 py-2.5 bg-rose-50 border-t border-rose-200 text-xs sm:text-sm text-rose-800 font-semibold flex items-center space-x-2">
+          <div className="px-4 py-2.5 bg-rose-50 border-t border-rose-200 text-xs sm:text-sm text-rose-800 font-semibold flex items-center space-x-2 shrink-0">
             <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
-            <span>{errorMessage}</span>
+            <span className="break-words">{errorMessage}</span>
           </div>
         )}
 
         {/* Modal Footer Controls */}
-        <div className="bg-slate-50 p-4 border-t border-slate-200 flex items-center justify-between">
+        <div className="bg-slate-50 p-3.5 sm:p-4 border-t border-slate-200 flex items-center justify-between gap-2 shrink-0">
           {step > 1 ? (
             <button
               type="button"
               onClick={handlePrevStep}
-              className="py-2 px-3.5 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold rounded-xl text-sm flex items-center space-x-1.5 transition"
+              className="min-h-[44px] py-2 px-3.5 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold rounded-xl text-sm flex items-center space-x-1.5 transition cursor-pointer"
             >
-              <ArrowLeft className="w-4 h-4" />
+              <ArrowLeft className="w-4 h-4 shrink-0" />
               <span>Back</span>
             </button>
           ) : (
             <button
               type="button"
               onClick={onClose}
-              className="py-2 px-3.5 text-slate-500 hover:text-slate-700 text-sm font-semibold"
+              className="min-h-[44px] py-2 px-3.5 text-slate-600 hover:text-slate-800 hover:bg-slate-200/50 rounded-xl text-sm font-semibold cursor-pointer"
             >
               Cancel
             </button>
@@ -1610,28 +1633,28 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
             <button
               type="button"
               onClick={handleNextStep}
-              className="py-2.5 px-5 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm flex items-center space-x-1.5 transition shadow-xs"
+              className="min-h-[44px] py-2.5 px-4 sm:px-5 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm flex items-center space-x-1.5 transition shadow-xs cursor-pointer"
             >
               <span>{step === 1 && !didStudy ? 'Continue to Review' : 'Continue'}</span>
-              <ArrowRight className="w-4 h-4" />
+              <ArrowRight className="w-4 h-4 shrink-0" />
             </button>
           ) : (
             <button
               type="button"
               disabled={submitting}
               onClick={handleSubmit}
-              className="py-2.5 px-6 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm flex items-center space-x-1.5 transition shadow-md"
+              className="min-h-[44px] py-2.5 px-4 sm:px-6 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm flex items-center space-x-1.5 transition shadow-md cursor-pointer"
             >
               <span>
                 {submitting
                   ? 'Saving Register...'
                   : existingForSelectedDate && !isToday
-                  ? `Update Previous Day (${selectedDate})`
+                  ? `Update (${selectedDate})`
                   : isToday
                   ? 'Submit Today’s Register'
-                  : `Submit Register (${selectedDate})`}
+                  : `Submit (${selectedDate})`}
               </span>
-              <CheckCircle className="w-4 h-4 text-emerald-200" />
+              <CheckCircle className="w-4 h-4 text-emerald-200 shrink-0" />
             </button>
           )}
         </div>

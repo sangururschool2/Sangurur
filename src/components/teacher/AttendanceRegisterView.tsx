@@ -1,41 +1,63 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import { Cohort, Learner, DailyRegister, AttendanceStatus } from '../../types';
 import {
   verifyDailyRegister,
   correctAttendance,
   logTeacherAttendanceEntry,
   bulkUploadHistoricalAttendanceDirect,
+  markBatchAttendance,
 } from '../../services/dataService';
 import {
   exportRegistersToExcel,
-  exportRegistersToCSV,
   parseAttendanceExcel,
   downloadAttendanceUploadTemplate,
   ParsedAttendanceRow,
 } from '../../services/excelService';
 import { generateDailyAttendancePDF } from '../../services/pdfReportGenerator';
+import {
+  sortCohortsChronologically,
+  doesRegisterBelongToCohort,
+  computeCohortAttendanceStats,
+  isLearnerInCohort,
+  isPreviousHolidayCohort,
+  resolveHistoricalCohortDate,
+} from '../../utils/cohortUtils';
 import { SchoolLogo } from '../common/SchoolLogo';
 import { useAuth } from '../../context/AuthContext';
 import { auth } from '../../services/firebase';
 import { teacherFetch } from '../../utils/authHeaders';
+import { ResponsiveModal } from '../common/ResponsiveUI';
 import {
   ClipboardCheck,
-  Calendar,
   Search,
-  Filter,
   CheckCircle,
-  Clock,
+  CheckSquare,
   UserX,
-  ShieldAlert,
   FileSpreadsheet,
   Printer,
   Edit3,
   X,
   AlertCircle,
-  UserCheck,
   Upload,
   Download,
+  CalendarDays,
+  Users,
+  ZapOff,
 } from 'lucide-react';
+
+const TEACHER_NON_STUDY_REASONS = [
+  'Power blackout',
+  'Internet / Network outage',
+  'Teacher unavailable / Staff meeting',
+  'Computer lab maintenance',
+  'School assembly / Co-curricular event',
+  'Heavy rain / Weather disruption',
+  'Other reason',
+];
+
+type BatchChoice = AttendanceStatus | 'present_no_study' | '';
+type CorrectionChoice = AttendanceStatus | 'present_no_study';
+type ManualChoice = 'present_no_study' | 'absent' | 'excused';
 
 interface AttendanceRegisterViewProps {
   cohorts: Cohort[];
@@ -44,6 +66,7 @@ interface AttendanceRegisterViewProps {
   currentTeacherId: string;
   currentTeacherName: string;
   onRefresh: () => Promise<void>;
+  initialCohortFilter?: string;
 }
 
 export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
@@ -53,6 +76,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
   currentTeacherId,
   currentTeacherName,
   onRefresh,
+  initialCohortFilter = 'all',
 }) => {
   const { teacherToken } = useAuth();
   // Nairobi local date
@@ -64,26 +88,100 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
   }).format(new Date());
 
   const [selectedDate, setSelectedDate] = useState<string>(nairobiToday);
-  const [selectedCohortId, setSelectedCohortId] = useState<string>('all');
+  const [selectedCohortId, setSelectedCohortId] = useState<string>(initialCohortFilter || 'all');
   const [selectedStatus, setSelectedStatus] = useState<string>('all');
   const [searchTerm, setSearchTerm] = useState<string>('');
 
+  const orderedCohorts = useMemo(() => sortCohortsChronologically(cohorts), [cohorts]);
+  const cohortSummaries = useMemo(
+    () => computeCohortAttendanceStats(cohorts, learners, registers),
+    [cohorts, learners, registers]
+  );
+
+  const previousHolidayActions = useMemo(() => {
+    return cohortSummaries
+      .filter((s) => isPreviousHolidayCohort(s.cohort))
+      .map((s) => {
+        const cohortLearners = learners.filter((l) => isLearnerInCohort(l, s.cohort));
+        const cohortRegs = registers.filter((r) => doesRegisterBelongToCohort(r, s.cohort));
+        const loggedLearnerKeys = new Set<string>();
+        cohortRegs.forEach((r) => {
+          if (r.learnerDocId) loggedLearnerKeys.add(r.learnerDocId);
+          if (r.learnerId) loggedLearnerKeys.add(r.learnerId);
+        });
+        const unmarkedLearners = cohortLearners.filter(
+          (l) => !loggedLearnerKeys.has(l.id) && !loggedLearnerKeys.has(l.digitalId || l.learnerId)
+        );
+        return {
+          cohort: s.cohort,
+          enrolledLearners: cohortLearners,
+          unmarkedLearners,
+          targetDate: resolveHistoricalCohortDate(s.cohort, nairobiToday),
+          attendedCount: s.attendedLearnersCount,
+        };
+      });
+  }, [cohortSummaries, learners, registers, nairobiToday]);
+
+  const selectCohortRegister = useCallback(
+    (nextCohortId: string) => {
+      setSelectedCohortId(nextCohortId);
+      if (nextCohortId === 'all') return;
+      const targetCohort = cohorts.find((c) => c.id === nextCohortId);
+      if (!targetCohort) return;
+      const cohortRegs = registers.filter((r) => doesRegisterBelongToCohort(r, targetCohort));
+      const hasTodayEntry = cohortRegs.some((r) => r.date === nairobiToday);
+      if (!hasTodayEntry && cohortRegs.length > 0) {
+        setSelectedDate('');
+      }
+    },
+    [cohorts, registers, nairobiToday]
+  );
+
+  useEffect(() => {
+    if (!initialCohortFilter || initialCohortFilter === 'all') {
+      setSelectedCohortId('all');
+      return;
+    }
+    selectCohortRegister(initialCohortFilter);
+  }, [initialCohortFilter, selectCohortRegister]);
+
   // Correction Modal
   const [correctingRegister, setCorrectingRegister] = useState<DailyRegister | null>(null);
-  const [newStatus, setNewStatus] = useState<AttendanceStatus>('present');
+  const [newStatus, setNewStatus] = useState<CorrectionChoice>('present');
+  const [correctionNonStudyChip, setCorrectionNonStudyChip] = useState<string>('Power blackout');
+  const [correctionNonStudyReason, setCorrectionNonStudyReason] = useState<string>('Power blackout');
   const [correctionReason, setCorrectionReason] = useState<string>('');
   const [submittingCorrection, setSubmittingCorrection] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [correctionError, setCorrectionError] = useState<string | null>(null);
 
-  // Manual Absent/Excused Logging Modal
+  // Manual Single-Entry Logging Modal (Present - Did Not Study / Absent / Excused)
   const [showManualModal, setShowManualModal] = useState(false);
   const [manualCohortId, setManualCohortId] = useState(cohorts[0]?.id || '');
+  const [manualDate, setManualDate] = useState(nairobiToday);
   const [manualLearnerId, setManualLearnerId] = useState('');
-  const [manualStatus, setManualStatus] = useState<'absent' | 'excused'>('absent');
+  const [manualStatus, setManualStatus] = useState<ManualChoice>('absent');
+  const [manualNonStudyChip, setManualNonStudyChip] = useState<string>('Power blackout');
+  const [manualNonStudyReason, setManualNonStudyReason] = useState<string>('Power blackout');
   const [manualReason, setManualReason] = useState('');
   const [submittingManual, setSubmittingManual] = useState(false);
   const [manualError, setManualError] = useState<string | null>(null);
+
+  // Batch Roll-Call ("Mark Whole Register") Modal
+  const [showBatchModal, setShowBatchModal] = useState(false);
+  const [batchCohortId, setBatchCohortId] = useState(cohorts[0]?.id || '');
+  const [batchDate, setBatchDate] = useState(nairobiToday);
+  const [batchTopic, setBatchTopic] = useState('');
+  const [batchConflictMode, setBatchConflictMode] = useState<'skip' | 'overwrite'>('skip');
+  const [batchSearch, setBatchSearch] = useState('');
+  const [batchStatuses, setBatchStatuses] = useState<Record<string, BatchChoice>>({});
+  const [batchNonStudyChip, setBatchNonStudyChip] = useState<string>('Power blackout');
+  const [batchNonStudyReason, setBatchNonStudyReason] = useState<string>('Power blackout');
+  const [batchLearnerReasons, setBatchLearnerReasons] = useState<Record<string, string>>({});
+  const [batchSubmitting, setBatchSubmitting] = useState(false);
+  const [batchError, setBatchError] = useState<string | null>(null);
+  const [batchSuccessBanner, setBatchSuccessBanner] = useState<string | null>(null);
+  const [markingAllCohortId, setMarkingAllCohortId] = useState<string | null>(null);
 
   // Historical / Previous Dates Excel Upload Modal
   const [showUploadModal, setShowUploadModal] = useState(false);
@@ -105,16 +203,77 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
     uploadedDates: string[];
   } | null>(null);
 
+  const activeCohort = useMemo(
+    () =>
+      selectedCohortId === 'all'
+        ? null
+        : orderedCohorts.find((c) => c.id === selectedCohortId) || null,
+    [selectedCohortId, orderedCohorts]
+  );
+
+  const cohortScopedRegisters = useMemo(() => {
+    if (selectedCohortId === 'all') return registers;
+    if (activeCohort) {
+      return registers.filter((r) => doesRegisterBelongToCohort(r, activeCohort));
+    }
+    return registers.filter((r) => r.cohortId === selectedCohortId);
+  }, [registers, selectedCohortId, activeCohort]);
+
+  const cohortLoggedDates = useMemo(() => {
+    const dates = new Set<string>();
+    cohortScopedRegisters.forEach((r) => {
+      if (r.date) dates.add(r.date);
+    });
+    return Array.from(dates).sort((a, b) => b.localeCompare(a));
+  }, [cohortScopedRegisters]);
+
   // Filter registers
-  const filteredRegisters = registers.filter((r) => {
+  const filteredRegisters = cohortScopedRegisters.filter((r) => {
     const matchesDate = !selectedDate || r.date === selectedDate;
-    const matchesCohort = selectedCohortId === 'all' || r.cohortId === selectedCohortId;
-    const matchesStatus = selectedStatus === 'all' || r.status === selectedStatus;
+    const matchesStatus =
+      selectedStatus === 'all'
+        ? true
+        : selectedStatus === 'present_no_study'
+        ? r.status === 'present' && r.didStudy === false
+        : r.status === selectedStatus;
     const matchesSearch =
       r.learnerName.toLowerCase().includes(searchTerm.toLowerCase()) ||
       r.learnerId.toLowerCase().includes(searchTerm.toLowerCase());
-    return matchesDate && matchesCohort && matchesStatus && matchesSearch;
+    return matchesDate && matchesStatus && matchesSearch;
   });
+
+  const activeRegisterStats = useMemo(() => {
+    const uniqueAttended = new Set<string>();
+    let present = 0;
+    let late = 0;
+    let absent = 0;
+    let excused = 0;
+    let pending = 0;
+    filteredRegisters.forEach((r) => {
+      if (r.status === 'present') {
+        present += 1;
+        uniqueAttended.add(r.learnerDocId || r.learnerId);
+      } else if (r.status === 'late') {
+        late += 1;
+        uniqueAttended.add(r.learnerDocId || r.learnerId);
+      } else if (r.status === 'absent') {
+        absent += 1;
+      } else if (r.status === 'excused') {
+        excused += 1;
+      }
+      if (r.verificationStatus === 'pending_verification') {
+        pending += 1;
+      }
+    });
+    return {
+      uniqueAttended: uniqueAttended.size,
+      present,
+      late,
+      absent,
+      excused,
+      pending,
+    };
+  }, [filteredRegisters]);
 
   // Verify submission
   const handleVerify = async (r: DailyRegister) => {
@@ -130,7 +289,17 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
   // Open correction modal
   const handleOpenCorrection = (r: DailyRegister) => {
     setCorrectingRegister(r);
-    setNewStatus(r.status);
+    if (r.status === 'present' && r.didStudy === false) {
+      setNewStatus('present_no_study');
+      const existingReason = r.nonStudyReason || 'Power blackout';
+      const isPreset = TEACHER_NON_STUDY_REASONS.includes(existingReason);
+      setCorrectionNonStudyChip(isPreset ? existingReason : 'Other reason');
+      setCorrectionNonStudyReason(existingReason);
+    } else {
+      setNewStatus(r.status);
+      setCorrectionNonStudyChip('Power blackout');
+      setCorrectionNonStudyReason('Power blackout');
+    }
     setCorrectionReason('');
     setCorrectionError(null);
   };
@@ -144,16 +313,33 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
       return;
     }
 
+    const isNoStudyCorrection = newStatus === 'present_no_study';
+    const statedNonStudyReason = correctionNonStudyReason.trim();
+    if (isNoStudyCorrection && !statedNonStudyReason) {
+      setCorrectionError('Please state the reason why the learner was present but did not study.');
+      return;
+    }
+
+    const resolvedStatus: AttendanceStatus = isNoStudyCorrection ? 'present' : newStatus;
+    const studyOptions =
+      resolvedStatus === 'present' || resolvedStatus === 'late'
+        ? {
+            didStudy: !isNoStudyCorrection,
+            nonStudyReason: isNoStudyCorrection ? statedNonStudyReason : null,
+          }
+        : undefined;
+
     setCorrectionError(null);
     setSubmittingCorrection(true);
     try {
       await correctAttendance(
         correctingRegister,
-        newStatus,
+        resolvedStatus,
         correctionReason.trim(),
         currentTeacherId,
         currentTeacherName,
-        teacherToken
+        teacherToken,
+        studyOptions
       );
       await onRefresh();
       setCorrectingRegister(null);
@@ -164,7 +350,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
     }
   };
 
-  // Submit manual absent/excused entry
+  // Submit single-learner manual entry (Present - Did Not Study / Absent / Excused)
   const handleManualSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const cohort = cohorts.find((c) => c.id === manualCohortId);
@@ -172,6 +358,18 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
 
     if (!cohort || !learner) {
       setManualError('Please select both a valid cohort and learner.');
+      return;
+    }
+    const targetDate = manualDate || nairobiToday;
+    if (targetDate > nairobiToday) {
+      setManualError(`Register date cannot be in the future (today is ${nairobiToday}).`);
+      return;
+    }
+
+    const isNoStudy = manualStatus === 'present_no_study';
+    const statedNoStudyReason = manualNonStudyReason.trim();
+    if (isNoStudy && !statedNoStudyReason) {
+      setManualError('Please state why the learner was present but did not study (e.g. Power blackout or other reason).');
       return;
     }
 
@@ -183,13 +381,19 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
           cohortId: cohort.id,
           cohortCode: cohort.code,
           learnerDocId: learner.id,
-          learnerId: learner.learnerId,
+          learnerId: learner.digitalId || learner.learnerId,
           learnerName: learner.fullName,
-          date: selectedDate || nairobiToday,
-          status: manualStatus,
+          date: targetDate,
+          status: isNoStudy ? 'present' : manualStatus,
+          didStudy: isNoStudy ? false : undefined,
+          nonStudyReason: isNoStudy ? statedNoStudyReason : null,
           teacherId: currentTeacherId,
           teacherName: currentTeacherName,
-          reason: manualReason || `Teacher marked ${manualStatus}`,
+          reason:
+            manualReason.trim() ||
+            (isNoStudy
+              ? `Present — Did not study (${statedNoStudyReason})`
+              : `Teacher marked ${manualStatus}`),
         },
         teacherToken
       );
@@ -197,6 +401,8 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
       setShowManualModal(false);
       setManualReason('');
       setManualLearnerId('');
+      setManualNonStudyChip('Power blackout');
+      setManualNonStudyReason('Power blackout');
     } catch (err: any) {
       setManualError(err.message || 'Error logging entry');
     } finally {
@@ -213,20 +419,290 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
       programme: 'General',
     } as Cohort;
 
-    generateDailyAttendancePDF(filteredRegisters, targetCohort, selectedDate || nairobiToday);
+    generateDailyAttendancePDF(filteredRegisters, targetCohort, selectedDate || 'All Dates');
   };
 
   // Export Excel
   const handleExportExcel = () => {
+    const cohortTag = activeCohort ? activeCohort.code : 'ALL';
     exportRegistersToExcel(
       filteredRegisters,
-      `SDLR_Attendance_Register_${selectedDate || 'all'}`
+      `SDLR_Attendance_${cohortTag}_${selectedDate || 'all_dates'}`
     );
+  };
+
+  // Batch Roll-Call ("Mark Whole Register") Helpers
+  const batchTargetCohort = useMemo(
+    () => orderedCohorts.find((c) => c.id === batchCohortId) || orderedCohorts[0] || null,
+    [orderedCohorts, batchCohortId]
+  );
+
+  const batchCohortLearners = useMemo(() => {
+    if (!batchTargetCohort) return [];
+    return learners
+      .filter((l) => isLearnerInCohort(l, batchTargetCohort))
+      .sort((a, b) => (a.fullName || '').localeCompare(b.fullName || ''));
+  }, [learners, batchTargetCohort]);
+
+  const batchExistingByLearner = useMemo(() => {
+    const map = new Map<string, DailyRegister>();
+    if (!batchTargetCohort || !batchDate) return map;
+    registers.forEach((r) => {
+      if (doesRegisterBelongToCohort(r, batchTargetCohort) && r.date === batchDate) {
+        map.set(r.learnerDocId, r);
+      }
+    });
+    return map;
+  }, [registers, batchTargetCohort, batchDate]);
+
+  const filteredBatchLearners = useMemo(() => {
+    const q = batchSearch.trim().toLowerCase();
+    if (!q) return batchCohortLearners;
+    return batchCohortLearners.filter(
+      (l) =>
+        (l.fullName || '').toLowerCase().includes(q) ||
+        (l.learnerId || '').toLowerCase().includes(q) ||
+        (l.digitalId || '').toLowerCase().includes(q)
+    );
+  }, [batchCohortLearners, batchSearch]);
+
+  const batchCounts = useMemo(() => {
+    let present = 0;
+    let presentNoStudy = 0;
+    let late = 0;
+    let absent = 0;
+    let excused = 0;
+    let unmarked = 0;
+
+    batchCohortLearners.forEach((l) => {
+      const existing = batchExistingByLearner.get(l.id);
+      const chosen = batchStatuses[l.id];
+      const effective = chosen || (batchConflictMode === 'skip' && existing ? '' : '');
+      if (chosen === 'present') present += 1;
+      else if (chosen === 'present_no_study') presentNoStudy += 1;
+      else if (chosen === 'late') late += 1;
+      else if (chosen === 'absent') absent += 1;
+      else if (chosen === 'excused') excused += 1;
+      else if (!existing && !effective) unmarked += 1;
+    });
+
+    const pendingToSave = batchCohortLearners.filter((l) => {
+      const chosen = batchStatuses[l.id];
+      if (!chosen) return false;
+      if (batchConflictMode === 'skip' && batchExistingByLearner.has(l.id)) return false;
+      return true;
+    }).length;
+
+    return { present, presentNoStudy, late, absent, excused, unmarked, pendingToSave };
+  }, [batchCohortLearners, batchExistingByLearner, batchStatuses, batchConflictMode]);
+
+  const handleOpenBatchModal = () => {
+    const defaultId = selectedCohortId !== 'all' ? selectedCohortId : orderedCohorts[0]?.id || '';
+    const targetCohortObj = orderedCohorts.find((c) => c.id === defaultId);
+    const defaultDate =
+      targetCohortObj && isPreviousHolidayCohort(targetCohortObj)
+        ? resolveHistoricalCohortDate(targetCohortObj, nairobiToday)
+        : selectedDate && selectedDate <= nairobiToday
+        ? selectedDate
+        : nairobiToday;
+    setBatchCohortId(defaultId);
+    setBatchDate(defaultDate);
+    setBatchTopic('');
+    setBatchConflictMode('skip');
+    setBatchSearch('');
+    setBatchStatuses({});
+    setBatchNonStudyChip('Power blackout');
+    setBatchNonStudyReason('Power blackout');
+    setBatchLearnerReasons({});
+    setBatchError(null);
+    setShowBatchModal(true);
+  };
+
+  const handleOneTapMarkAllPresent = async (
+    cohort: Cohort,
+    learnersToMark: Learner[],
+    targetDate: string
+  ) => {
+    if (learnersToMark.length === 0 || markingAllCohortId) return;
+    setActionError(null);
+    setBatchSuccessBanner(null);
+    setMarkingAllCohortId(cohort.id);
+
+    try {
+      const entries = learnersToMark.map((l) => ({
+        learnerDocId: l.id,
+        learnerId: l.digitalId || l.learnerId || l.id,
+        learnerName: l.fullName,
+        status: 'present' as AttendanceStatus,
+        didStudy: true,
+        teacherNote: 'Previous holiday cohort register — All Present (1-tap)',
+      }));
+
+      let createdTotal = 0;
+      let skippedTotal = 0;
+      const chunkSize = 400;
+      for (let i = 0; i < entries.length; i += chunkSize) {
+        const chunk = entries.slice(i, i + chunkSize);
+        const res = await markBatchAttendance(
+          {
+            cohortId: cohort.id,
+            cohortCode: cohort.code,
+            cohortName: cohort.name,
+            date: targetDate,
+            topicTitle: `${cohort.name} — Previous Holiday Register`,
+            conflictMode: 'skip',
+            entries: chunk,
+            teacherId: currentTeacherId,
+            teacherName: currentTeacherName,
+          },
+          teacherToken
+        );
+        createdTotal += res.createdCount;
+        skippedTotal += res.skippedCount;
+      }
+
+      await onRefresh();
+      setSelectedCohortId(cohort.id);
+      setSelectedDate(targetDate);
+      setBatchSuccessBanner(
+        `${cohort.name}: Marked all ${createdTotal} learner${createdTotal === 1 ? '' : 's'} Present (${targetDate}) in one tap` +
+          (skippedTotal > 0 ? ` (${skippedTotal} already recorded)` : '') +
+          '.'
+      );
+    } catch (err: any) {
+      setActionError(
+        err?.message || `Unable to mark all ${cohort.name} learners present. Please try again.`
+      );
+    } finally {
+      setMarkingAllCohortId(null);
+    }
+  };
+
+  const handleSetAllBatchStatus = (status: BatchChoice) => {
+    setBatchStatuses((prev) => {
+      const next = { ...prev };
+      filteredBatchLearners.forEach((l) => {
+        if (status === '') {
+          delete next[l.id];
+        } else {
+          if (batchConflictMode === 'skip' && batchExistingByLearner.has(l.id)) {
+            return;
+          }
+          next[l.id] = status;
+        }
+      });
+      return next;
+    });
+  };
+
+  const handleSubmitBatchRegister = async () => {
+    if (!batchTargetCohort) {
+      setBatchError('Please select a target cohort.');
+      return;
+    }
+    if (!batchDate || batchDate > nairobiToday) {
+      setBatchError(`Please choose a valid register date on or before ${nairobiToday}.`);
+      return;
+    }
+
+    const defaultNoStudyReason = batchNonStudyReason.trim();
+    const missingReasonLearners: string[] = [];
+
+    const entriesToSave = batchCohortLearners
+      .map((l) => {
+        const chosen = batchStatuses[l.id];
+        if (!chosen) return null;
+        if (batchConflictMode === 'skip' && batchExistingByLearner.has(l.id)) return null;
+
+        if (chosen === 'present_no_study') {
+          const learnerSpecificReason = (batchLearnerReasons[l.id] || '').trim() || defaultNoStudyReason;
+          if (!learnerSpecificReason) {
+            missingReasonLearners.push(l.fullName);
+          }
+          return {
+            learnerDocId: l.id,
+            learnerId: l.digitalId || l.learnerId || l.id,
+            learnerName: l.fullName,
+            status: 'present' as AttendanceStatus,
+            didStudy: false,
+            nonStudyReason: learnerSpecificReason,
+          };
+        }
+
+        return {
+          learnerDocId: l.id,
+          learnerId: l.digitalId || l.learnerId || l.id,
+          learnerName: l.fullName,
+          status: chosen,
+          didStudy: chosen === 'present' || chosen === 'late' ? true : undefined,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+    if (entriesToSave.length === 0) {
+      setBatchError(
+        batchConflictMode === 'skip'
+          ? 'Mark at least one unmarked learner (or enable "Update existing entries") before saving.'
+          : 'Select an attendance status for at least one learner before saving.'
+      );
+      return;
+    }
+
+    if (missingReasonLearners.length > 0) {
+      setBatchError(
+        `Please state the reason why ${
+          missingReasonLearners.length === 1
+            ? missingReasonLearners[0]
+            : `${missingReasonLearners.length} learners`
+        } were present but did not study (e.g., Power blackout or other reason).`
+      );
+      return;
+    }
+
+    setBatchError(null);
+    setBatchSubmitting(true);
+    try {
+      const res = await markBatchAttendance(
+        {
+          cohortId: batchTargetCohort.id,
+          cohortCode: batchTargetCohort.code,
+          cohortName: batchTargetCohort.name,
+          date: batchDate,
+          topicTitle: batchTopic.trim() || undefined,
+          conflictMode: batchConflictMode,
+          defaultNonStudyReason: defaultNoStudyReason || undefined,
+          entries: entriesToSave,
+          teacherId: currentTeacherId,
+          teacherName: currentTeacherName,
+        },
+        teacherToken
+      );
+
+      await onRefresh();
+      setSelectedCohortId(batchTargetCohort.id);
+      setSelectedDate(batchDate);
+      setShowBatchModal(false);
+      setBatchSuccessBanner(
+        `Saved register for ${batchTargetCohort.name} (${batchDate}): ${res.createdCount} recorded` +
+          (res.updatedCount > 0 ? `, ${res.updatedCount} updated` : '') +
+          (res.skippedCount > 0 ? `, ${res.skippedCount} skipped` : '') +
+          '.'
+      );
+    } catch (err: any) {
+      setBatchError(err?.message || 'Unable to save whole cohort register. Please try again.');
+    } finally {
+      setBatchSubmitting(false);
+    }
   };
 
   // Historical Register Excel Upload Handlers
   const handleOpenUploadModal = () => {
-    setUploadCohortId(selectedCohortId !== 'all' ? selectedCohortId : cohorts[0]?.id || '');
+    const targetId = selectedCohortId !== 'all' ? selectedCohortId : orderedCohorts[0]?.id || '';
+    const targetCohort = orderedCohorts.find((c) => c.id === targetId);
+    setUploadCohortId(targetId);
+    if (targetCohort) {
+      setUploadSessionLabel(`${targetCohort.name} Attendance`);
+    }
     setUploadFile(null);
     setUploadDetectedFormat(null);
     setUploadParsedRows([]);
@@ -238,7 +714,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
   const handleDownloadAttendanceTemplate = async () => {
     const targetCohort = cohorts.find((c) => c.id === uploadCohortId);
     const cohortLearners = learners.filter((l) =>
-      uploadCohortId ? (l.assignedCohortIds || []).includes(uploadCohortId) : true
+      targetCohort ? isLearnerInCohort(l, targetCohort) : true
     );
     await downloadAttendanceUploadTemplate(cohortLearners, targetCohort?.code);
   };
@@ -404,13 +880,13 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
   return (
     <div className="space-y-6">
       {/* Top Header Card */}
-      <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="flex items-start space-x-3.5">
+      <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="flex items-start space-x-3.5 min-w-0">
           <div className="bg-white p-0.5 rounded-xl border border-slate-200 shrink-0 hidden sm:block">
             <SchoolLogo className="w-12 h-12" />
           </div>
-          <div>
-            <div className="flex items-center space-x-2">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="px-2.5 py-0.5 text-xs font-bold rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
                 Live Attendance Register
               </span>
@@ -425,47 +901,275 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:flex lg:flex-wrap items-center gap-2 shrink-0">
           <button
-            onClick={handleOpenUploadModal}
-            className="py-2 px-3.5 bg-blue-700 hover:bg-blue-800 text-white font-bold rounded-xl text-sm flex items-center space-x-1.5 transition shadow-xs"
+            type="button"
+            onClick={handleOpenBatchModal}
+            disabled={orderedCohorts.length === 0}
+            className="w-full lg:w-auto min-h-[44px] py-2 px-3.5 bg-teal-700 hover:bg-teal-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition shadow-xs cursor-pointer"
           >
-            <Upload className="w-4 h-4" />
-            <span>Upload Previous Register (Excel)</span>
+            <CheckSquare className="w-4 h-4 shrink-0" />
+            <span>Mark Whole Register</span>
           </button>
 
           <button
+            type="button"
+            onClick={handleOpenUploadModal}
+            className="w-full lg:w-auto min-h-[44px] py-2 px-3.5 bg-blue-700 hover:bg-blue-800 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition shadow-xs cursor-pointer"
+          >
+            <Upload className="w-4 h-4 shrink-0" />
+            <span>Upload Previous Register</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => {
-              setManualCohortId(cohorts[0]?.id || '');
+              setManualCohortId(
+                selectedCohortId !== 'all' ? selectedCohortId : orderedCohorts[0]?.id || ''
+              );
+              setManualDate(selectedDate && selectedDate <= nairobiToday ? selectedDate : nairobiToday);
               setManualLearnerId('');
+              setManualStatus('absent');
+              setManualNonStudyChip('Power blackout');
+              setManualNonStudyReason('Power blackout');
+              setManualReason('');
               setManualError(null);
               setShowManualModal(true);
             }}
-            className="py-2 px-3.5 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-xl text-sm flex items-center space-x-1.5 transition shadow-xs"
+            className="w-full lg:w-auto min-h-[44px] py-2 px-3.5 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition shadow-xs cursor-pointer"
           >
-            <UserX className="w-4 h-4" />
-            <span>Mark Absent / Excused</span>
+            <UserX className="w-4 h-4 shrink-0" />
+            <span>Mark Entry / Absent</span>
           </button>
 
           <button
+            type="button"
             onClick={handleExportPDF}
             disabled={filteredRegisters.length === 0}
-            className="py-2 px-3.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm flex items-center space-x-1.5 transition shadow-xs"
+            className="w-full lg:w-auto min-h-[44px] py-2 px-3.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition shadow-xs cursor-pointer"
           >
-            <Printer className="w-4 h-4 text-amber-300" />
+            <Printer className="w-4 h-4 text-amber-300 shrink-0" />
             <span>Daily PDF Report</span>
           </button>
 
           <button
+            type="button"
             onClick={handleExportExcel}
             disabled={filteredRegisters.length === 0}
-            className="py-2 px-3.5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm flex items-center space-x-1.5 transition shadow-xs"
+            className="w-full lg:w-auto min-h-[44px] py-2 px-3.5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition shadow-xs cursor-pointer"
           >
-            <FileSpreadsheet className="w-4 h-4" />
+            <FileSpreadsheet className="w-4 h-4 shrink-0" />
             <span>Export Excel</span>
           </button>
         </div>
       </div>
+
+      {batchSuccessBanner && (
+        <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl text-sm text-emerald-900 flex items-center justify-between gap-2 shadow-2xs">
+          <div className="flex items-center space-x-2">
+            <CheckCircle className="w-4 h-4 text-emerald-700 shrink-0" />
+            <span className="font-semibold">{batchSuccessBanner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setBatchSuccessBanner(null)}
+            aria-label="Dismiss confirmation"
+            className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center text-emerald-700 hover:text-emerald-950 rounded-lg cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Separate Cohort Registers Switcher */}
+      {cohortSummaries.length > 0 && (
+        <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-slate-200 shadow-xs space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center space-x-2">
+              <CalendarDays className="w-4 h-4 text-emerald-700 shrink-0" />
+              <span className="text-xs font-extrabold uppercase tracking-wider text-slate-600">
+                Cohort Attendance Registers
+              </span>
+            </div>
+            <span className="text-xs text-slate-500">
+              Each cohort maintains an independent attendance register
+            </span>
+          </div>
+
+          <div className="flex items-stretch gap-2 sdlr-scroll-x pb-1">
+            <button
+              type="button"
+              onClick={() => selectCohortRegister('all')}
+              className={`min-h-[44px] px-3.5 py-2 rounded-xl border text-left transition shrink-0 cursor-pointer ${
+                selectedCohortId === 'all'
+                  ? 'bg-slate-900 border-slate-900 text-white shadow-xs'
+                  : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <span className="block text-xs font-extrabold">All Cohort Registers</span>
+              <span
+                className={`text-xs tabular-nums-sdlr ${
+                  selectedCohortId === 'all' ? 'text-slate-300' : 'text-slate-500'
+                }`}
+              >
+                {registers.length} Total Entries
+              </span>
+            </button>
+
+            {cohortSummaries.map((s) => {
+              const isSelected = selectedCohortId === s.cohort.id;
+              return (
+                <button
+                  key={s.cohort.id}
+                  type="button"
+                  onClick={() => selectCohortRegister(s.cohort.id)}
+                  className={`min-h-[44px] px-3.5 py-2 rounded-xl border text-left transition shrink-0 cursor-pointer ${
+                    isSelected
+                      ? 'bg-emerald-700 border-emerald-700 text-white shadow-xs'
+                      : 'bg-white border-slate-200 text-slate-800 hover:border-emerald-300 hover:bg-emerald-50/40'
+                  }`}
+                >
+                  <span className="block text-xs font-extrabold whitespace-nowrap">
+                    {s.cohort.name}
+                  </span>
+                  <span
+                    className={`text-xs font-mono tabular-nums-sdlr whitespace-nowrap ${
+                      isSelected ? 'text-emerald-100' : 'text-slate-500'
+                    }`}
+                  >
+                    {s.attendedLearnersCount} Attended • {s.totalEntriesCount} Entries
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* 1-Tap Mark All Present for Previous Holiday Cohorts (April & August — No Daily Register) */}
+          {previousHolidayActions.length > 0 && (
+            <div className="bg-teal-50/80 border border-teal-200 rounded-xl p-3 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+              <div className="min-w-0">
+                <p className="text-xs font-extrabold uppercase tracking-wider text-teal-950">
+                  Previous Holiday Registers (April &amp; August — One-Tap All Present)
+                </p>
+                <p className="text-xs text-teal-800 mt-0.5">
+                  Since April and August cohorts had no daily roll call, tap once to mark all enrolled learners Present.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {previousHolidayActions.map((item) => {
+                  const isBusy = markingAllCohortId === item.cohort.id;
+                  const totalEnrolled = item.enrolledLearners.length;
+                  const unmarkedCount = item.unmarkedLearners.length;
+                  const allMarked = totalEnrolled > 0 && unmarkedCount === 0;
+                  return (
+                    <button
+                      key={item.cohort.id}
+                      type="button"
+                      disabled={isBusy || totalEnrolled === 0 || allMarked || Boolean(markingAllCohortId)}
+                      onClick={() =>
+                        handleOneTapMarkAllPresent(
+                          item.cohort,
+                          item.unmarkedLearners,
+                          item.targetDate
+                        )
+                      }
+                      className={`min-h-[44px] w-full sm:w-auto justify-center text-center px-3.5 py-2 rounded-xl text-xs font-extrabold inline-flex items-center space-x-1.5 transition shadow-2xs cursor-pointer ${
+                        allMarked
+                          ? 'bg-emerald-100 text-emerald-900 border border-emerald-300 cursor-default'
+                          : totalEnrolled === 0
+                          ? 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'
+                          : 'bg-teal-700 hover:bg-teal-800 text-white'
+                      }`}
+                    >
+                      <CheckCircle className="w-4 h-4 shrink-0" />
+                      <span>
+                        {isBusy
+                          ? `Marking ${item.cohort.name}...`
+                          : totalEnrolled === 0
+                          ? `${item.cohort.name}: No Learners`
+                          : allMarked
+                          ? `${item.cohort.name}: All ${totalEnrolled} Present ✓`
+                          : `Mark All ${item.cohort.name} Present (${unmarkedCount})`}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Active Cohort Register Stats & Logged Dates */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 pt-1 tabular-nums-sdlr">
+            <div className="bg-emerald-50/80 border border-emerald-200 rounded-xl px-3 py-2">
+              <span className="text-xs font-bold text-emerald-800 block">Attended</span>
+              <strong className="text-base font-black text-emerald-950">
+                {activeRegisterStats.uniqueAttended}
+              </strong>
+            </div>
+            <div className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
+              <span className="text-xs font-bold text-slate-600 block">Present</span>
+              <strong className="text-base font-black text-slate-900">
+                {activeRegisterStats.present}
+              </strong>
+            </div>
+            <div className="bg-amber-50/80 border border-amber-200 rounded-xl px-3 py-2">
+              <span className="text-xs font-bold text-amber-800 block">Late</span>
+              <strong className="text-base font-black text-amber-950">
+                {activeRegisterStats.late}
+              </strong>
+            </div>
+            <div className="bg-rose-50/80 border border-rose-200 rounded-xl px-3 py-2">
+              <span className="text-xs font-bold text-rose-800 block">Absent</span>
+              <strong className="text-base font-black text-rose-950">
+                {activeRegisterStats.absent}
+              </strong>
+            </div>
+            <div className="bg-indigo-50/80 border border-indigo-200 rounded-xl px-3 py-2">
+              <span className="text-xs font-bold text-indigo-800 block">Excused</span>
+              <strong className="text-base font-black text-indigo-950">
+                {activeRegisterStats.excused}
+              </strong>
+            </div>
+            <div className="bg-amber-50/50 border border-amber-200 rounded-xl px-3 py-2">
+              <span className="text-xs font-bold text-amber-800 block">Pending</span>
+              <strong className="text-base font-black text-amber-900">
+                {activeRegisterStats.pending}
+              </strong>
+            </div>
+          </div>
+
+          {cohortLoggedDates.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+              <span className="text-xs font-bold text-slate-500 mr-1">Logged Session Dates:</span>
+              <button
+                type="button"
+                onClick={() => setSelectedDate('')}
+                className={`min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-bold border transition cursor-pointer ${
+                  selectedDate === ''
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                All Dates ({cohortScopedRegisters.length})
+              </button>
+              {cohortLoggedDates.slice(0, 10).map((dt) => (
+                <button
+                  key={dt}
+                  type="button"
+                  onClick={() => setSelectedDate(dt)}
+                  className={`min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-mono font-bold border transition cursor-pointer tabular-nums-sdlr ${
+                    selectedDate === dt
+                      ? 'bg-emerald-700 text-white border-emerald-700'
+                      : 'bg-white text-slate-700 border-slate-200 hover:border-emerald-300'
+                  }`}
+                >
+                  {dt}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {actionError && (
         <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl text-sm text-rose-800 flex items-center justify-between gap-2">
@@ -473,14 +1177,19 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
             <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
             <span>{actionError}</span>
           </div>
-          <button type="button" onClick={() => setActionError(null)} className="text-rose-500 hover:text-rose-800">
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            aria-label="Dismiss error"
+            className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center text-rose-500 hover:text-rose-800 cursor-pointer"
+          >
             <X className="w-4 h-4" />
           </button>
         </div>
       )}
 
       {/* Filter Bar: Date, Cohort, Status, Search */}
-      <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-sm">
+      <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 text-sm">
         {/* Date Filter */}
         <div>
           <div className="flex items-center justify-between mb-1">
@@ -490,7 +1199,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
             <button
               type="button"
               onClick={() => setSelectedDate(selectedDate ? '' : nairobiToday)}
-              className="text-xs font-bold text-emerald-700 hover:underline"
+              className="text-xs font-bold text-emerald-700 hover:underline py-1 cursor-pointer"
             >
               {selectedDate ? 'Show All Dates' : 'Filter Today'}
             </button>
@@ -499,7 +1208,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
             type="date"
             value={selectedDate}
             onChange={(e) => setSelectedDate(e.target.value)}
-            className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-slate-800 outline-none focus:ring-2 focus:ring-emerald-600"
+            className="w-full min-h-[44px] p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-slate-800 outline-none focus:ring-2 focus:ring-emerald-600"
           />
         </div>
 
@@ -510,11 +1219,11 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
           </label>
           <select
             value={selectedCohortId}
-            onChange={(e) => setSelectedCohortId(e.target.value)}
-            className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-semibold text-slate-700 outline-none focus:ring-2 focus:ring-emerald-600"
+            onChange={(e) => selectCohortRegister(e.target.value)}
+            className="w-full min-h-[44px] p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-semibold text-slate-700 outline-none focus:ring-2 focus:ring-emerald-600"
           >
             <option value="all">All Cohorts</option>
-            {cohorts.map((c) => (
+            {orderedCohorts.map((c) => (
               <option key={c.id} value={c.id}>
                 {c.name} ({c.code})
               </option>
@@ -530,10 +1239,11 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
           <select
             value={selectedStatus}
             onChange={(e) => setSelectedStatus(e.target.value)}
-            className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-semibold text-slate-700 outline-none focus:ring-2 focus:ring-emerald-600"
+            className="w-full min-h-[44px] p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-semibold text-slate-700 outline-none focus:ring-2 focus:ring-emerald-600"
           >
             <option value="all">All Statuses</option>
             <option value="present">Present</option>
+            <option value="present_no_study">Present (Did Not Study)</option>
             <option value="late">Late</option>
             <option value="absent">Absent</option>
             <option value="excused">Excused</option>
@@ -546,13 +1256,13 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
             Learner Search:
           </label>
           <div className="relative">
-            <Search className="w-4 h-4 text-slate-400 absolute left-2.5 top-2.5 pointer-events-none" />
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               placeholder="Search by learner name or ID..."
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
-              className="w-full pl-8 pr-2.5 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm font-medium text-slate-800 outline-none focus:ring-2 focus:ring-emerald-600"
+              className="w-full min-h-[44px] pl-9 pr-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-medium text-slate-800 outline-none focus:ring-2 focus:ring-emerald-600"
             />
           </div>
         </div>
@@ -560,8 +1270,8 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
 
       {/* Attendance Table */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-        <div className="p-4 border-b border-slate-200 flex justify-between items-center bg-slate-50/60">
-          <span className="text-sm font-bold text-slate-700">
+        <div className="p-4 border-b border-slate-200 flex flex-wrap justify-between items-center gap-2 bg-slate-50/60">
+          <span className="text-sm font-bold text-slate-700 tabular-nums-sdlr">
             {filteredRegisters.length} Attendance Entries Logged
           </span>
           <span className="text-xs text-slate-500">
@@ -576,41 +1286,21 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
             <p>Select another date or click "Mark Absent / Excused" to record attendance manually.</p>
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm">
-              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold text-xs uppercase tracking-wider">
-                <tr>
-                  <th className="py-3 px-4">#</th>
-                  <th className="py-3 px-4">Learner</th>
-                  <th className="py-3 px-4">Cohort</th>
-                  <th className="py-3 px-4">Date & Time</th>
-                  <th className="py-3 px-4">Status</th>
-                  <th className="py-3 px-4">Topic Covered</th>
-                  <th className="py-3 px-4">Understanding</th>
-                  <th className="py-3 px-4">Verification</th>
-                  <th className="py-3 px-4 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 text-slate-700">
-                {filteredRegisters.map((reg, idx) => (
-                  <tr key={reg.id} className="hover:bg-slate-50/80 transition">
-                    <td className="py-3 px-4 text-slate-400">{idx + 1}</td>
-                    <td className="py-3 px-4">
-                      <strong className="text-slate-900 block">{reg.learnerName}</strong>
-                      <span className="text-xs text-slate-500 font-mono">{reg.learnerId}</span>
-                    </td>
-                    <td className="py-3 px-4 font-semibold text-slate-800">
-                      {reg.cohortCode}
-                    </td>
-                    <td className="py-3 px-4 whitespace-nowrap">
-                      <span className="font-bold block text-slate-800">{reg.date}</span>
-                      <span className="text-xs text-slate-400">
-                        {reg.timestamp ? new Date(reg.timestamp).toLocaleTimeString('en-KE', { timeZone: 'Africa/Nairobi' }) : '—'}
-                      </span>
-                    </td>
-                    <td className="py-3 px-4">
+          <>
+            {/* Mobile Card List */}
+            <div className="md:hidden divide-y divide-slate-100">
+              {filteredRegisters.map((reg) => (
+                <div key={reg.id} className="p-4 space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="font-extrabold text-slate-900 text-sm break-words">{reg.learnerName}</p>
+                      <p className="text-xs text-slate-500 font-mono break-all">
+                        {reg.learnerId} • <span className="font-sans font-semibold text-slate-700">{reg.cohortCode}</span>
+                      </p>
+                    </div>
+                    <div className="flex flex-col items-end gap-1 shrink-0">
                       <span
-                        className={`inline-block px-2 py-0.5 rounded-full font-bold uppercase text-xs ${
+                        className={`inline-block px-2.5 py-0.5 rounded-full font-bold uppercase text-xs ${
                           reg.status === 'present'
                             ? 'bg-emerald-100 text-emerald-800'
                             : reg.status === 'late'
@@ -623,584 +1313,1202 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                         {reg.status}
                       </span>
                       {reg.didStudy === false && (
-                        <span className="mt-1 block px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-900 font-bold text-xs">
+                        <span className="px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-900 font-bold text-xs">
                           Did Not Study
                         </span>
                       )}
-                    </td>
-                    <td className="py-3 px-4 max-w-[220px] font-medium text-slate-900">
-                      {reg.didStudy === false ? (
-                        <span className="text-amber-800 font-bold text-xs">
-                          Reason: {reg.nonStudyReason || 'Did not study'}
-                        </span>
-                      ) : (
-                        <div>
-                          {reg.learningAreaTitle && (
-                            <span className="block text-xs font-bold text-emerald-700 uppercase">
-                              {reg.learningAreaTitle}
-                            </span>
-                          )}
-                          <span className="truncate block">{reg.topicTitle || '—'}</span>
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-3 px-4">
-                      {reg.didStudy === false ? (
-                        <span className="text-xs font-semibold text-slate-400">N/A (No Study)</span>
-                      ) : (
-                        <span className="font-bold text-blue-700 uppercase text-xs">
-                          {reg.understandingLevel ? reg.understandingLevel.replace('_', ' ') : '—'}
-                        </span>
-                      )}
-                    </td>
-                    <td className="py-3 px-4">
+                    </div>
+                  </div>
+
+                  <div className="bg-slate-50 rounded-xl p-3 border border-slate-200/80 text-xs space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-slate-600 tabular-nums-sdlr">
+                      <span className="font-bold text-slate-800">
+                        {reg.date}
+                        {reg.timestamp
+                          ? ` • ${new Date(reg.timestamp).toLocaleTimeString('en-KE', { timeZone: 'Africa/Nairobi' })}`
+                          : ''}
+                      </span>
                       {reg.verificationStatus === 'verified' ? (
-                        <span className="text-emerald-700 font-bold text-xs flex items-center space-x-1">
+                        <span className="text-emerald-700 font-bold inline-flex items-center space-x-1">
                           <CheckCircle className="w-3.5 h-3.5" />
                           <span>Verified</span>
                         </span>
                       ) : reg.verificationStatus === 'corrected' ? (
-                        <span className="text-blue-700 font-bold text-xs">Corrected</span>
+                        <span className="text-blue-700 font-bold">Corrected</span>
                       ) : (
-                        <span className="text-amber-700 font-bold text-xs">Pending</span>
+                        <span className="text-amber-700 font-bold">Pending Verification</span>
                       )}
-                    </td>
-                    <td className="py-3 px-4 text-right space-x-1 whitespace-nowrap">
-                      {reg.verificationStatus === 'pending_verification' && (
-                        <button
-                          onClick={() => handleVerify(reg)}
-                          className="py-1.5 px-2.5 bg-emerald-100 hover:bg-emerald-200 text-emerald-800 font-bold rounded-lg text-xs transition"
-                        >
-                          Verify
-                        </button>
-                      )}
+                    </div>
+
+                    {reg.didStudy === false ? (
+                      <p className="text-amber-800 font-bold">
+                        Reason: {reg.nonStudyReason || 'Did not study'}
+                      </p>
+                    ) : (
+                      <div className="space-y-0.5">
+                        {reg.learningAreaTitle && (
+                          <span className="block font-bold text-emerald-700 uppercase">
+                            {reg.learningAreaTitle}
+                          </span>
+                        )}
+                        <p className="font-semibold text-slate-900">{reg.topicTitle || '—'}</p>
+                        <p className="text-blue-700 font-bold uppercase">
+                          Understanding: {reg.understandingLevel ? reg.understandingLevel.replace('_', ' ') : '—'}
+                        </p>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    {reg.verificationStatus === 'pending_verification' && (
                       <button
-                        onClick={() => handleOpenCorrection(reg)}
-                        className="py-1.5 px-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold transition"
-                        title="Correct attendance record"
+                        type="button"
+                        onClick={() => handleVerify(reg)}
+                        className="min-h-[44px] py-2 px-3 bg-emerald-100 hover:bg-emerald-200 text-emerald-800 font-bold rounded-xl text-xs transition cursor-pointer"
                       >
-                        <Edit3 className="w-3.5 h-3.5 inline mr-1" />
-                        <span>Correct</span>
+                        Verify Entry
                       </button>
-                    </td>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleOpenCorrection(reg)}
+                      className={`${
+                        reg.verificationStatus === 'pending_verification' ? '' : 'col-span-2'
+                      } min-h-[44px] py-2 px-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition inline-flex items-center justify-center space-x-1 cursor-pointer`}
+                      title="Correct attendance record"
+                    >
+                      <Edit3 className="w-3.5 h-3.5" />
+                      <span>Correct Record</span>
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Desktop Table */}
+            <div className="hidden md:block sdlr-scroll-x">
+              <table className="w-full min-w-[880px] text-left text-sm">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold text-xs uppercase tracking-wider">
+                  <tr>
+                    <th className="py-3 px-4">#</th>
+                    <th className="py-3 px-4">Learner</th>
+                    <th className="py-3 px-4">Cohort</th>
+                    <th className="py-3 px-4">Date & Time</th>
+                    <th className="py-3 px-4">Status</th>
+                    <th className="py-3 px-4">Topic Covered</th>
+                    <th className="py-3 px-4">Understanding</th>
+                    <th className="py-3 px-4">Verification</th>
+                    <th className="py-3 px-4 text-right">Actions</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-slate-700">
+                  {filteredRegisters.map((reg, idx) => (
+                    <tr key={reg.id} className="hover:bg-slate-50/80 transition">
+                      <td className="py-3 px-4 text-slate-400 tabular-nums-sdlr">{idx + 1}</td>
+                      <td className="py-3 px-4">
+                        <strong className="text-slate-900 block">{reg.learnerName}</strong>
+                        <span className="text-xs text-slate-500 font-mono">{reg.learnerId}</span>
+                      </td>
+                      <td className="py-3 px-4 font-semibold text-slate-800">
+                        {reg.cohortCode}
+                      </td>
+                      <td className="py-3 px-4 whitespace-nowrap tabular-nums-sdlr">
+                        <span className="font-bold block text-slate-800">{reg.date}</span>
+                        <span className="text-xs text-slate-400">
+                          {reg.timestamp ? new Date(reg.timestamp).toLocaleTimeString('en-KE', { timeZone: 'Africa/Nairobi' }) : '—'}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4">
+                        <span
+                          className={`inline-block px-2 py-0.5 rounded-full font-bold uppercase text-xs ${
+                            reg.status === 'present'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : reg.status === 'late'
+                              ? 'bg-amber-100 text-amber-800'
+                              : reg.status === 'absent'
+                              ? 'bg-rose-100 text-rose-800'
+                              : 'bg-indigo-100 text-indigo-800'
+                          }`}
+                        >
+                          {reg.status}
+                        </span>
+                        {reg.didStudy === false && (
+                          <span className="mt-1 block px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-900 font-bold text-xs">
+                            Did Not Study
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 max-w-[220px] font-medium text-slate-900">
+                        {reg.didStudy === false ? (
+                          <span className="text-amber-800 font-bold text-xs">
+                            Reason: {reg.nonStudyReason || 'Did not study'}
+                          </span>
+                        ) : (
+                          <div>
+                            {reg.learningAreaTitle && (
+                              <span className="block text-xs font-bold text-emerald-700 uppercase">
+                                {reg.learningAreaTitle}
+                              </span>
+                            )}
+                            <span className="truncate block">{reg.topicTitle || '—'}</span>
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-4">
+                        {reg.didStudy === false ? (
+                          <span className="text-xs font-semibold text-slate-400">N/A (No Study)</span>
+                        ) : (
+                          <span className="font-bold text-blue-700 uppercase text-xs">
+                            {reg.understandingLevel ? reg.understandingLevel.replace('_', ' ') : '—'}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4">
+                        {reg.verificationStatus === 'verified' ? (
+                          <span className="text-emerald-700 font-bold text-xs flex items-center space-x-1">
+                            <CheckCircle className="w-3.5 h-3.5" />
+                            <span>Verified</span>
+                          </span>
+                        ) : reg.verificationStatus === 'corrected' ? (
+                          <span className="text-blue-700 font-bold text-xs">Corrected</span>
+                        ) : (
+                          <span className="text-amber-700 font-bold text-xs">Pending</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-right space-x-1 whitespace-nowrap">
+                        {reg.verificationStatus === 'pending_verification' && (
+                          <button
+                            type="button"
+                            onClick={() => handleVerify(reg)}
+                            className="py-1.5 px-2.5 bg-emerald-100 hover:bg-emerald-200 text-emerald-800 font-bold rounded-lg text-xs transition cursor-pointer"
+                          >
+                            Verify
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleOpenCorrection(reg)}
+                          className="py-1.5 px-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold transition cursor-pointer"
+                          title="Correct attendance record"
+                        >
+                          <Edit3 className="w-3.5 h-3.5 inline mr-1" />
+                          <span>Correct</span>
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </div>
 
       {/* CORRECTION MODAL WITH AUDIT TRAIL (Section 11 requirement) */}
-      {correctingRegister && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden">
-            <div className="bg-slate-900 p-5 text-white flex justify-between items-center">
-              <div>
-                <h3 className="font-extrabold text-base tracking-tight">
-                  Correct Attendance Record
-                </h3>
-                <p className="text-slate-300 text-xs">
-                  Administrative Correction & Audit Trail
-                </p>
+      <ResponsiveModal
+        open={Boolean(correctingRegister)}
+        onClose={() => setCorrectingRegister(null)}
+        maxWidthClass="max-w-md"
+        headerVariant="slate"
+        title="Correct Attendance Record"
+        subtitle="Administrative Correction & Audit Trail"
+      >
+        {correctingRegister && (
+          <form onSubmit={handleSubmitCorrection} className="p-4 sm:p-6 space-y-4">
+            {correctionError && (
+              <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-sm text-rose-800 flex items-center space-x-2">
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                <span>{correctionError}</span>
               </div>
-              <button
-                onClick={() => setCorrectingRegister(null)}
-                className="text-white/70 hover:text-white"
-              >
-                <X className="w-5 h-5" />
-              </button>
+            )}
+
+            <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 text-sm space-y-1">
+              <p className="break-words">
+                <strong>Learner:</strong> {correctingRegister.learnerName} ({correctingRegister.learnerId})
+              </p>
+              <p>
+                <strong>Session Date:</strong> {correctingRegister.date}
+              </p>
+              <p>
+                <strong>Current Status:</strong>{' '}
+                <span className="font-bold uppercase text-slate-900">
+                  {correctingRegister.status}
+                </span>
+              </p>
             </div>
 
-            <form onSubmit={handleSubmitCorrection} className="p-6 space-y-4">
-              {correctionError && (
-                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-sm text-rose-800 flex items-center space-x-2">
-                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
-                  <span>{correctionError}</span>
-                </div>
-              )}
-
-              <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 text-sm space-y-1">
-                <p>
-                  <strong>Learner:</strong> {correctingRegister.learnerName} (
-                  {correctingRegister.learnerId})
-                </p>
-                <p>
-                  <strong>Session Date:</strong> {correctingRegister.date}
-                </p>
-                <p>
-                  <strong>Current Status:</strong>{' '}
-                  <span className="font-bold uppercase text-slate-900">
-                    {correctingRegister.status}
-                  </span>
-                </p>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
-                  New Attendance Status *
-                </label>
-                <select
-                  value={newStatus}
-                  onChange={(e) => setNewStatus(e.target.value as AttendanceStatus)}
-                  className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-bold focus:ring-2 focus:ring-slate-900 outline-none"
-                >
-                  <option value="present">Present</option>
-                  <option value="late">Late</option>
-                  <option value="absent">Absent</option>
-                  <option value="excused">Excused</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
-                  Reason for Correction (Audit Log) *
-                </label>
-                <textarea
-                  rows={3}
-                  required
-                  placeholder="e.g. Student arrived at 08:35 due to school bus delay; marked Excused..."
-                  value={correctionReason}
-                  onChange={(e) => setCorrectionReason(e.target.value)}
-                  className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-slate-900 outline-none"
-                />
-                <p className="text-xs text-slate-500 mt-1">
-                  * Note: Your name ({currentTeacherName}) and timestamp will be permanently stored in the audit history.
-                </p>
-              </div>
-
-              <div className="flex justify-end space-x-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setCorrectingRegister(null)}
-                  className="py-2 px-4 text-sm text-slate-600 font-semibold"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={submittingCorrection}
-                  className="py-2.5 px-5 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-sm shadow-md transition"
-                >
-                  {submittingCorrection ? 'Logging Correction...' : 'Save Correction'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* MANUAL ABSENT / EXCUSED LOGGING MODAL */}
-      {showManualModal && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-slate-200 overflow-hidden">
-            <div className="bg-amber-700 p-5 text-white flex justify-between items-center">
-              <div>
-                <h3 className="font-extrabold text-base tracking-tight">
-                  Record Absent or Excused Learner
-                </h3>
-                <p className="text-amber-100 text-xs">
-                  Official Teacher Attendance Control
-                </p>
-              </div>
-              <button
-                onClick={() => setShowManualModal(false)}
-                className="text-white/70 hover:text-white"
+            <div>
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                New Attendance Status *
+              </label>
+              <select
+                value={newStatus}
+                onChange={(e) => setNewStatus(e.target.value as CorrectionChoice)}
+                className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-bold focus:ring-2 focus:ring-slate-900 outline-none"
               >
-                <X className="w-5 h-5" />
-              </button>
+                <option value="present">Present (Studied)</option>
+                <option value="present_no_study">Present — Did Not Study (Power blackout / Other)</option>
+                <option value="late">Late</option>
+                <option value="absent">Absent</option>
+                <option value="excused">Excused</option>
+              </select>
             </div>
 
-            <form onSubmit={handleManualSubmit} className="p-6 space-y-4">
-              {manualError && (
-                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-sm text-rose-800 flex items-center space-x-2">
-                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
-                  <span>{manualError}</span>
+            {newStatus === 'present_no_study' && (
+              <div className="bg-amber-50 border border-amber-200 rounded-xl p-3.5 space-y-2.5">
+                <div className="flex items-center space-x-1.5 text-amber-950 font-extrabold text-xs uppercase tracking-wider">
+                  <ZapOff className="w-4 h-4 text-amber-700 shrink-0" />
+                  <span>Reason Learner Did Not Study *</span>
                 </div>
-              )}
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
-                  Cohort / Class *
-                </label>
-                <select
-                  value={manualCohortId}
-                  onChange={(e) => {
-                    setManualCohortId(e.target.value);
-                    setManualLearnerId('');
-                  }}
-                  className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-amber-600 outline-none"
-                >
-                  {cohorts.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} ({c.code})
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
-                  Select Learner *
-                </label>
-                <select
-                  required
-                  value={manualLearnerId}
-                  onChange={(e) => setManualLearnerId(e.target.value)}
-                  className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-amber-600 outline-none"
-                >
-                  <option value="">Choose learner...</option>
-                  {learners
-                    .filter((l) =>
-                      manualCohortId ? (l.assignedCohortIds || []).includes(manualCohortId) : true
-                    )
-                    .map((lr) => (
-                      <option key={lr.id} value={lr.id}>
-                        {lr.fullName} ({lr.learnerId})
-                      </option>
-                    ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
-                  Attendance Status *
-                </label>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setManualStatus('absent')}
-                    className={`py-2 px-3 rounded-xl border text-sm font-bold capitalize transition ${
-                      manualStatus === 'absent'
-                        ? 'bg-rose-50 border-rose-500 text-rose-800'
-                        : 'bg-white border-slate-200 text-slate-600'
-                    }`}
-                  >
-                    Absent (Unexcused)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setManualStatus('excused')}
-                    className={`py-2 px-3 rounded-xl border text-sm font-bold capitalize transition ${
-                      manualStatus === 'excused'
-                        ? 'bg-indigo-50 border-indigo-500 text-indigo-800'
-                        : 'bg-white border-slate-200 text-slate-600'
-                    }`}
-                  >
-                    Excused (Medical / Permission)
-                  </button>
+                <div className="flex flex-wrap gap-1.5">
+                  {TEACHER_NON_STUDY_REASONS.map((r) => {
+                    const active = correctionNonStudyChip === r;
+                    return (
+                      <button
+                        key={r}
+                        type="button"
+                        onClick={() => {
+                          setCorrectionNonStudyChip(r);
+                          setCorrectionNonStudyReason(r === 'Other reason' ? '' : r);
+                        }}
+                        className={`min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-bold border transition cursor-pointer ${
+                          active
+                            ? 'bg-amber-600 text-white border-amber-700'
+                            : 'bg-white text-slate-700 border-amber-200 hover:bg-amber-100'
+                        }`}
+                      >
+                        {r}
+                      </button>
+                    );
+                  })}
                 </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
-                  Teacher Notes / Reason
-                </label>
-                <textarea
-                  rows={2}
-                  placeholder="e.g. Guardian informed school of hospital appointment..."
-                  value={manualReason}
-                  onChange={(e) => setManualReason(e.target.value)}
-                  className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-amber-600 outline-none"
-                />
-              </div>
-
-              <div className="flex justify-end space-x-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowManualModal(false)}
-                  className="py-2 px-4 text-sm text-slate-600 font-semibold"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={submittingManual || !manualLearnerId}
-                  className="py-2.5 px-5 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm shadow-md transition"
-                >
-                  {submittingManual ? 'Saving Entry...' : 'Record Attendance'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* HISTORICAL / PREVIOUS DATES EXCEL REGISTER UPLOAD MODAL */}
-      {showUploadModal && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-3xl w-full shadow-2xl border border-slate-200 overflow-hidden max-h-[92vh] flex flex-col">
-            <div className="bg-blue-900 p-5 text-white flex justify-between items-center shrink-0">
-              <div>
-                <h3 className="font-extrabold text-base tracking-tight">
-                  Upload Previous Dates Attendance Register (Excel)
-                </h3>
-                <p className="text-blue-200 text-xs">
-                  Import past sessions such as April Holiday, August Holiday, or paper registers into Firestore
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowUploadModal(false)}
-                className="text-white/70 hover:text-white"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="p-6 overflow-y-auto space-y-5 text-sm">
-              {uploadError && (
-                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 flex items-start space-x-2">
-                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                  <span>{uploadError}</span>
-                </div>
-              )}
-
-              {uploadResult && (
-                <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl space-y-2">
-                  <div className="flex items-center space-x-2 text-emerald-900 font-extrabold text-base">
-                    <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" />
-                    <span>Previous Dates Register Uploaded Successfully</span>
-                  </div>
-                  <p className="text-emerald-800">
-                    <strong>{uploadResult.createdCount}</strong> new entries created •{' '}
-                    <strong>{uploadResult.updatedCount}</strong> updated •{' '}
-                    <strong>{uploadResult.skippedCount}</strong> skipped (already existed)
-                    {uploadResult.failedCount > 0 ? ` • ${uploadResult.failedCount} failed` : ''}.
-                  </p>
-                  {uploadResult.uploadedDates.length > 0 && (
-                    <p className="text-xs text-emerald-700 font-mono">
-                      Dates synced: {uploadResult.uploadedDates.join(', ')}
-                    </p>
-                  )}
-                  {uploadResult.errors.length > 0 && (
-                    <div className="mt-2 p-2.5 bg-white border border-rose-200 rounded-lg text-xs text-rose-700 max-h-24 overflow-y-auto space-y-0.5">
-                      {uploadResult.errors.map((errMsg, i) => (
-                        <p key={i}>• {errMsg}</p>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Step 1: Cohort, Holiday/Session Label, Conflict Mode */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
-                    Default Target Cohort *
-                  </label>
-                  <select
-                    value={uploadCohortId}
-                    onChange={(e) => setUploadCohortId(e.target.value)}
-                    className="w-full p-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-semibold focus:ring-2 focus:ring-blue-600 outline-none"
-                  >
-                    {cohorts.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name} ({c.code})
-                      </option>
-                    ))}
-                  </select>
-                  <p className="text-xs text-slate-500 mt-1">
-                    Used whenever a row does not specify a Cohort Code column.
-                  </p>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
-                    Session / Holiday Label
+                  <label className="block text-xs font-bold text-amber-900 mb-1">
+                    State Exact Reason *
                   </label>
                   <input
                     type="text"
-                    placeholder="e.g. April Holiday Attendance"
-                    value={uploadSessionLabel}
-                    onChange={(e) => setUploadSessionLabel(e.target.value)}
-                    className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-semibold focus:ring-2 focus:ring-blue-600 outline-none"
+                    required
+                    placeholder="e.g., Power blackout, generator fault, or other reason..."
+                    value={correctionNonStudyReason}
+                    onChange={(e) => setCorrectionNonStudyReason(e.target.value)}
+                    className="w-full min-h-[40px] px-3 py-1.5 bg-white border border-amber-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-amber-600"
                   />
-                  <div className="flex flex-wrap gap-1.5 mt-1.5">
-                    {[
-                      'April Holiday Attendance',
-                      'August Holiday Attendance',
-                      'December Holiday Bootcamp',
-                    ].map((preset) => (
-                      <button
-                        key={preset}
-                        type="button"
-                        onClick={() => setUploadSessionLabel(preset)}
-                        className={`px-2 py-0.5 rounded-md text-xs font-bold border transition ${
-                          uploadSessionLabel === preset
-                            ? 'bg-blue-50 border-blue-400 text-blue-800'
-                            : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
-                        }`}
-                      >
-                        {preset.replace(' Attendance', '')}
-                      </button>
-                    ))}
-                  </div>
                 </div>
               </div>
+            )}
 
-              {/* Duplicate Date Handling + Template Download */}
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 bg-slate-50 border border-slate-200 rounded-xl">
-                <div className="space-y-1">
-                  <span className="text-xs font-bold text-slate-700 uppercase tracking-wider block">
-                    If a learner already has a record on that date:
-                  </span>
-                  <div className="flex items-center space-x-4 text-sm">
-                    <label className="flex items-center space-x-1.5 cursor-pointer font-semibold text-slate-700">
-                      <input
-                        type="radio"
-                        name="conflictMode"
-                        checked={uploadConflictMode === 'skip'}
-                        onChange={() => setUploadConflictMode('skip')}
-                        className="accent-blue-700"
-                      />
-                      <span>Skip existing record</span>
-                    </label>
-                    <label className="flex items-center space-x-1.5 cursor-pointer font-semibold text-slate-700">
-                      <input
-                        type="radio"
-                        name="conflictMode"
-                        checked={uploadConflictMode === 'overwrite'}
-                        onChange={() => setUploadConflictMode('overwrite')}
-                        className="accent-blue-700"
-                      />
-                      <span>Update existing (with audit log)</span>
-                    </label>
-                  </div>
-                </div>
+            <div>
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                Reason for Correction (Audit Log) *
+              </label>
+              <textarea
+                rows={3}
+                required
+                placeholder="e.g. Student arrived at 08:35 due to school bus delay; or power blackout prevented class study..."
+                value={correctionReason}
+                onChange={(e) => setCorrectionReason(e.target.value)}
+                className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-slate-900 outline-none"
+              />
+              <p className="text-xs text-slate-500 mt-1">
+                * Note: Your name ({currentTeacherName}) and timestamp will be permanently stored in the audit history.
+              </p>
+            </div>
 
-                <button
-                  type="button"
-                  onClick={handleDownloadAttendanceTemplate}
-                  className="py-2 px-3 bg-white hover:bg-emerald-50 border border-emerald-300 text-emerald-800 font-bold rounded-xl text-sm flex items-center space-x-1.5 transition shrink-0 shadow-xs"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>Download Excel Template</span>
-                </button>
+            <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setCorrectingRegister(null)}
+                className="w-full sm:w-auto min-h-[44px] py-2 px-4 text-sm text-slate-600 font-semibold hover:bg-slate-100 rounded-xl transition cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={submittingCorrection}
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-5 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-sm shadow-md transition cursor-pointer"
+              >
+                {submittingCorrection ? 'Logging Correction...' : 'Save Correction'}
+              </button>
+            </div>
+          </form>
+        )}
+      </ResponsiveModal>
+
+      {/* MANUAL SINGLE-LEARNER REGISTER MODAL (PRESENT NO STUDY / ABSENT / EXCUSED) */}
+      <ResponsiveModal
+        open={showManualModal}
+        onClose={() => setShowManualModal(false)}
+        maxWidthClass="max-w-lg"
+        headerVariant="amber"
+        title="Record Learner Attendance Entry"
+        subtitle="Mark Present (Did Not Study), Absent, or Excused"
+      >
+        <form onSubmit={handleManualSubmit} className="p-4 sm:p-6 space-y-4">
+          {manualError && (
+            <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-sm text-rose-800 flex items-center space-x-2">
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+              <span>{manualError}</span>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                Cohort / Class *
+              </label>
+              <select
+                value={manualCohortId}
+                onChange={(e) => {
+                  setManualCohortId(e.target.value);
+                  setManualLearnerId('');
+                }}
+                className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-amber-600 outline-none"
+              >
+                {orderedCohorts.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name} ({c.code})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                Session Date *
+              </label>
+              <input
+                type="date"
+                required
+                max={nairobiToday}
+                value={manualDate}
+                onChange={(e) => setManualDate(e.target.value)}
+                className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-bold focus:ring-2 focus:ring-amber-600 outline-none"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+              Select Learner *
+            </label>
+            <select
+              required
+              value={manualLearnerId}
+              onChange={(e) => setManualLearnerId(e.target.value)}
+              className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-amber-600 outline-none"
+            >
+              <option value="">Choose learner...</option>
+              {learners
+                .filter((l) => {
+                  const targetCohort = cohorts.find((c) => c.id === manualCohortId);
+                  return targetCohort ? isLearnerInCohort(l, targetCohort) : true;
+                })
+                .map((lr) => (
+                  <option key={lr.id} value={lr.id}>
+                    {lr.fullName} ({lr.digitalId || lr.learnerId})
+                  </option>
+                ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+              Attendance & Study Status *
+            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => setManualStatus('present_no_study')}
+                className={`min-h-[44px] py-2 px-3 rounded-xl border text-xs font-bold transition cursor-pointer ${
+                  manualStatus === 'present_no_study'
+                    ? 'bg-amber-50 border-amber-600 text-amber-950 ring-1 ring-amber-500'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                Present — Did Not Study
+              </button>
+              <button
+                type="button"
+                onClick={() => setManualStatus('absent')}
+                className={`min-h-[44px] py-2 px-3 rounded-xl border text-xs font-bold transition cursor-pointer ${
+                  manualStatus === 'absent'
+                    ? 'bg-rose-50 border-rose-500 text-rose-800 ring-1 ring-rose-400'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                Absent (Unexcused)
+              </button>
+              <button
+                type="button"
+                onClick={() => setManualStatus('excused')}
+                className={`min-h-[44px] py-2 px-3 rounded-xl border text-xs font-bold transition cursor-pointer ${
+                  manualStatus === 'excused'
+                    ? 'bg-indigo-50 border-indigo-500 text-indigo-800 ring-1 ring-indigo-400'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                Excused (Permission)
+              </button>
+            </div>
+          </div>
+
+          {manualStatus === 'present_no_study' && (
+            <div className="bg-amber-50 border border-amber-200 rounded-xl p-3.5 space-y-2.5">
+              <div className="flex items-center space-x-1.5 text-amber-950 font-extrabold text-xs uppercase tracking-wider">
+                <ZapOff className="w-4 h-4 text-amber-700 shrink-0" />
+                <span>Why Could Learner Not Study? *</span>
               </div>
-
-              {/* Step 2: File Picker */}
-              <div className="border-2 border-dashed border-slate-300 hover:border-blue-500 rounded-2xl p-5 text-center space-y-2 transition bg-slate-50/50">
-                <FileSpreadsheet className="w-8 h-8 text-blue-700 mx-auto" />
-                <div>
-                  <p className="font-bold text-slate-800 text-sm">
-                    {uploadFile ? uploadFile.name : 'Select Previous Register Excel / CSV Workbook'}
-                  </p>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Supports row-by-row sheets (Date, Digital ID / Learner Name, Status) or multi-date attendance grids (date columns).
-                  </p>
-                </div>
-                <label className="inline-flex items-center space-x-1.5 py-2 px-4 bg-blue-700 hover:bg-blue-800 text-white font-bold rounded-xl text-sm cursor-pointer transition shadow-xs">
-                  <Upload className="w-4 h-4" />
-                  <span>{uploadParsing ? 'Reading Workbook...' : 'Choose Excel File (.xlsx, .xls, .csv)'}</span>
-                  <input
-                    type="file"
-                    accept=".xlsx,.xls,.csv"
-                    onChange={handleUploadFileChange}
-                    className="hidden"
-                  />
+              <div className="flex flex-wrap gap-1.5">
+                {TEACHER_NON_STUDY_REASONS.map((r) => {
+                  const active = manualNonStudyChip === r;
+                  return (
+                    <button
+                      key={r}
+                      type="button"
+                      onClick={() => {
+                        setManualNonStudyChip(r);
+                        setManualNonStudyReason(r === 'Other reason' ? '' : r);
+                      }}
+                      className={`min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-bold border transition cursor-pointer ${
+                        active
+                          ? 'bg-amber-600 text-white border-amber-700'
+                          : 'bg-white text-slate-700 border-amber-200 hover:bg-amber-100'
+                      }`}
+                    >
+                      {r}
+                    </button>
+                  );
+                })}
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-amber-900 mb-1">
+                  State Exact Reason *
                 </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g., Power blackout, computer fault, or state other reason..."
+                  value={manualNonStudyReason}
+                  onChange={(e) => setManualNonStudyReason(e.target.value)}
+                  className="w-full min-h-[40px] px-3 py-1.5 bg-white border border-amber-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-amber-600"
+                />
               </div>
+            </div>
+          )}
 
-              {/* Step 3: Preview Parsed Rows */}
-              {uploadParsedRows.length > 0 && (
-                <div className="border border-slate-200 rounded-xl overflow-hidden">
-                  <div className="px-4 py-2.5 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center space-x-2">
-                      <span className="font-bold text-slate-800 text-sm">
-                        Preview ({uploadParsedRows.length} entries
-                        {uploadDetectedFormat === 'matrix' ? ' • Multi-Date Grid Detected' : ''})
-                      </span>
-                      <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold text-xs">
-                        {uploadParsedRows.filter((r) => r.isValid).length} Valid
-                      </span>
-                      {uploadParsedRows.some((r) => !r.isValid) && (
-                        <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 font-bold text-xs">
-                          {uploadParsedRows.filter((r) => !r.isValid).length} Invalid
-                        </span>
-                      )}
-                    </div>
-                    <span className="text-xs text-slate-500 font-mono">
-                      Unique Dates: {new Set(uploadParsedRows.filter((r) => r.isValid).map((r) => r.date)).size}
-                    </span>
-                  </div>
+          <div>
+            <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+              Teacher Notes (Optional)
+            </label>
+            <textarea
+              rows={2}
+              placeholder={
+                manualStatus === 'present_no_study'
+                  ? 'Optional additional note about the session...'
+                  : 'e.g. Guardian informed school of hospital appointment...'
+              }
+              value={manualReason}
+              onChange={(e) => setManualReason(e.target.value)}
+              className="w-full p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-amber-600 outline-none"
+            />
+          </div>
 
-                  <div className="overflow-x-auto max-h-56">
-                    <table className="w-full text-left text-xs">
-                      <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold sticky top-0">
-                        <tr>
-                          <th className="py-2 px-3">Date</th>
-                          <th className="py-2 px-3">Learner</th>
-                          <th className="py-2 px-3">Status</th>
-                          <th className="py-2 px-3">Topic / Notes</th>
-                          <th className="py-2 px-3">Validation</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {uploadParsedRows.slice(0, 100).map((row, idx) => (
-                          <tr key={idx} className={row.isValid ? 'bg-white' : 'bg-rose-50/70'}>
-                            <td className="py-2 px-3 font-mono font-bold text-slate-800 whitespace-nowrap">
-                              {row.date || '—'}
-                            </td>
-                            <td className="py-2 px-3">
-                              <span className="font-bold text-slate-900 block">{row.learnerName || '—'}</span>
-                              <span className="text-xs text-slate-500 font-mono">{row.learnerId || 'No ID'}</span>
-                            </td>
-                            <td className="py-2 px-3 uppercase font-bold text-slate-800">
-                              {row.status || '—'}
-                            </td>
-                            <td className="py-2 px-3 text-slate-600 max-w-[200px] truncate">
-                              {row.topicTitle || row.teacherNote || uploadSessionLabel || '—'}
-                            </td>
-                            <td className="py-2 px-3">
-                              {row.isValid ? (
-                                <span className="text-emerald-700 font-bold">Ready</span>
-                              ) : (
-                                <span className="text-rose-700 font-semibold">{row.errors.join('; ')}</span>
-                              )}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+          <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setShowManualModal(false)}
+              className="w-full sm:w-auto min-h-[44px] py-2 px-4 text-sm text-slate-600 font-semibold hover:bg-slate-100 rounded-xl transition cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submittingManual || !manualLearnerId}
+              className="w-full sm:w-auto min-h-[44px] py-2.5 px-5 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm shadow-md transition cursor-pointer"
+            >
+              {submittingManual ? 'Saving Entry...' : 'Record Attendance'}
+            </button>
+          </div>
+        </form>
+      </ResponsiveModal>
+
+      {/* HISTORICAL / PREVIOUS DATES EXCEL REGISTER UPLOAD MODAL */}
+      <ResponsiveModal
+        open={showUploadModal}
+        onClose={() => setShowUploadModal(false)}
+        maxWidthClass="max-w-3xl"
+        headerVariant="blue"
+        title="Upload Previous Dates Attendance Register (Excel)"
+        subtitle="Import past sessions such as April Holiday, August Holiday, or paper registers into Firestore"
+        footer={
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <span className="text-xs text-slate-500">
+              Uploaded historical records are marked verified and logged in the audit trail.
+            </span>
+            <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowUploadModal(false)}
+                className="w-full sm:w-auto min-h-[44px] py-2 px-4 text-sm text-slate-600 font-semibold hover:bg-slate-200/70 rounded-xl transition cursor-pointer"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={handleSubmitHistoricalUpload}
+                disabled={
+                  uploadSubmitting ||
+                  uploadParsedRows.filter((r) => r.isValid).length === 0
+                }
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-5 bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm shadow-md transition flex items-center justify-center space-x-1.5 cursor-pointer"
+              >
+                <Upload className="w-4 h-4 shrink-0" />
+                <span>
+                  {uploadSubmitting
+                    ? 'Uploading Register...'
+                    : `Upload ${uploadParsedRows.filter((r) => r.isValid).length} Valid Entries`}
+                </span>
+              </button>
+            </div>
+          </div>
+        }
+      >
+        <div className="p-4 sm:p-6 space-y-5 text-sm">
+          {uploadError && (
+            <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 flex items-start space-x-2">
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <span>{uploadError}</span>
+            </div>
+          )}
+
+          {uploadResult && (
+            <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl space-y-2">
+              <div className="flex items-center space-x-2 text-emerald-900 font-extrabold text-base">
+                <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>Previous Dates Register Uploaded Successfully</span>
+              </div>
+              <p className="text-emerald-800">
+                <strong>{uploadResult.createdCount}</strong> new entries created •{' '}
+                <strong>{uploadResult.updatedCount}</strong> updated •{' '}
+                <strong>{uploadResult.skippedCount}</strong> skipped (already existed)
+                {uploadResult.failedCount > 0 ? ` • ${uploadResult.failedCount} failed` : ''}.
+              </p>
+              {uploadResult.uploadedDates.length > 0 && (
+                <p className="text-xs text-emerald-700 font-mono break-words">
+                  Dates synced: {uploadResult.uploadedDates.join(', ')}
+                </p>
+              )}
+              {uploadResult.errors.length > 0 && (
+                <div className="mt-2 p-2.5 bg-white border border-rose-200 rounded-lg text-xs text-rose-700 max-h-24 overflow-y-auto space-y-0.5">
+                  {uploadResult.errors.map((errMsg, i) => (
+                    <p key={i}>• {errMsg}</p>
+                  ))}
                 </div>
               )}
             </div>
+          )}
 
-            <div className="p-4 border-t border-slate-200 bg-slate-50 flex justify-between items-center shrink-0">
-              <span className="text-xs text-slate-500">
-                Uploaded historical records are marked verified and logged in the audit trail.
-              </span>
-              <div className="flex items-center space-x-2">
-                <button
-                  type="button"
-                  onClick={() => setShowUploadModal(false)}
-                  className="py-2 px-4 text-sm text-slate-600 font-semibold"
-                >
-                  Close
-                </button>
-                <button
-                  type="button"
-                  onClick={handleSubmitHistoricalUpload}
-                  disabled={
-                    uploadSubmitting ||
-                    uploadParsedRows.filter((r) => r.isValid).length === 0
-                  }
-                  className="py-2.5 px-5 bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm shadow-md transition flex items-center space-x-1.5"
-                >
-                  <Upload className="w-4 h-4" />
-                  <span>
-                    {uploadSubmitting
-                      ? 'Uploading Register...'
-                      : `Upload ${uploadParsedRows.filter((r) => r.isValid).length} Valid Entries`}
-                  </span>
-                </button>
+          {/* Step 1: Cohort, Holiday/Session Label, Conflict Mode */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                Default Target Cohort *
+              </label>
+              <select
+                value={uploadCohortId}
+                onChange={(e) => setUploadCohortId(e.target.value)}
+                className="w-full min-h-[44px] p-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-semibold focus:ring-2 focus:ring-blue-600 outline-none"
+              >
+                {cohorts.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name} ({c.code})
+                  </option>
+                ))}
+              </select>
+              <p className="text-xs text-slate-500 mt-1">
+                Used whenever a row does not specify a Cohort Code column.
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                Session / Holiday Label
+              </label>
+              <input
+                type="text"
+                placeholder="e.g. April Holiday Attendance"
+                value={uploadSessionLabel}
+                onChange={(e) => setUploadSessionLabel(e.target.value)}
+                className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-semibold focus:ring-2 focus:ring-blue-600 outline-none"
+              />
+              <div className="flex flex-wrap gap-1.5 mt-1.5">
+                {[
+                  'April Holiday Attendance',
+                  'August Holiday Attendance',
+                  'December Holiday Bootcamp',
+                ].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setUploadSessionLabel(preset)}
+                    className={`min-h-[36px] px-2.5 py-1 rounded-md text-xs font-bold border transition cursor-pointer ${
+                      uploadSessionLabel === preset
+                        ? 'bg-blue-50 border-blue-400 text-blue-800'
+                        : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    {preset.replace(' Attendance', '')}
+                  </button>
+                ))}
               </div>
             </div>
           </div>
+
+          {/* Duplicate Date Handling + Template Download */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 bg-slate-50 border border-slate-200 rounded-xl">
+            <div className="space-y-1.5">
+              <span className="text-xs font-bold text-slate-700 uppercase tracking-wider block">
+                If a learner already has a record on that date:
+              </span>
+              <div className="flex flex-col xs:flex-row xs:items-center gap-2 xs:gap-4 text-sm">
+                <label className="flex items-center space-x-2 cursor-pointer font-semibold text-slate-700 min-h-[36px]">
+                  <input
+                    type="radio"
+                    name="conflictMode"
+                    checked={uploadConflictMode === 'skip'}
+                    onChange={() => setUploadConflictMode('skip')}
+                    className="w-4 h-4 accent-blue-700"
+                  />
+                  <span>Skip existing record</span>
+                </label>
+                <label className="flex items-center space-x-2 cursor-pointer font-semibold text-slate-700 min-h-[36px]">
+                  <input
+                    type="radio"
+                    name="conflictMode"
+                    checked={uploadConflictMode === 'overwrite'}
+                    onChange={() => setUploadConflictMode('overwrite')}
+                    className="w-4 h-4 accent-blue-700"
+                  />
+                  <span>Update existing (with audit log)</span>
+                </label>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleDownloadAttendanceTemplate}
+              className="w-full sm:w-auto min-h-[44px] py-2 px-3 bg-white hover:bg-emerald-50 border border-emerald-300 text-emerald-800 font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition shrink-0 shadow-xs cursor-pointer"
+            >
+              <Download className="w-4 h-4 shrink-0" />
+              <span>Download Excel Template</span>
+            </button>
+          </div>
+
+          {/* Step 2: File Picker */}
+          <div className="border-2 border-dashed border-slate-300 hover:border-blue-500 rounded-2xl p-5 text-center space-y-2.5 transition bg-slate-50/50">
+            <FileSpreadsheet className="w-8 h-8 text-blue-700 mx-auto" />
+            <div>
+              <p className="font-bold text-slate-800 text-sm break-words">
+                {uploadFile ? uploadFile.name : 'Select Previous Register Excel / CSV Workbook'}
+              </p>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Supports row-by-row sheets (Date, Digital ID / Learner Name, Status) or multi-date attendance grids (date columns).
+              </p>
+            </div>
+            <label className="inline-flex items-center justify-center space-x-1.5 min-h-[44px] py-2 px-4 bg-blue-700 hover:bg-blue-800 text-white font-bold rounded-xl text-sm cursor-pointer transition shadow-xs">
+              <Upload className="w-4 h-4" />
+              <span>{uploadParsing ? 'Reading Workbook...' : 'Choose Excel File (.xlsx, .xls, .csv)'}</span>
+              <input
+                type="file"
+                accept=".xlsx,.xls,.csv"
+                onChange={handleUploadFileChange}
+                className="hidden"
+              />
+            </label>
+          </div>
+
+          {/* Step 3: Preview Parsed Rows */}
+          {uploadParsedRows.length > 0 && (
+            <div className="border border-slate-200 rounded-xl overflow-hidden">
+              <div className="px-4 py-2.5 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-bold text-slate-800 text-sm">
+                    Preview ({uploadParsedRows.length} entries
+                    {uploadDetectedFormat === 'matrix' ? ' • Multi-Date Grid Detected' : ''})
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold text-xs">
+                    {uploadParsedRows.filter((r) => r.isValid).length} Valid
+                  </span>
+                  {uploadParsedRows.some((r) => !r.isValid) && (
+                    <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 font-bold text-xs">
+                      {uploadParsedRows.filter((r) => !r.isValid).length} Invalid
+                    </span>
+                  )}
+                </div>
+                <span className="text-xs text-slate-500 font-mono tabular-nums-sdlr">
+                  Unique Dates: {new Set(uploadParsedRows.filter((r) => r.isValid).map((r) => r.date)).size}
+                </span>
+              </div>
+
+              <div className="sdlr-scroll-x max-h-56 overflow-y-auto">
+                <table className="w-full min-w-[540px] text-left text-xs">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold sticky top-0">
+                    <tr>
+                      <th className="py-2 px-3">Date</th>
+                      <th className="py-2 px-3">Learner</th>
+                      <th className="py-2 px-3">Status</th>
+                      <th className="py-2 px-3">Topic / Notes</th>
+                      <th className="py-2 px-3">Validation</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {uploadParsedRows.slice(0, 100).map((row, idx) => (
+                      <tr key={idx} className={row.isValid ? 'bg-white' : 'bg-rose-50/70'}>
+                        <td className="py-2 px-3 font-mono font-bold text-slate-800 whitespace-nowrap">
+                          {row.date || '—'}
+                        </td>
+                        <td className="py-2 px-3">
+                          <span className="font-bold text-slate-900 block">{row.learnerName || '—'}</span>
+                          <span className="text-xs text-slate-500 font-mono">{row.learnerId || 'No ID'}</span>
+                        </td>
+                        <td className="py-2 px-3 uppercase font-bold text-slate-800">
+                          {row.status || '—'}
+                        </td>
+                        <td className="py-2 px-3 text-slate-600 max-w-[200px] truncate">
+                          {row.topicTitle || row.teacherNote || uploadSessionLabel || '—'}
+                        </td>
+                        <td className="py-2 px-3">
+                          {row.isValid ? (
+                            <span className="text-emerald-700 font-bold">Ready</span>
+                          ) : (
+                            <span className="text-rose-700 font-semibold">{row.errors.join('; ')}</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
         </div>
-      )}
+      </ResponsiveModal>
+
+      {/* MARK WHOLE REGISTER (BATCH ROLL CALL) MODAL */}
+      <ResponsiveModal
+        open={showBatchModal}
+        onClose={() => !batchSubmitting && setShowBatchModal(false)}
+        closeDisabled={batchSubmitting}
+        maxWidthClass="max-w-5xl"
+        headerVariant="emerald"
+        title="Mark Whole Cohort Register (Roll Call)"
+        subtitle="Mark all individual learners at once — including Present (Did Not Study) for power blackouts or other disruptions"
+        icon={<CheckSquare className="w-5 h-5" />}
+        footer={
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold tabular-nums-sdlr">
+              <span className="px-2 py-1 rounded-lg bg-emerald-100 text-emerald-900">
+                Present: {batchCounts.present}
+              </span>
+              {batchCounts.presentNoStudy > 0 && (
+                <span className="px-2 py-1 rounded-lg bg-amber-100 border border-amber-300 text-amber-950">
+                  Present (No Study): {batchCounts.presentNoStudy}
+                </span>
+              )}
+              <span className="px-2 py-1 rounded-lg bg-blue-100 text-blue-900">
+                Late: {batchCounts.late}
+              </span>
+              <span className="px-2 py-1 rounded-lg bg-rose-100 text-rose-900">
+                Absent: {batchCounts.absent}
+              </span>
+              <span className="px-2 py-1 rounded-lg bg-indigo-100 text-indigo-900">
+                Excused: {batchCounts.excused}
+              </span>
+            </div>
+
+            <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={batchSubmitting}
+                onClick={() => setShowBatchModal(false)}
+                className="w-full sm:w-auto min-h-[44px] py-2 px-4 text-sm text-slate-700 font-semibold hover:bg-slate-200/70 rounded-xl transition cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleSubmitBatchRegister}
+                disabled={batchSubmitting || batchCounts.pendingToSave === 0}
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm shadow-md transition inline-flex items-center justify-center space-x-1.5 cursor-pointer"
+              >
+                <CheckCircle className="w-4 h-4 shrink-0" />
+                <span>
+                  {batchSubmitting
+                    ? 'Saving Register...'
+                    : `Save Register (${batchCounts.pendingToSave} ${
+                        batchCounts.pendingToSave === 1 ? 'Learner' : 'Learners'
+                      })`}
+                </span>
+              </button>
+            </div>
+          </div>
+        }
+      >
+        <div className="p-4 sm:p-5 space-y-4">
+          {batchError && (
+            <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-sm text-rose-800 flex items-start space-x-2">
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <span>{batchError}</span>
+            </div>
+          )}
+
+          {/* Cohort, Date, Topic & Existing Entry Policy */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                Cohort Register *
+              </label>
+              <select
+                value={batchTargetCohort?.id || ''}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setBatchCohortId(nextId);
+                  const nextCohort = orderedCohorts.find((c) => c.id === nextId);
+                  if (nextCohort && isPreviousHolidayCohort(nextCohort)) {
+                    setBatchDate(resolveHistoricalCohortDate(nextCohort, nairobiToday));
+                  }
+                  setBatchStatuses({});
+                  setBatchLearnerReasons({});
+                  setBatchError(null);
+                }}
+                className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-bold text-slate-800 focus:ring-2 focus:ring-emerald-600 outline-none"
+              >
+                {orderedCohorts.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name} ({c.code})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                Session Date *
+              </label>
+              <input
+                type="date"
+                max={nairobiToday}
+                value={batchDate}
+                onChange={(e) => {
+                  setBatchDate(e.target.value);
+                  setBatchStatuses({});
+                  setBatchLearnerReasons({});
+                  setBatchError(null);
+                }}
+                className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-bold text-slate-800 focus:ring-2 focus:ring-emerald-600 outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                Lesson / Session Topic (Optional)
+              </label>
+              <input
+                type="text"
+                placeholder="e.g. Introduction to Scratch"
+                value={batchTopic}
+                onChange={(e) => setBatchTopic(e.target.value)}
+                className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-medium text-slate-800 focus:ring-2 focus:ring-emerald-600 outline-none"
+              />
+            </div>
+          </div>
+
+          {/* Search & Bulk Quick-Mark Toolbar */}
+          <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  placeholder="Filter learners by name or ID..."
+                  value={batchSearch}
+                  onChange={(e) => setBatchSearch(e.target.value)}
+                  className="w-full min-h-[40px] pl-9 pr-3 py-1.5 bg-white border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-600"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 text-xs font-semibold text-slate-700">
+                <label className="inline-flex items-center space-x-1.5 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="batchConflictMode"
+                    checked={batchConflictMode === 'skip'}
+                    onChange={() => setBatchConflictMode('skip')}
+                    className="accent-emerald-700"
+                  />
+                  <span>Skip already marked</span>
+                </label>
+                <label className="inline-flex items-center space-x-1.5 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="batchConflictMode"
+                    checked={batchConflictMode === 'overwrite'}
+                    onChange={() => setBatchConflictMode('overwrite')}
+                    className="accent-emerald-700"
+                  />
+                  <span>Update existing too</span>
+                </label>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-xs font-bold text-slate-600 mr-1">Mark all visible:</span>
+              <button
+                type="button"
+                onClick={() => handleSetAllBatchStatus('present')}
+                className="min-h-[36px] px-3 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold transition cursor-pointer"
+              >
+                All Present
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSetAllBatchStatus('present_no_study')}
+                className="min-h-[36px] px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold transition inline-flex items-center space-x-1 cursor-pointer"
+              >
+                <ZapOff className="w-3.5 h-3.5 shrink-0" />
+                <span>All Present (Did Not Study)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSetAllBatchStatus('late')}
+                className="min-h-[36px] px-3 py-1 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold transition cursor-pointer"
+              >
+                All Late
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSetAllBatchStatus('absent')}
+                className="min-h-[36px] px-3 py-1 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-xs font-bold transition cursor-pointer"
+              >
+                All Absent
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSetAllBatchStatus('excused')}
+                className="min-h-[36px] px-3 py-1 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-bold transition cursor-pointer"
+              >
+                All Excused
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSetAllBatchStatus('')}
+                className="min-h-[36px] px-3 py-1 rounded-lg bg-white hover:bg-slate-200 border border-slate-300 text-slate-700 text-xs font-bold transition cursor-pointer"
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+
+          {/* Reason Panel when any learner is marked Present — Did Not Study */}
+          {batchCounts.presentNoStudy > 0 && (
+            <div className="bg-amber-50 border border-amber-300 rounded-xl p-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center space-x-2 text-amber-950 font-extrabold text-xs uppercase tracking-wider">
+                  <ZapOff className="w-4 h-4 text-amber-700 shrink-0" />
+                  <span>Reason for &ldquo;Present — Did Not Study&rdquo; *</span>
+                </div>
+                <span className="text-xs font-semibold text-amber-900">
+                  Applies to all Present (No Study) entries unless overridden per learner
+                </span>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {TEACHER_NON_STUDY_REASONS.map((r) => {
+                  const active = batchNonStudyChip === r;
+                  return (
+                    <button
+                      key={r}
+                      type="button"
+                      onClick={() => {
+                        setBatchNonStudyChip(r);
+                        setBatchNonStudyReason(r === 'Other reason' ? '' : r);
+                        setBatchError(null);
+                      }}
+                      className={`min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-bold border transition cursor-pointer ${
+                        active
+                          ? 'bg-amber-600 text-white border-amber-700 shadow-2xs'
+                          : 'bg-white text-slate-700 border-amber-200 hover:bg-amber-100'
+                      }`}
+                    >
+                      {r}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-amber-950 mb-1">
+                  State Reason (e.g., Power blackout or other reason) *
+                </label>
+                <input
+                  type="text"
+                  placeholder="Type exact reason learners did not study (e.g., Power blackout from 9:00 AM)..."
+                  value={batchNonStudyReason}
+                  onChange={(e) => {
+                    setBatchNonStudyReason(e.target.value);
+                    setBatchError(null);
+                  }}
+                  className="w-full min-h-[40px] px-3 py-1.5 bg-white border border-amber-300 rounded-xl text-sm font-medium text-slate-900 outline-none focus:ring-2 focus:ring-amber-600"
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Individual Learners Roll-Call List */}
+          {batchCohortLearners.length === 0 ? (
+            <div className="p-6 text-center bg-slate-50 rounded-xl border border-slate-200 space-y-1.5">
+              <Users className="w-7 h-7 text-slate-400 mx-auto" />
+              <p className="text-sm font-bold text-slate-800">
+                No learners enrolled in {batchTargetCohort?.name || 'this cohort'} yet
+              </p>
+              <p className="text-xs text-slate-600">
+                Assign or register learners into this cohort from Learner Management first.
+              </p>
+            </div>
+          ) : filteredBatchLearners.length === 0 ? (
+            <div className="p-5 text-center text-sm text-slate-600 bg-slate-50 rounded-xl border border-slate-200">
+              No learners match "{batchSearch}".
+            </div>
+          ) : (
+            <div className="border border-slate-200 rounded-xl divide-y divide-slate-100 max-h-[44vh] overflow-y-auto">
+              {filteredBatchLearners.map((learner, idx) => {
+                const existing = batchExistingByLearner.get(learner.id);
+                const isLockedBySkip = Boolean(existing && batchConflictMode === 'skip');
+                const chosen = batchStatuses[learner.id] || '';
+                const digitalId = learner.digitalId || learner.learnerId;
+
+                return (
+                  <div
+                    key={learner.id}
+                    className={`p-3 space-y-2 ${
+                      isLockedBySkip
+                        ? 'bg-slate-50/80'
+                        : chosen === 'present_no_study'
+                        ? 'bg-amber-50/40'
+                        : 'bg-white hover:bg-slate-50/60'
+                    }`}
+                  >
+                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-bold text-slate-500 tabular-nums-sdlr">
+                            {idx + 1}.
+                          </span>
+                          <p className="text-sm font-extrabold text-slate-900 break-words">
+                            {learner.fullName}
+                          </p>
+                          {existing && (
+                            <span className="px-2 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-blue-900 text-xs font-bold uppercase">
+                              Logged: {existing.status}
+                              {existing.didStudy === false ? ' (No Study)' : ''}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-600 font-mono mt-0.5 break-all">
+                          {digitalId}
+                          {learner.grade ? (
+                            <span className="font-sans font-semibold text-slate-600"> • {learner.grade}</span>
+                          ) : null}
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-2 xs:grid-cols-3 md:grid-cols-5 gap-1.5 shrink-0">
+                        {(
+                          [
+                            {
+                              value: 'present' as BatchChoice,
+                              label: 'Present',
+                              active: 'bg-emerald-700 text-white border-emerald-700',
+                            },
+                            {
+                              value: 'present_no_study' as BatchChoice,
+                              label: 'Present (No Study)',
+                              active: 'bg-amber-600 text-white border-amber-700',
+                            },
+                            {
+                              value: 'late' as BatchChoice,
+                              label: 'Late',
+                              active: 'bg-blue-700 text-white border-blue-700',
+                            },
+                            {
+                              value: 'absent' as BatchChoice,
+                              label: 'Absent',
+                              active: 'bg-rose-700 text-white border-rose-700',
+                            },
+                            {
+                              value: 'excused' as BatchChoice,
+                              label: 'Excused',
+                              active: 'bg-indigo-700 text-white border-indigo-700',
+                            },
+                          ] as const
+                        ).map((opt) => {
+                          const isSelected = chosen === opt.value;
+                          return (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              disabled={isLockedBySkip}
+                              onClick={() =>
+                                setBatchStatuses((prev) => ({
+                                  ...prev,
+                                  [learner.id]: prev[learner.id] === opt.value ? '' : opt.value,
+                                }))
+                              }
+                              className={`min-h-[42px] px-2 py-1.5 rounded-xl border text-xs font-bold leading-tight text-center transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                                isSelected
+                                  ? opt.active
+                                  : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {chosen === 'present_no_study' && !isLockedBySkip && (
+                      <div className="flex flex-col sm:flex-row sm:items-center gap-2 pl-0 sm:pl-5">
+                        <label className="text-xs font-bold text-amber-900 shrink-0">
+                          Learner Reason:
+                        </label>
+                        <input
+                          type="text"
+                          placeholder={
+                            batchNonStudyReason.trim()
+                              ? `Uses "${batchNonStudyReason.trim()}" — or type a specific reason for ${learner.fullName}...`
+                              : `State why ${learner.fullName} did not study (e.g., Power blackout or other reason)...`
+                          }
+                          value={batchLearnerReasons[learner.id] ?? ''}
+                          onChange={(e) => {
+                            setBatchLearnerReasons((prev) => ({
+                              ...prev,
+                              [learner.id]: e.target.value,
+                            }));
+                            setBatchError(null);
+                          }}
+                          className="flex-1 min-h-[36px] px-3 py-1 bg-white border border-amber-300 rounded-lg text-xs font-medium text-slate-900 outline-none focus:ring-2 focus:ring-amber-600"
+                        />
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </ResponsiveModal>
     </div>
   );
 };

@@ -6,11 +6,11 @@ import {
   Copy,
   Eye,
   Sparkles,
-  X,
   GitBranch,
   Plus,
   ArrowLeft,
 } from 'lucide-react';
+import { ResponsiveModal } from '../common/ResponsiveUI';
 
 interface CurriculumLibraryViewProps {
   curricula: Curriculum[];
@@ -75,30 +75,30 @@ export const CurriculumLibraryView: React.FC<CurriculumLibraryViewProps> = ({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2 shrink-0">
           <div className="inline-flex bg-slate-100 p-1 rounded-xl border border-slate-200">
             <button
               type="button"
               onClick={() => setActiveSubView('library')}
-              className={`px-3 py-1.5 rounded-lg text-sm font-bold flex items-center space-x-1.5 transition ${
+              className={`flex-1 sm:flex-initial min-h-[44px] px-3 py-2 rounded-lg text-sm font-bold flex items-center justify-center space-x-1.5 transition cursor-pointer ${
                 activeSubView === 'library'
                   ? 'bg-white text-emerald-800 shadow-2xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <BookOpen className="w-4 h-4" />
+              <BookOpen className="w-4 h-4 shrink-0" />
               <span>Library ({curricula.length})</span>
             </button>
             <button
               type="button"
               onClick={() => setActiveSubView('builder')}
-              className={`px-3 py-1.5 rounded-lg text-sm font-bold flex items-center space-x-1.5 transition ${
+              className={`flex-1 sm:flex-initial min-h-[44px] px-3 py-2 rounded-lg text-sm font-bold flex items-center justify-center space-x-1.5 transition cursor-pointer ${
                 activeSubView === 'builder'
                   ? 'bg-white text-emerald-800 shadow-2xs'
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <GitBranch className="w-4 h-4" />
+              <GitBranch className="w-4 h-4 shrink-0" />
               <span>Curriculum Builder</span>
             </button>
           </div>
@@ -106,9 +106,9 @@ export const CurriculumLibraryView: React.FC<CurriculumLibraryViewProps> = ({
           <button
             type="button"
             onClick={() => openInBuilder(null)}
-            className="py-2 px-3.5 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm flex items-center space-x-1.5 shadow-xs transition"
+            className="w-full sm:w-auto min-h-[44px] py-2 px-3.5 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 shadow-xs transition cursor-pointer"
           >
-            <Plus className="w-4 h-4" />
+            <Plus className="w-4 h-4 shrink-0" />
             <span>Build New Curriculum</span>
           </button>
         </div>
@@ -116,16 +116,16 @@ export const CurriculumLibraryView: React.FC<CurriculumLibraryViewProps> = ({
 
       {activeSubView === 'builder' ? (
         <div className="space-y-4">
-          <div className="flex items-center justify-between bg-emerald-50 border border-emerald-200 px-4 py-2.5 rounded-xl text-sm">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-emerald-50 border border-emerald-200 px-4 py-2.5 rounded-xl text-sm">
             <button
               type="button"
               onClick={() => setActiveSubView('library')}
-              className="font-bold text-emerald-800 hover:text-emerald-950 flex items-center space-x-1.5"
+              className="min-h-[44px] font-bold text-emerald-800 hover:text-emerald-950 flex items-center space-x-1.5 cursor-pointer self-start"
             >
-              <ArrowLeft className="w-4 h-4" />
+              <ArrowLeft className="w-4 h-4 shrink-0" />
               <span>Back to Curriculum Templates Library</span>
             </button>
-            <span className="text-emerald-700 font-semibold">
+            <span className="text-emerald-700 font-semibold break-words">
               {builderTarget ? `Customizing: ${builderTarget.title}` : 'Creating New Curriculum Blueprint'}
             </span>
           </div>
@@ -144,8 +144,9 @@ export const CurriculumLibraryView: React.FC<CurriculumLibraryViewProps> = ({
               {categories.map((cat) => (
                 <button
                   key={cat}
+                  type="button"
                   onClick={() => setSelectedCategory(cat)}
-                  className={`py-1.5 px-3 rounded-xl text-sm font-bold transition ${
+                  className={`min-h-[44px] py-2 px-3.5 rounded-xl text-sm font-bold transition cursor-pointer ${
                     selectedCategory === cat
                       ? 'bg-emerald-700 text-white shadow-xs'
                       : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'
@@ -156,14 +157,14 @@ export const CurriculumLibraryView: React.FC<CurriculumLibraryViewProps> = ({
               ))}
             </div>
 
-            <div className="flex items-center space-x-2 bg-emerald-50 border border-emerald-200 px-3 py-1.5 rounded-xl text-sm text-emerald-900 font-semibold">
-              <Sparkles className="w-4 h-4 text-emerald-600" />
-              <span>{curricula.length} Curricula Available</span>
+            <div className="flex items-center space-x-2 bg-emerald-50 border border-emerald-200 px-3 py-2 rounded-xl text-sm text-emerald-900 font-semibold">
+              <Sparkles className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span className="tabular-nums-sdlr">{curricula.length} Curricula Available</span>
             </div>
           </div>
 
       {/* Curricula Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 sm:gap-5">
         {filtered.map((curr) => {
           const totalTopics = curr.learningAreas.reduce(
             (acc, la) => acc + la.modules.reduce((mAcc, mod) => mAcc + mod.topics.length, 0),
@@ -216,18 +217,20 @@ export const CurriculumLibraryView: React.FC<CurriculumLibraryViewProps> = ({
               </div>
 
               {/* Actions */}
-              <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
+              <div className="pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <button
+                  type="button"
                   onClick={() => setPreviewCurriculum(curr)}
-                  className="py-1.5 px-3 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 font-bold rounded-lg text-sm flex items-center space-x-1 transition"
+                  className="w-full sm:w-auto min-h-[44px] py-2 px-3 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 font-bold rounded-lg text-sm flex items-center justify-center space-x-1 transition cursor-pointer"
                 >
                   <Eye className="w-4 h-4" />
                   <span>Preview</span>
                 </button>
 
                 <button
+                  type="button"
                   onClick={() => openInBuilder(curr)}
-                  className="py-1.5 px-3 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-lg text-sm flex items-center space-x-1 transition shadow-xs"
+                  className="w-full sm:w-auto min-h-[44px] py-2 px-3 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-lg text-sm flex items-center justify-center space-x-1 transition shadow-xs cursor-pointer"
                 >
                   <Copy className="w-4 h-4" />
                   <span>Customize in Builder</span>
@@ -241,112 +244,106 @@ export const CurriculumLibraryView: React.FC<CurriculumLibraryViewProps> = ({
       )}
 
       {/* CURRICULUM PREVIEW MODAL */}
-      {previewCurriculum && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-2xl w-full shadow-2xl border border-slate-200 overflow-hidden max-h-[88vh] flex flex-col">
-            <div className="bg-emerald-800 p-5 text-white flex justify-between items-center">
-              <div>
-                <span className="px-2 py-0.5 bg-white/20 text-xs font-bold uppercase rounded-md">
-                  {previewCurriculum.category}
-                </span>
-                <h3 className="font-extrabold text-lg tracking-tight mt-1">
-                  {previewCurriculum.title}
-                </h3>
-                <p className="text-emerald-100 text-sm">
-                  {previewCurriculum.level} • Sangurur Comprehensive School
-                </p>
-              </div>
+      <ResponsiveModal
+        open={Boolean(previewCurriculum)}
+        onClose={() => setPreviewCurriculum(null)}
+        maxWidthClass="max-w-2xl"
+        headerVariant="emerald"
+        title={previewCurriculum?.title}
+        subtitle={
+          previewCurriculum
+            ? `${previewCurriculum.category} • ${previewCurriculum.level} • Sangurur Comprehensive School`
+            : undefined
+        }
+        footer={
+          previewCurriculum && (
+            <div className="flex flex-col-reverse sm:flex-row sm:justify-between sm:items-center gap-2">
               <button
+                type="button"
                 onClick={() => setPreviewCurriculum(null)}
-                className="text-white/70 hover:text-white"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="p-6 space-y-5 flex-1 overflow-y-auto text-sm">
-              <p className="text-slate-600 bg-slate-50 p-3 rounded-xl border border-slate-200">
-                {previewCurriculum.description}
-              </p>
-
-              <div className="space-y-4">
-                <h4 className="font-extrabold text-slate-900 uppercase tracking-wider text-sm">
-                  Curriculum Learning Areas & Modules:
-                </h4>
-
-                {previewCurriculum.learningAreas.map((area, aIdx) => (
-                  <div key={area.id} className="border border-slate-200 rounded-xl p-4 space-y-3">
-                    <div className="flex items-center space-x-2">
-                      <span className="w-6 h-6 rounded-full bg-emerald-700 text-white font-bold flex items-center justify-center text-xs">
-                        {aIdx + 1}
-                      </span>
-                      <h5 className="font-bold text-slate-900 text-base">{area.title}</h5>
-                    </div>
-                    <p className="text-slate-500 pl-8">{area.description}</p>
-
-                    <div className="pl-8 space-y-3 pt-2">
-                      {area.modules.map((mod, mIdx) => (
-                        <div key={mod.id} className="bg-slate-50 p-3 rounded-lg border border-slate-200 space-y-2">
-                          <h6 className="font-bold text-slate-800">
-                            Module {aIdx + 1}.{mIdx + 1}: {mod.title}
-                          </h6>
-                          <div className="space-y-2 pl-2">
-                            {mod.topics.map((top, tIdx) => (
-                              <div key={top.id} className="border-l-2 border-emerald-500 pl-2.5 py-1 space-y-1">
-                                <div className="flex justify-between items-start">
-                                  <span className="font-semibold text-slate-900">
-                                    {top.title}
-                                  </span>
-                                  <span className="text-xs text-slate-400 font-mono">
-                                    {top.expectedDuration}
-                                  </span>
-                                </div>
-                                <p className="text-slate-600 text-xs">{top.description}</p>
-                                {top.learningObjectives?.length > 0 && (
-                                  <div className="text-xs text-slate-500">
-                                    <strong className="text-slate-700">Objectives: </strong>
-                                    {top.learningObjectives.join(' • ')}
-                                  </div>
-                                )}
-                                {top.practicalActivities && (
-                                  <p className="text-xs text-emerald-800 font-medium">
-                                    <strong>Practical: </strong>
-                                    {top.practicalActivities}
-                                  </p>
-                                )}
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div className="bg-slate-50 p-4 border-t border-slate-200 flex justify-between items-center">
-              <button
-                onClick={() => setPreviewCurriculum(null)}
-                className="py-2 px-4 text-sm text-slate-600 font-semibold"
+                className="w-full sm:w-auto min-h-[44px] py-2 px-4 text-sm text-slate-600 font-semibold hover:bg-slate-200/70 rounded-xl transition cursor-pointer"
               >
                 Close Preview
               </button>
               <button
+                type="button"
                 onClick={() => {
                   const item = previewCurriculum;
                   setPreviewCurriculum(null);
                   openInBuilder(item);
                 }}
-                className="py-2.5 px-5 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm flex items-center space-x-1.5 transition shadow-sm"
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-5 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition shadow-sm cursor-pointer"
               >
                 <Copy className="w-4 h-4" />
                 <span>Open in Curriculum Builder</span>
               </button>
             </div>
+          )
+        }
+      >
+        {previewCurriculum && (
+          <div className="p-4 sm:p-6 space-y-5 text-sm">
+            <p className="text-slate-600 bg-slate-50 p-3 rounded-xl border border-slate-200">
+              {previewCurriculum.description}
+            </p>
+
+            <div className="space-y-4">
+              <h4 className="font-extrabold text-slate-900 uppercase tracking-wider text-sm">
+                Curriculum Learning Areas & Modules:
+              </h4>
+
+              {previewCurriculum.learningAreas.map((area, aIdx) => (
+                <div key={area.id} className="border border-slate-200 rounded-xl p-3.5 sm:p-4 space-y-3">
+                  <div className="flex items-start sm:items-center space-x-2">
+                    <span className="w-6 h-6 rounded-full bg-emerald-700 text-white font-bold flex items-center justify-center text-xs shrink-0 mt-0.5 sm:mt-0">
+                      {aIdx + 1}
+                    </span>
+                    <h5 className="font-bold text-slate-900 text-base break-words">{area.title}</h5>
+                  </div>
+                  <p className="text-slate-500 pl-2 sm:pl-8">{area.description}</p>
+
+                  <div className="pl-2 sm:pl-8 space-y-3 pt-1">
+                    {area.modules.map((mod, mIdx) => (
+                      <div key={mod.id} className="bg-slate-50 p-3 rounded-lg border border-slate-200 space-y-2">
+                        <h6 className="font-bold text-slate-800">
+                          Module {aIdx + 1}.{mIdx + 1}: {mod.title}
+                        </h6>
+                        <div className="space-y-2 pl-1 sm:pl-2">
+                          {mod.topics.map((top) => (
+                            <div key={top.id} className="border-l-2 border-emerald-500 pl-2.5 py-1 space-y-1">
+                              <div className="flex flex-col sm:flex-row sm:justify-between sm:items-start gap-1">
+                                <span className="font-semibold text-slate-900">
+                                  {top.title}
+                                </span>
+                                <span className="text-xs text-slate-400 font-mono shrink-0">
+                                  {top.expectedDuration}
+                                </span>
+                              </div>
+                              <p className="text-slate-600 text-xs">{top.description}</p>
+                              {top.learningObjectives?.length > 0 && (
+                                <div className="text-xs text-slate-500">
+                                  <strong className="text-slate-700">Objectives: </strong>
+                                  {top.learningObjectives.join(' • ')}
+                                </div>
+                              )}
+                              {top.practicalActivities && (
+                                <p className="text-xs text-emerald-800 font-medium">
+                                  <strong>Practical: </strong>
+                                  {top.practicalActivities}
+                                </p>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
-        </div>
-      )}
+        )}
+      </ResponsiveModal>
     </div>
   );
 };

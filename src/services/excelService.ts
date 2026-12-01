@@ -5,6 +5,7 @@ import { getSchoolLogoArrayBuffer } from './logoAsset';
 
 export interface ParsedLearnerRow {
   fullName: string;
+  digitalId?: string;
   learnerId?: string;
   username?: string;
   gender?: string;
@@ -31,6 +32,28 @@ export interface ParsedAttendanceRow {
   errors: string[];
 }
 
+function getRowCell(row: Record<string, any>, candidateKeys: string[]): string {
+  const entries = Object.entries(row);
+  const normalizedCandidates = candidateKeys.map((k) =>
+    k.toLowerCase().replace(/[^a-z0-9]/g, '')
+  );
+
+  for (const key of candidateKeys) {
+    if (row[key] !== undefined && row[key] !== null && String(row[key]).trim() !== '') {
+      return String(row[key]).trim();
+    }
+  }
+
+  for (const [rawKey, rawVal] of entries) {
+    if (rawVal === undefined || rawVal === null || String(rawVal).trim() === '') continue;
+    const normKey = rawKey.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (normalizedCandidates.includes(normKey)) {
+      return String(rawVal).trim();
+    }
+  }
+  return '';
+}
+
 export function parseLearnersExcel(file: File): Promise<ParsedLearnerRow[]> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -42,47 +65,119 @@ export function parseLearnersExcel(file: File): Promise<ParsedLearnerRow[]> {
         const worksheet = workbook.Sheets[firstSheetName];
         const rows: any[] = XLSX.utils.sheet_to_json(worksheet, { defval: '' });
 
-        const parsed: ParsedLearnerRow[] = rows.map((row) => {
-          const errors: string[] = [];
-          const fullName = String(row['Full Name'] || row['FullName'] || row['Name'] || row['learner_name'] || '').trim();
-          const learnerId = String(row['Learner ID'] || row['LearnerId'] || row['AdmissionNo'] || row['ID'] || '').trim();
-          const username = String(row['Username'] || row['username'] || '').trim();
-          const gender = String(row['Gender'] || row['gender'] || '').trim().toLowerCase();
-          const ageNum = Number(row['Age'] || row['age']);
-          const schoolName = String(
-            row['School Name'] || row['School'] || row['schoolName'] || row['school'] || ''
-          ).trim();
-          const grade = String(
-            row['Grade'] || row['Class'] || row['Level'] || row['grade'] || ''
-          ).trim();
-          const guardianContact = String(row['Guardian Contact'] || row['Phone'] || row['ParentPhone'] || '').trim();
+        const parsed: ParsedLearnerRow[] = rows
+          .filter((row) =>
+            Object.values(row).some((v) => String(v ?? '').trim() !== '')
+          )
+          .map((row) => {
+            const errors: string[] = [];
+            const directFullName = getRowCell(row, [
+              'Full Name',
+              'FullName',
+              'Full Names',
+              'Name',
+              'Learner Name',
+              'Learners Name',
+              'Student Name',
+              'Students Name',
+              'Pupil Name',
+              'learner_name',
+            ]);
+            const combinedPartsName = [
+              getRowCell(row, ['First Name', 'FirstName', 'Given Name']),
+              getRowCell(row, ['Middle Name', 'MiddleName', 'Other Name', 'Other Names']),
+              getRowCell(row, ['Last Name', 'LastName', 'Surname', 'Family Name']),
+            ]
+              .filter(Boolean)
+              .join(' ')
+              .trim();
+            const fullName = directFullName || combinedPartsName;
 
-          if (!fullName) {
-            errors.push('Full name is required');
-          } else if (fullName.length < 3) {
-            errors.push('Full name must be at least 3 characters');
-          }
+            const explicitDigitalOrLearnerId = getRowCell(row, [
+              'Digital ID (Optional)',
+              'Digital ID',
+              'DigitalID',
+              'digital_id',
+              'Learner ID (Optional)',
+              'Learner ID',
+              'LearnerId',
+              'learner_id',
+              'AdmissionNo',
+              'Admission No',
+            ]);
+            const genericIdCell = explicitDigitalOrLearnerId
+              ? ''
+              : getRowCell(row, ['ID']);
+            // Do not treat bare 1-3 digit row numbers (1, 2, 3...) in a generic 'ID' column as a Digital ID
+            const rawDigitalOrLearnerId =
+              explicitDigitalOrLearnerId ||
+              (genericIdCell && !/^\d{1,3}$/.test(genericIdCell) ? genericIdCell : '');
 
-          let normalizedGender: string | undefined = undefined;
-          if (gender) {
-            if (['m', 'male', 'boy'].includes(gender)) normalizedGender = 'male';
-            else if (['f', 'female', 'girl'].includes(gender)) normalizedGender = 'female';
-            else normalizedGender = 'other';
-          }
+            const username = getRowCell(row, ['Username', 'username']);
+            const gender = getRowCell(row, ['Gender', 'gender', 'Sex']).toLowerCase();
+            const ageRaw = getRowCell(row, ['Age', 'age']);
+            const ageNum = Number(ageRaw);
+            const schoolName = getRowCell(row, [
+              'School Name',
+              'School',
+              'Current School',
+              'Primary School',
+              'Comprehensive School',
+              'Institution',
+              'schoolName',
+              'school',
+            ]);
+            const grade = getRowCell(row, [
+              'Grade',
+              'Grade / Class',
+              'Class',
+              'Level',
+              'Standard',
+              'Std',
+              'Form',
+              'Year',
+              'grade',
+            ]);
+            const guardianContact = getRowCell(row, [
+              'Guardian Contact',
+              'Phone',
+              'ParentPhone',
+              'Parent Phone',
+              'Contact',
+            ]);
 
-          return {
-            fullName,
-            learnerId: learnerId || undefined,
-            username: username || undefined,
-            gender: normalizedGender,
-            age: !isNaN(ageNum) && ageNum > 0 ? ageNum : undefined,
-            schoolName: schoolName || undefined,
-            grade: grade || undefined,
-            guardianContact: guardianContact || undefined,
-            isValid: errors.length === 0,
-            errors,
-          };
-        });
+            if (!fullName) {
+              errors.push('Full name is required');
+            } else if (fullName.length < 3) {
+              errors.push('Full name must be at least 3 characters');
+            }
+
+            let normalizedGender: string | undefined = undefined;
+            if (gender) {
+              if (['m', 'male', 'boy'].includes(gender)) normalizedGender = 'male';
+              else if (['f', 'female', 'girl'].includes(gender)) normalizedGender = 'female';
+              else normalizedGender = 'other';
+            }
+
+            const validAge =
+              ageRaw !== '' && Number.isFinite(ageNum) && ageNum >= 3 && ageNum <= 25
+                ? Math.round(ageNum)
+                : undefined;
+
+            return {
+              fullName,
+              digitalId: rawDigitalOrLearnerId || undefined,
+              learnerId: rawDigitalOrLearnerId || undefined,
+              username: username || undefined,
+              gender: normalizedGender,
+              age: validAge,
+              schoolName: schoolName || undefined,
+              grade: grade || undefined,
+              guardianContact: guardianContact || undefined,
+              isValid: errors.length === 0,
+              errors,
+            };
+          });
 
         resolve(parsed);
       } catch (err) {
@@ -525,7 +620,7 @@ export function downloadSampleLearnerTemplate() {
     'Full Name',
     'School Name',
     'Grade',
-    'Learner ID',
+    'Digital ID (Optional)',
     'Gender',
     'Age',
     'Guardian Contact',
@@ -536,7 +631,7 @@ export function downloadSampleLearnerTemplate() {
     { wch: 28 },
     { wch: 30 },
     { wch: 16 },
-    { wch: 18 },
+    { wch: 22 },
     { wch: 12 },
     { wch: 10 },
     { wch: 20 },

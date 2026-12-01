@@ -38,6 +38,16 @@ import {
   PREDEFINED_CURRICULA,
   UPPER_JUNIOR_SENIOR_CURRICULUM_ID,
 } from './curriculumTemplates';
+import {
+  findMatchingExistingLearner,
+  getConstantDigitalId,
+  normalizeDigitalIdLookup,
+  areSchoolsSimilar,
+  areGradesSimilar,
+  isCohortNovDec,
+  MatchableCohort,
+  MatchableLearner,
+} from '../utils/learnerMatchUtils';
 
 export { UPPER_JUNIOR_SENIOR_CURRICULUM_ID };
 
@@ -69,13 +79,22 @@ function stripUndefinedDeep<T>(value: T): T {
 }
 
 // ----------------- TEACHERS -----------------
+const REFERENCE_CACHE_TTL_MS = 5 * 60 * 1000;
+let teachersCache: { data: Teacher[]; fetchedAt: number } | null = null;
+let curriculaCache: { data: Curriculum[]; fetchedAt: number } | null = null;
+
 export async function getTeachers(): Promise<Teacher[]> {
+  if (teachersCache && Date.now() - teachersCache.fetchedAt < REFERENCE_CACHE_TTL_MS) {
+    return teachersCache.data;
+  }
   try {
     const snap = await getDocs(collection(db, 'teachers'));
-    return snap.docs.map((d) => ({ ...d.data(), uid: d.id } as Teacher));
+    const list = snap.docs.map((d) => ({ ...d.data(), uid: d.id } as Teacher));
+    teachersCache = { data: list, fetchedAt: Date.now() };
+    return list;
   } catch (error) {
     console.warn('Could not load teachers list:', error);
-    return [];
+    return teachersCache?.data || [];
   }
 }
 
@@ -257,12 +276,63 @@ export async function getCohortById(cohortId: string): Promise<Cohort | null> {
 }
 
 // ----------------- LEARNERS & MEMBERSHIPS -----------------
-export async function getLearners(): Promise<Learner[]> {
+export async function getLearners(scopedCohortIds?: string[]): Promise<Learner[]> {
   try {
-    const snap = await getDocs(collection(db, 'learners'));
+    const membersPromise = (async () => {
+      try {
+        if (Array.isArray(scopedCohortIds)) {
+          if (scopedCohortIds.length === 0) return [];
+          const perCohort = await Promise.all(
+            scopedCohortIds.map((cid) =>
+              getDocs(query(collection(db, 'cohortMembers'), where('cohortId', '==', cid))).catch(
+                () => null
+              )
+            )
+          );
+          return perCohort.flatMap((s) => (s ? s.docs : []));
+        }
+        const memSnap = await getDocs(collection(db, 'cohortMembers')).catch(() => null);
+        return memSnap ? memSnap.docs : [];
+      } catch {
+        return [];
+      }
+    })();
+
+    const [snap, memberDocs] = await Promise.all([
+      getDocs(collection(db, 'learners')),
+      membersPromise,
+    ]);
+
+    const memberCohortsByLearnerId = new Map<string, Set<string>>();
+    for (const memDoc of memberDocs) {
+      const mem = memDoc.data() as Record<string, any>;
+      if (mem.status === 'removed') continue;
+      const lrId = String(mem.learnerId || '').trim();
+      const cId = String(mem.cohortId || '').trim();
+      if (!lrId || !cId) continue;
+      if (!memberCohortsByLearnerId.has(lrId)) {
+        memberCohortsByLearnerId.set(lrId, new Set<string>());
+      }
+      memberCohortsByLearnerId.get(lrId)!.add(cId);
+    }
+
     return snap.docs
       .filter((d) => !LEGACY_DEMO_LEARNER_IDS.has(d.id))
-      .map((d) => ({ ...d.data(), id: d.id } as Learner));
+      .map((d) => {
+        const data = d.data() as Record<string, any>;
+        const docCohorts = Array.isArray(data.assignedCohortIds)
+          ? data.assignedCohortIds.filter(Boolean).map((c: any) => String(c))
+          : [];
+        const memCohorts = memberCohortsByLearnerId.get(d.id);
+        const mergedCohorts = memCohorts
+          ? Array.from(new Set([...docCohorts, ...Array.from(memCohorts)]))
+          : docCohorts;
+        return {
+          ...data,
+          id: d.id,
+          assignedCohortIds: mergedCohorts,
+        } as Learner;
+      });
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, 'learners');
     return [];
@@ -553,10 +623,14 @@ export async function removeLearnerFromCohort(cohortId: string, learnerId: strin
 
 // ----------------- CURRICULA -----------------
 export async function getCurricula(): Promise<Curriculum[]> {
+  if (curriculaCache && Date.now() - curriculaCache.fetchedAt < REFERENCE_CACHE_TTL_MS) {
+    return curriculaCache.data;
+  }
   try {
     const snap = await getDocs(collection(db, 'curricula'));
     if (snap.empty) {
       await seedCurriculaIfEmpty();
+      curriculaCache = { data: PREDEFINED_CURRICULA, fetchedAt: Date.now() };
       return PREDEFINED_CURRICULA;
     }
     const existingList = snap.docs.map((d) => ({ ...d.data(), id: d.id } as Curriculum));
@@ -573,18 +647,22 @@ export async function getCurricula(): Promise<Curriculum[]> {
           }
         }
       }
-      return [...missingPredefined, ...existingList];
+      const merged = [...missingPredefined, ...existingList];
+      curriculaCache = { data: merged, fetchedAt: Date.now() };
+      return merged;
     }
 
     // Ensure the built-in Upper/Junior/Senior template appears early for quick selection
-    return existingList.sort((a, b) => {
+    const sorted = existingList.sort((a, b) => {
       if (a.id === UPPER_JUNIOR_SENIOR_CURRICULUM_ID) return -1;
       if (b.id === UPPER_JUNIOR_SENIOR_CURRICULUM_ID) return 1;
       return 0;
     });
+    curriculaCache = { data: sorted, fetchedAt: Date.now() };
+    return sorted;
   } catch (error) {
     console.warn('Could not read from Firestore curricula collection, falling back to predefined templates:', error);
-    return PREDEFINED_CURRICULA;
+    return curriculaCache?.data || PREDEFINED_CURRICULA;
   }
 }
 
@@ -609,6 +687,7 @@ export async function createCurriculum(curr: Omit<Curriculum, 'id' | 'createdAt'
 
   try {
     await setDoc(doc(db, 'curricula', docId), newCurr);
+    curriculaCache = null;
     return newCurr;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `curricula/${docId}`);
@@ -631,6 +710,7 @@ export async function updateCurriculum(id: string, updates: Partial<Curriculum>)
         updatedAt: new Date().toISOString(),
       })
     );
+    curriculaCache = null;
     return nextVersion;
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `curricula/${id}`);
@@ -766,9 +846,19 @@ export async function correctAttendance(
   reason: string,
   teacherId: string,
   teacherName: string,
-  teacherToken?: string | null
+  teacherToken?: string | null,
+  options?: {
+    didStudy?: boolean;
+    nonStudyReason?: string | null;
+  }
 ): Promise<void> {
   let shouldFallbackToFirestore = false;
+  const hasStudyOverride = options?.didStudy !== undefined;
+  const isStudyStatus = newStatus === 'present' || newStatus === 'late';
+  const cleanNonStudyReason =
+    hasStudyOverride && options?.didStudy === false
+      ? String(options?.nonStudyReason || '').trim().slice(0, 256)
+      : null;
 
   try {
     const res = await teacherFetch('/api/attendance/correct', teacherToken, {
@@ -778,6 +868,12 @@ export async function correctAttendance(
         registerId: register.id,
         newStatus,
         reason,
+        ...(hasStudyOverride
+          ? {
+              didStudy: isStudyStatus ? options.didStudy : undefined,
+              nonStudyReason: isStudyStatus ? cleanNonStudyReason : null,
+            }
+          : {}),
       }),
     });
 
@@ -813,15 +909,26 @@ export async function correctAttendance(
     };
 
     const currentHistory = register.correctionHistory || [];
-
-    await updateDoc(ref, {
+    const updatePayload: Record<string, any> = {
       status: newStatus,
       verificationStatus: 'corrected',
       teacherNote: reason,
       reviewedBy: teacherId,
       reviewedAt: new Date().toISOString(),
       correctionHistory: [...currentHistory, correction],
-    });
+    };
+
+    if (hasStudyOverride) {
+      if (isStudyStatus) {
+        updatePayload.didStudy = options.didStudy !== false;
+        updatePayload.nonStudyReason = options.didStudy === false ? cleanNonStudyReason : null;
+      } else {
+        updatePayload.didStudy = null;
+        updatePayload.nonStudyReason = null;
+      }
+    }
+
+    await updateDoc(ref, updatePayload);
 
     await logAuditEvent({
       actorId: teacherId,
@@ -830,7 +937,9 @@ export async function correctAttendance(
       action: 'CORRECT_ATTENDANCE',
       targetEntity: 'dailyRegister',
       targetId: register.id,
-      details: `Corrected status for ${register.learnerName} on ${register.date} from ${register.status} to ${newStatus}. Reason: ${reason}`,
+      details: `Corrected status for ${register.learnerName} on ${register.date} from ${register.status} to ${newStatus}${
+        hasStudyOverride && options?.didStudy === false ? ` (Did Not Study: ${cleanNonStudyReason})` : ''
+      }. Reason: ${reason}`,
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `dailyRegisters/${register.id}`);
@@ -846,7 +955,9 @@ export async function logTeacherAttendanceEntry(
     learnerId: string;
     learnerName: string;
     date: string;
-    status: 'absent' | 'excused';
+    status: AttendanceStatus;
+    didStudy?: boolean;
+    nonStudyReason?: string | null;
     teacherId: string;
     teacherName: string;
     reason?: string;
@@ -886,6 +997,14 @@ export async function logTeacherAttendanceEntry(
 
   const docId = `reg_${entry.cohortId}_${entry.learnerDocId}_${entry.date}`;
   const docRef = doc(db, 'dailyRegisters', docId);
+  const isNonStudy = entry.didStudy === false;
+  const cleanNonStudyReason = isNonStudy
+    ? String(entry.nonStudyReason || entry.reason || '').trim().slice(0, 256)
+    : undefined;
+
+  if (isNonStudy && !cleanNonStudyReason) {
+    throw new Error('Please state the reason why the learner did not study.');
+  }
 
   try {
     const existingSnap = await getDoc(docRef);
@@ -895,6 +1014,7 @@ export async function logTeacherAttendanceEntry(
       );
     }
 
+    const isStudyStatus = entry.status === 'present' || entry.status === 'late';
     const register = stripUndefinedDeep<DailyRegister>({
       id: docId,
       cohortId: entry.cohortId,
@@ -905,8 +1025,12 @@ export async function logTeacherAttendanceEntry(
       date: entry.date,
       timestamp: new Date().toISOString(),
       status: entry.status,
+      didStudy: isStudyStatus ? !isNonStudy : undefined,
+      nonStudyReason: isStudyStatus && isNonStudy ? cleanNonStudyReason : undefined,
       verificationStatus: 'verified',
-      teacherNote: entry.reason || `Marked ${entry.status} by teacher`,
+      teacherNote:
+        entry.reason ||
+        (isNonStudy ? `Present — Did not study (${cleanNonStudyReason})` : `Marked ${entry.status} by teacher`),
       reviewedBy: entry.teacherId,
       reviewedAt: new Date().toISOString(),
       correctionHistory: [],
@@ -921,7 +1045,9 @@ export async function logTeacherAttendanceEntry(
       action: 'TEACHER_MARK_ATTENDANCE',
       targetEntity: 'dailyRegister',
       targetId: docId,
-      details: `Teacher marked ${entry.learnerName} (${entry.learnerId}) as ${entry.status} for ${entry.date}. Note: ${register.teacherNote}`,
+      details: `Teacher marked ${entry.learnerName} (${entry.learnerId}) as ${entry.status}${
+        isNonStudy ? ` (Did Not Study: ${cleanNonStudyReason})` : ''
+      } for ${entry.date}. Note: ${register.teacherNote}`,
     });
 
     return register;
@@ -2114,17 +2240,178 @@ export async function createLearnerDirect(params: {
       }
     }
 
-    let digitalId = '';
-    if (params.customDigitalId && params.customDigitalId.trim()) {
-      digitalId = params.customDigitalId.trim().toUpperCase();
-      const [dupByDigital, dupByUsername, dupByLearnerId] = await Promise.all([
-        getDocs(query(collection(db, 'learners'), where('digitalId', '==', digitalId))),
-        getDocs(query(collection(db, 'learners'), where('username', '==', digitalId))),
-        getDocs(query(collection(db, 'learners'), where('learnerId', '==', digitalId))),
-      ]);
-      if (!dupByDigital.empty || !dupByUsername.empty || !dupByLearnerId.empty) {
-        throw new Error(`Digital ID ${digitalId} is already assigned to another learner.`);
+    const cleanFullName = params.fullName.trim();
+    const rawCustomId = params.customDigitalId ? params.customDigitalId.trim() : '';
+    const normalizedCustomId = normalizeDigitalIdLookup(rawCustomId);
+
+    const [allCohortsSnap, allLearnersSnap, allCohortMembersSnap] = await Promise.all([
+      getDocs(collection(db, 'cohorts')),
+      getDocs(collection(db, 'learners')),
+      getDocs(collection(db, 'cohortMembers')).catch(() => null),
+    ]);
+
+    const cohortsList: MatchableCohort[] = allCohortsSnap.docs.map((c) => ({
+      id: c.id,
+      ...(c.data() as Record<string, any>),
+    }));
+
+    const memberCohortsByLearnerId = new Map<string, Set<string>>();
+    if (allCohortMembersSnap) {
+      for (const memDoc of allCohortMembersSnap.docs) {
+        const mem = memDoc.data() as Record<string, any>;
+        if (mem.status === 'removed') continue;
+        const lrId = String(mem.learnerId || '').trim();
+        const cId = String(mem.cohortId || '').trim();
+        if (!lrId || !cId) continue;
+        if (!memberCohortsByLearnerId.has(lrId)) {
+          memberCohortsByLearnerId.set(lrId, new Set<string>());
+        }
+        memberCohortsByLearnerId.get(lrId)!.add(cId);
       }
+    }
+
+    const existingLearnersList: Array<MatchableLearner & Record<string, any>> = allLearnersSnap.docs.map((l) => {
+      const data = l.data() as Record<string, any>;
+      const docCohorts = Array.isArray(data.assignedCohortIds)
+        ? data.assignedCohortIds.filter(Boolean).map((c: any) => String(c))
+        : [];
+      const memCohorts = memberCohortsByLearnerId.get(l.id);
+      const mergedCohorts = memCohorts
+        ? Array.from(new Set([...docCohorts, ...Array.from(memCohorts)]))
+        : docCohorts;
+      return {
+        id: l.id,
+        ...data,
+        assignedCohortIds: mergedCohorts,
+      };
+    }) as any;
+
+    const matchResult = findMatchingExistingLearner({
+      incoming: {
+        fullName: cleanFullName,
+        digitalId: normalizedCustomId || undefined,
+        schoolName: params.schoolName?.trim(),
+        grade: params.grade?.trim(),
+        guardianContact: params.guardianContact?.trim(),
+      },
+      existingLearners: existingLearnersList,
+      cohorts: cohortsList,
+      targetCohortId: params.cohortId,
+    });
+
+    if (normalizedCustomId && matchResult.idConflict && matchResult.matchedLearner) {
+      throw new Error(
+        `Digital ID ${normalizedCustomId} is already assigned to ${matchResult.matchedLearner.fullName}.`
+      );
+    }
+
+    const now = new Date().toISOString();
+    const validGenders = new Set(['male', 'female', 'other', 'prefer_not_to_say']);
+    const validAge =
+      params.age !== undefined &&
+      params.age !== null &&
+      Number.isFinite(Number(params.age)) &&
+      Number(params.age) >= 3 &&
+      Number(params.age) <= 25
+        ? Math.round(Number(params.age))
+        : null;
+
+    if (matchResult.matchedLearner) {
+      const existing = matchResult.matchedLearner;
+      const constantDigitalId = getConstantDigitalId(existing);
+      const existingCohorts: string[] = Array.isArray(existing.assignedCohortIds)
+        ? existing.assignedCohortIds.filter(Boolean).map((c: any) => String(c))
+        : [];
+      const mergedCohortIds = Array.from(new Set([...existingCohorts, params.cohortId])).slice(0, 20);
+
+      const existingClasses: string[] = Array.isArray(existing.assignedClassIds)
+        ? existing.assignedClassIds.filter(Boolean).map((c: any) => String(c))
+        : [];
+      const mergedClassIds = resolvedClassId
+        ? Array.from(new Set([...existingClasses, resolvedClassId])).slice(0, 20)
+        : existingClasses;
+
+      const incomingSchoolClean = params.schoolName?.trim().slice(0, 128) || '';
+      const mergedSchool =
+        incomingSchoolClean &&
+        (!existing.schoolName ||
+          (!areSchoolsSimilar(incomingSchoolClean, existing.schoolName) &&
+            incomingSchoolClean.toLowerCase() !== 'sangurur comprehensive school'))
+          ? incomingSchoolClean
+          : existing.schoolName || 'Sangurur Comprehensive School';
+
+      const incomingGradeClean = params.grade?.trim().slice(0, 64) || '';
+      const mergedGrade =
+        incomingGradeClean && (!existing.grade || !areGradesSimilar(incomingGradeClean, existing.grade))
+          ? incomingGradeClean
+          : existing.grade || incomingGradeClean || null;
+      const mergedGender =
+        params.gender && validGenders.has(params.gender) ? params.gender : existing.gender || null;
+      const mergedAge = validAge !== null ? validAge : existing.age ?? null;
+      const mergedGuardian = params.guardianContact?.trim() || existing.guardianContact || null;
+
+      const updateFields = stripUndefinedDeep({
+        fullName: existing.fullName || cleanFullName,
+        schoolName: mergedSchool,
+        grade: mergedGrade,
+        gender: mergedGender,
+        age: mergedAge,
+        guardianContact: mergedGuardian,
+        assignedCohortIds: mergedCohortIds,
+        assignedClassIds: mergedClassIds,
+        levelId: resolvedLevelId || existing.levelId || null,
+        levelName: resolvedLevelName || existing.levelName || null,
+        classId: resolvedClassId || existing.classId || null,
+        className: resolvedClassName || existing.className || null,
+        status: existing.status === 'INACTIVE' ? 'ACTIVE' : existing.status || 'ACTIVE',
+        active: true,
+        updatedAt: now,
+      });
+
+      await updateDoc(doc(db, 'learners', existing.id), updateFields);
+
+      const memberId = `mem_${params.cohortId}_${existing.id}`;
+      const existingMem = await getDoc(doc(db, 'cohortMembers', memberId));
+      await setDoc(doc(db, 'cohortMembers', memberId), {
+        id: memberId,
+        cohortId: params.cohortId,
+        learnerId: existing.id,
+        learnerName: updateFields.fullName,
+        learnerCode: constantDigitalId,
+        ...(updateFields.levelId ? { levelId: updateFields.levelId, levelName: updateFields.levelName } : {}),
+        ...(updateFields.classId ? { classId: updateFields.classId, className: updateFields.className } : {}),
+        joinedAt: existingMem.exists() ? existingMem.data()?.joinedAt || now : now,
+        status: 'active',
+      });
+
+      await logAuditEvent({
+        actorId: params.teacherId,
+        actorName: params.teacherName,
+        actorRole: params.teacherRole || 'teacher',
+        action: 'ENROLL_EXISTING_LEARNER',
+        targetEntity: 'learner',
+        targetId: existing.id,
+        details: `Auto-matched returning learner ${updateFields.fullName} with constant Digital ID ${constantDigitalId} into cohort ${params.cohortId} (${matchResult.matchReason}).`,
+      });
+
+      const mergedPublic: Record<string, any> = {
+        ...existing,
+        ...updateFields,
+        id: existing.id,
+        digitalId: constantDigitalId,
+        learnerId: String(existing.learnerId || constantDigitalId),
+        username: String(existing.username || constantDigitalId),
+        reusedExisting: true,
+        matchReason: matchResult.matchReason,
+      };
+      delete mergedPublic.passwordHash;
+      delete mergedPublic.salt;
+      return mergedPublic as unknown as Learner;
+    }
+
+    let digitalId = '';
+    if (normalizedCustomId) {
+      digitalId = normalizedCustomId;
     } else {
       [digitalId] = await getNextLearnerDigitalIdsDirect(1);
     }
@@ -2132,16 +2419,15 @@ export async function createLearnerDirect(params: {
     const salt = generateBrowserSalt();
     const passwordHash = await hashPasswordBrowser(DEFAULT_INITIAL_LEARNER_PASSWORD, salt);
     const docId = `learner_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
-    const now = new Date().toISOString();
 
     const newLearnerRecord = {
       id: docId,
-      fullName: params.fullName.trim(),
+      fullName: cleanFullName,
       digitalId,
       learnerId: digitalId,
       username: digitalId,
-      gender: params.gender || null,
-      age: params.age ? Number(params.age) : null,
+      gender: params.gender && validGenders.has(params.gender) ? params.gender : null,
+      age: validAge,
       schoolName: params.schoolName?.trim() || 'Sangurur Comprehensive School',
       grade: params.grade?.trim() || null,
       guardianContact: params.guardianContact?.trim() || null,
@@ -2189,6 +2475,7 @@ export async function createLearnerDirect(params: {
     const { passwordHash: _ph, salt: _s, ...publicLearner } = newLearnerRecord;
     return {
       ...(publicLearner as unknown as Learner),
+      reusedExisting: false,
       initialPassword: DEFAULT_INITIAL_LEARNER_PASSWORD,
     };
   } catch (error: any) {
@@ -2208,6 +2495,9 @@ export async function bulkImportLearnersDirect(params: {
   className?: string;
   learners: Array<{
     fullName: string;
+    digitalId?: string;
+    learnerId?: string;
+    username?: string;
     schoolName?: string;
     grade?: string;
     gender?: string;
@@ -2217,7 +2507,16 @@ export async function bulkImportLearnersDirect(params: {
   teacherId: string;
   teacherName: string;
   teacherRole?: string;
-}): Promise<{ createdCount: number; learners: Learner[]; errors: string[] }> {
+}): Promise<{
+  createdCount: number;
+  updatedCount: number;
+  reusedIdCount: number;
+  novDecMatchedCount: number;
+  novDecCohortName: string | null;
+  learners: Learner[];
+  updatedLearners: Learner[];
+  errors: string[];
+}> {
   if (!auth.currentUser) {
     throw new Error('Staff authentication required. Please sign in again.');
   }
@@ -2249,71 +2548,320 @@ export async function bulkImportLearnersDirect(params: {
       throw new Error('No valid learner rows found in upload.');
     }
 
-    const allocatedIds = await getNextLearnerDigitalIdsDirect(validItems.length);
-    const createdList: Learner[] = [];
+    const [allCohortsSnap, allLearnersSnap, allCohortMembersSnap] = await Promise.all([
+      getDocs(collection(db, 'cohorts')),
+      getDocs(collection(db, 'learners')),
+      getDocs(collection(db, 'cohortMembers')),
+    ]);
+
+    const cohortsList: MatchableCohort[] = allCohortsSnap.docs.map((c) => ({
+      id: c.id,
+      ...(c.data() as Record<string, any>),
+    }));
+
+    // Hydrate active cohortMembers into assignedCohortIds so checks against the
+    // Nov/Dec Bootcamp student registry (and April/August) are always complete.
+    const memberCohortsByLearnerId = new Map<string, Set<string>>();
+    for (const memDoc of allCohortMembersSnap.docs) {
+      const mem = memDoc.data() as Record<string, any>;
+      if (mem.status === 'removed') continue;
+      const lrId = String(mem.learnerId || '').trim();
+      const cId = String(mem.cohortId || '').trim();
+      if (!lrId || !cId) continue;
+      if (!memberCohortsByLearnerId.has(lrId)) {
+        memberCohortsByLearnerId.set(lrId, new Set<string>());
+      }
+      memberCohortsByLearnerId.get(lrId)!.add(cId);
+    }
+
+    type WorkingLearner = MatchableLearner & Record<string, any> & { __pendingNewIndex?: number };
+    const workingLearners: WorkingLearner[] = allLearnersSnap.docs.map((l) => {
+      const data = l.data() as Record<string, any>;
+      const docCohorts = Array.isArray(data.assignedCohortIds)
+        ? data.assignedCohortIds.filter(Boolean).map((c: any) => String(c))
+        : [];
+      const memCohorts = memberCohortsByLearnerId.get(l.id);
+      const mergedCohorts = memCohorts
+        ? Array.from(new Set([...docCohorts, ...Array.from(memCohorts)]))
+        : docCohorts;
+      return {
+        id: l.id,
+        ...data,
+        assignedCohortIds: mergedCohorts,
+      };
+    }) as any;
+
+    type PlannedOp =
+      | {
+          kind: 'update';
+          item: (typeof validItems)[number];
+          targetLearner: WorkingLearner;
+          matchReason: string;
+          inNovDecRegistry: boolean;
+        }
+      | { kind: 'create'; item: (typeof validItems)[number]; newIndex: number; placeholder: WorkingLearner };
+
+    const ops: PlannedOp[] = [];
     const errors: string[] = [];
+    let newLearnersNeeded = 0;
 
     for (let i = 0; i < validItems.length; i++) {
       const item = validItems[i];
-      try {
-        const fullName = String(item.fullName).trim();
-        const digitalId = allocatedIds[i];
-        const salt = generateBrowserSalt();
-        const passwordHash = await hashPasswordBrowser(DEFAULT_INITIAL_LEARNER_PASSWORD, salt);
-        const docId = `learner_${Date.now()}_${i}_${Math.random().toString(36).substring(2, 7)}`;
-        const now = new Date().toISOString();
+      const fullName = String(item.fullName).trim();
+      const explicitId = normalizeDigitalIdLookup(item.digitalId || item.learnerId || '');
+      const match = findMatchingExistingLearner({
+        incoming: {
+          fullName,
+          digitalId: explicitId || undefined,
+          username: item.username?.trim(),
+          schoolName: item.schoolName?.trim(),
+          grade: item.grade?.trim(),
+          guardianContact: item.guardianContact?.trim(),
+        },
+        existingLearners: workingLearners,
+        cohorts: cohortsList,
+        targetCohortId: params.cohortId,
+      });
 
-        const newLearnerRecord = {
+      if (match.idConflict && match.matchedLearner) {
+        errors.push(
+          `Skipped '${fullName}': provided Digital ID '${explicitId}' belongs to existing learner '${match.matchedLearner.fullName}'.`
+        );
+        continue;
+      }
+
+      if (match.matchedLearner) {
+        const targetLearner = match.matchedLearner;
+        const curCohorts = Array.isArray(targetLearner.assignedCohortIds)
+          ? targetLearner.assignedCohortIds
+          : [];
+        if (!curCohorts.includes(params.cohortId)) {
+          targetLearner.assignedCohortIds = [...curCohorts, params.cohortId];
+        }
+        ops.push({
+          kind: 'update',
+          item,
+          targetLearner,
+          matchReason: match.matchReason,
+          inNovDecRegistry: match.inNovDecRegistry,
+        });
+      } else {
+        const newIndex = newLearnersNeeded++;
+        const docId = `learner_${Date.now()}_${i}_${Math.random().toString(36).substring(2, 7)}`;
+        const placeholder: WorkingLearner = {
           id: docId,
           fullName,
-          digitalId,
-          learnerId: digitalId,
-          username: digitalId,
-          gender: item.gender || null,
-          age: item.age ? Number(item.age) : null,
+          digitalId: explicitId || '',
+          learnerId: explicitId || '',
+          username: explicitId || '',
           schoolName: item.schoolName?.trim() || 'Sangurur Comprehensive School',
           grade: item.grade?.trim() || null,
           guardianContact: item.guardianContact?.trim() || null,
           assignedCohortIds: [params.cohortId],
-          assignedClassIds: resolvedClassId ? [resolvedClassId] : [],
-          levelId: resolvedLevelId,
-          levelName: resolvedLevelName,
-          classId: resolvedClassId,
-          className: resolvedClassName,
-          mustChangePassword: true,
-          isFirstLogin: true,
-          status: 'ACTIVE' as const,
-          active: true,
-          passwordHash,
-          salt,
-          createdAt: now,
-          updatedAt: now,
+          __pendingNewIndex: newIndex,
         };
-
-        await setDoc(doc(db, 'learners', docId), newLearnerRecord);
-
-        const memberId = `mem_${params.cohortId}_${docId}`;
-        await setDoc(doc(db, 'cohortMembers', memberId), {
-          id: memberId,
-          cohortId: params.cohortId,
-          learnerId: docId,
-          learnerName: fullName,
-          learnerCode: digitalId,
-          ...(resolvedLevelId ? { levelId: resolvedLevelId, levelName: resolvedLevelName } : {}),
-          ...(resolvedClassId ? { classId: resolvedClassId, className: resolvedClassName } : {}),
-          joinedAt: now,
-          status: 'active',
+        workingLearners.push(placeholder);
+        ops.push({
+          kind: 'create',
+          item,
+          newIndex,
+          placeholder,
         });
-
-        const { passwordHash: _ph, salt: _s, ...publicLearner } = newLearnerRecord;
-        createdList.push({
-          ...(publicLearner as unknown as Learner),
-          initialPassword: DEFAULT_INITIAL_LEARNER_PASSWORD,
-        });
-      } catch (err: any) {
-        errors.push(`Error registering ${item.fullName}: ${err.message}`);
       }
     }
+
+    const createOpsWithoutExplicitId = ops.filter(
+      (op): op is Extract<PlannedOp, { kind: 'create' }> =>
+        op.kind === 'create' && !op.placeholder.digitalId
+    );
+    const allocatedIds =
+      createOpsWithoutExplicitId.length > 0
+        ? await getNextLearnerDigitalIdsDirect(createOpsWithoutExplicitId.length)
+        : [];
+    let allocCursor = 0;
+
+    const resultLearners: Learner[] = [];
+    const createdList: Learner[] = [];
+    const updatedList: Learner[] = [];
+    const validGenders = new Set(['male', 'female', 'other', 'prefer_not_to_say']);
+    const updatedSnapshotsById = new Map<string, WorkingLearner>();
+
+    for (const op of ops) {
+      const now = new Date().toISOString();
+      const item = op.item;
+      const itemSchoolClean = item.schoolName?.trim().slice(0, 128) || '';
+      const itemGradeClean = item.grade?.trim().slice(0, 64) || '';
+      const itemGenderClean =
+        item.gender && validGenders.has(String(item.gender).trim()) ? String(item.gender).trim() : '';
+      const parsedAge =
+        item.age !== undefined && item.age !== null && String(item.age).trim() !== ''
+          ? Number(item.age)
+          : NaN;
+      const itemValidAge =
+        Number.isFinite(parsedAge) && parsedAge >= 3 && parsedAge <= 25 ? Math.round(parsedAge) : null;
+      const itemGuardianClean = item.guardianContact?.trim().slice(0, 64) || '';
+
+      if (op.kind === 'create') {
+        try {
+          const fullName = String(item.fullName).trim();
+          const digitalId = op.placeholder.digitalId || allocatedIds[allocCursor++];
+          op.placeholder.digitalId = digitalId;
+          op.placeholder.learnerId = digitalId;
+          op.placeholder.username = digitalId;
+
+          const docId = op.placeholder.id;
+          const salt = generateBrowserSalt();
+          const passwordHash = await hashPasswordBrowser(DEFAULT_INITIAL_LEARNER_PASSWORD, salt);
+
+          const newLearnerRecord = {
+            id: docId,
+            fullName,
+            digitalId,
+            learnerId: digitalId,
+            username: digitalId,
+            gender: itemGenderClean || null,
+            age: itemValidAge,
+            schoolName: itemSchoolClean || 'Sangurur Comprehensive School',
+            grade: itemGradeClean || null,
+            guardianContact: itemGuardianClean || null,
+            assignedCohortIds: [params.cohortId],
+            assignedClassIds: resolvedClassId ? [resolvedClassId] : [],
+            levelId: resolvedLevelId,
+            levelName: resolvedLevelName,
+            classId: resolvedClassId,
+            className: resolvedClassName,
+            mustChangePassword: true,
+            isFirstLogin: true,
+            status: 'ACTIVE' as const,
+            active: true,
+            passwordHash,
+            salt,
+            createdAt: now,
+            updatedAt: now,
+          };
+
+          await setDoc(doc(db, 'learners', docId), newLearnerRecord);
+
+          const memberId = `mem_${params.cohortId}_${docId}`;
+          await setDoc(doc(db, 'cohortMembers', memberId), {
+            id: memberId,
+            cohortId: params.cohortId,
+            learnerId: docId,
+            learnerName: fullName,
+            learnerCode: digitalId,
+            ...(resolvedLevelId ? { levelId: resolvedLevelId, levelName: resolvedLevelName } : {}),
+            ...(resolvedClassId ? { classId: resolvedClassId, className: resolvedClassName } : {}),
+            joinedAt: now,
+            status: 'active',
+          });
+
+          updatedSnapshotsById.set(docId, { ...newLearnerRecord });
+
+          const { passwordHash: _ph, salt: _s, ...publicLearner } = newLearnerRecord;
+          const createdObj: Learner = {
+            ...(publicLearner as unknown as Learner),
+            initialPassword: DEFAULT_INITIAL_LEARNER_PASSWORD,
+            importAction: 'created',
+          };
+          createdList.push(createdObj);
+          resultLearners.push(createdObj);
+        } catch (err: any) {
+          errors.push(`Error registering ${item.fullName}: ${err.message}`);
+        }
+      } else {
+        try {
+          const baseLearner = updatedSnapshotsById.get(op.targetLearner.id) || op.targetLearner;
+          const constantDigitalId = getConstantDigitalId(baseLearner);
+          const existingCohorts: string[] = Array.isArray(baseLearner.assignedCohortIds)
+            ? baseLearner.assignedCohortIds.filter(Boolean).map((c: any) => String(c))
+            : [];
+          const alreadyInTargetCohort = existingCohorts.includes(params.cohortId);
+          const mergedCohortIds = Array.from(new Set([...existingCohorts, params.cohortId])).slice(0, 20);
+
+          const existingClasses: string[] = Array.isArray(baseLearner.assignedClassIds)
+            ? baseLearner.assignedClassIds.filter(Boolean).map((c: any) => String(c))
+            : [];
+          const mergedClassIds = resolvedClassId
+            ? Array.from(new Set([...existingClasses, resolvedClassId])).slice(0, 20)
+            : existingClasses;
+
+          const mergedSchool =
+            itemSchoolClean &&
+            (!baseLearner.schoolName ||
+              (!areSchoolsSimilar(itemSchoolClean, baseLearner.schoolName) &&
+                itemSchoolClean.toLowerCase() !== 'sangurur comprehensive school'))
+              ? itemSchoolClean
+              : baseLearner.schoolName || 'Sangurur Comprehensive School';
+
+          const mergedGrade =
+            itemGradeClean && (!baseLearner.grade || !areGradesSimilar(itemGradeClean, baseLearner.grade))
+              ? itemGradeClean
+              : baseLearner.grade || itemGradeClean || null;
+          const mergedGender = itemGenderClean || baseLearner.gender || null;
+          const mergedAge = itemValidAge !== null ? itemValidAge : baseLearner.age ?? null;
+          const mergedGuardian = itemGuardianClean || baseLearner.guardianContact || null;
+
+          const updateFields = stripUndefinedDeep({
+            fullName: baseLearner.fullName || String(item.fullName).trim(),
+            schoolName: mergedSchool,
+            grade: mergedGrade,
+            gender: mergedGender,
+            age: mergedAge,
+            guardianContact: mergedGuardian,
+            assignedCohortIds: mergedCohortIds,
+            assignedClassIds: mergedClassIds,
+            levelId: resolvedLevelId || baseLearner.levelId || null,
+            levelName: resolvedLevelName || baseLearner.levelName || null,
+            classId: resolvedClassId || baseLearner.classId || null,
+            className: resolvedClassName || baseLearner.className || null,
+            status: baseLearner.status === 'INACTIVE' ? 'ACTIVE' : baseLearner.status || 'ACTIVE',
+            active: true,
+            updatedAt: now,
+          });
+
+          await updateDoc(doc(db, 'learners', baseLearner.id), updateFields);
+
+          const memberId = `mem_${params.cohortId}_${baseLearner.id}`;
+          const existingMem = await getDoc(doc(db, 'cohortMembers', memberId));
+          await setDoc(doc(db, 'cohortMembers', memberId), {
+            id: memberId,
+            cohortId: params.cohortId,
+            learnerId: baseLearner.id,
+            learnerName: updateFields.fullName,
+            learnerCode: constantDigitalId,
+            ...(updateFields.levelId ? { levelId: updateFields.levelId, levelName: updateFields.levelName } : {}),
+            ...(updateFields.classId ? { classId: updateFields.classId, className: updateFields.className } : {}),
+            joinedAt: existingMem.exists() ? existingMem.data()?.joinedAt || now : now,
+            status: 'active',
+          });
+
+          const mergedSnapshot: WorkingLearner = {
+            ...baseLearner,
+            ...updateFields,
+            id: baseLearner.id,
+            digitalId: constantDigitalId,
+            learnerId: String(baseLearner.learnerId || constantDigitalId),
+            username: String(baseLearner.username || constantDigitalId),
+          };
+          updatedSnapshotsById.set(baseLearner.id, mergedSnapshot);
+
+          const { passwordHash: _ph, salt: _s, ...publicUpdatedRaw } = mergedSnapshot;
+          const updatedObj: Learner = {
+            ...(publicUpdatedRaw as unknown as Learner),
+            importAction: alreadyInTargetCohort ? 'updated_cohort' : 'enrolled_existing',
+            matchReason: op.matchReason,
+          };
+          (updatedObj as any).inNovDecRegistry = op.inNovDecRegistry;
+          updatedList.push(updatedObj);
+          resultLearners.push(updatedObj);
+        } catch (err: any) {
+          errors.push(`Error updating ${item.fullName}: ${err.message}`);
+        }
+      }
+    }
+
+    const novDecMatchedCount = updatedList.filter((u: any) => Boolean(u.inNovDecRegistry)).length;
+    const novDecCohort = cohortsList.find((c) => isCohortNovDec(c)) || null;
 
     await logAuditEvent({
       actorId: params.teacherId,
@@ -2322,12 +2870,17 @@ export async function bulkImportLearnersDirect(params: {
       action: 'BULK_IMPORT_LEARNERS',
       targetEntity: 'cohort',
       targetId: params.cohortId,
-      details: `Bulk imported ${createdList.length} learners into cohort ${params.cohortId}${resolvedClassName ? ` (${resolvedClassName})` : ''} (${allocatedIds[0]} to ${allocatedIds[allocatedIds.length - 1]}).`,
+      details: `Bulk import into cohort ${params.cohortId}${resolvedClassName ? ` (${resolvedClassName})` : ''}: ${createdList.length} new learners provisioned${allocatedIds.length > 0 ? ` (${allocatedIds[0]} to ${allocatedIds[allocatedIds.length - 1]})` : ''}, ${updatedList.length} returning learners updated with constant Digital IDs (${novDecMatchedCount} matched in Nov/Dec Bootcamp registry).`,
     });
 
     return {
       createdCount: createdList.length,
-      learners: createdList,
+      updatedCount: updatedList.length,
+      reusedIdCount: updatedList.length,
+      novDecMatchedCount,
+      novDecCohortName: novDecCohort?.name || null,
+      learners: resultLearners,
+      updatedLearners: updatedList,
       errors,
     };
   } catch (error: any) {
@@ -2416,6 +2969,7 @@ export async function updateLearnerDirect(params: {
   schoolName?: string;
   grade?: string;
   cohortId?: string;
+  assignedCohortIds?: string[];
   levelId?: string;
   levelName?: string;
   classId?: string;
@@ -2480,15 +3034,24 @@ export async function updateLearnerDirect(params: {
       }
     }
 
-    const oldPrimaryCohortId = existingCohorts[0] || '';
-    const updatedAssignedCohortIds = targetCohortId
+    const explicitCohortIds: string[] | null = Array.isArray(params.assignedCohortIds)
       ? Array.from(
-          new Set([
-            targetCohortId,
-            ...existingCohorts.filter((c) => c !== oldPrimaryCohortId && c !== targetCohortId),
-          ])
+          new Set(params.assignedCohortIds.filter(Boolean).map((c) => String(c).trim()).filter(Boolean))
         )
+      : null;
+
+    const updatedAssignedCohortIds = explicitCohortIds
+      ? Array.from(new Set([...(targetCohortId ? [targetCohortId] : []), ...explicitCohortIds])).slice(0, 20)
+      : targetCohortId
+      ? Array.from(new Set([targetCohortId, ...existingCohorts])).slice(0, 20)
       : existingCohorts;
+
+    const existingClasses: string[] = Array.isArray(existingLearner.assignedClassIds)
+      ? existingLearner.assignedClassIds.filter(Boolean).map((c: any) => String(c))
+      : [];
+    const updatedAssignedClassIds = resolvedClassId
+      ? Array.from(new Set([...existingClasses, resolvedClassId])).slice(0, 20)
+      : existingClasses;
 
     const normalizedSchool = params.schoolName?.trim() || 'Sangurur Comprehensive School';
     const normalizedGrade = params.grade?.trim() || null;
@@ -2500,10 +3063,17 @@ export async function updateLearnerDirect(params: {
       schoolName: normalizedSchool,
       grade: normalizedGrade,
       gender: params.gender || null,
-      age: params.age !== undefined && params.age !== null && Number.isFinite(Number(params.age)) ? Number(params.age) : null,
+      age:
+        params.age !== undefined &&
+        params.age !== null &&
+        Number.isFinite(Number(params.age)) &&
+        Number(params.age) >= 3 &&
+        Number(params.age) <= 25
+          ? Math.round(Number(params.age))
+          : null,
       guardianContact: params.guardianContact?.trim() || null,
       assignedCohortIds: updatedAssignedCohortIds,
-      assignedClassIds: resolvedClassId ? [resolvedClassId] : [],
+      assignedClassIds: updatedAssignedClassIds,
       levelId: resolvedLevelId,
       levelName: resolvedLevelName,
       classId: resolvedClassId,
@@ -2515,23 +3085,30 @@ export async function updateLearnerDirect(params: {
 
     await updateDoc(learnerRef, updatePayload);
 
-    if (oldPrimaryCohortId && targetCohortId && oldPrimaryCohortId !== targetCohortId) {
-      await deleteDoc(doc(db, 'cohortMembers', `mem_${oldPrimaryCohortId}_${params.learnerId}`)).catch(() => {});
+    const digitalId = String(existingLearner.digitalId || existingLearner.learnerId || existingLearner.username || '');
+    if (explicitCohortIds) {
+      const removedCohorts = existingCohorts.filter((cid) => !updatedAssignedCohortIds.includes(cid));
+      for (const remId of removedCohorts) {
+        await deleteDoc(doc(db, 'cohortMembers', `mem_${remId}_${params.learnerId}`)).catch(() => {});
+      }
     }
-    if (targetCohortId) {
-      const memberId = `mem_${targetCohortId}_${params.learnerId}`;
-      const digitalId = String(existingLearner.digitalId || existingLearner.learnerId || existingLearner.username || '');
-      await setDoc(doc(db, 'cohortMembers', memberId), {
-        id: memberId,
-        cohortId: targetCohortId,
-        learnerId: params.learnerId,
-        learnerName: cleanName,
-        learnerCode: digitalId,
-        ...(resolvedLevelId ? { levelId: resolvedLevelId, levelName: resolvedLevelName } : {}),
-        ...(resolvedClassId ? { classId: resolvedClassId, className: resolvedClassName } : {}),
-        joinedAt: existingLearner.createdAt || nowIso,
-        status: 'active',
-      });
+    for (const cid of updatedAssignedCohortIds) {
+      const memberId = `mem_${cid}_${params.learnerId}`;
+      const existingMem = await getDoc(doc(db, 'cohortMembers', memberId));
+      const isPrimary = cid === targetCohortId;
+      if (isPrimary || !existingMem.exists()) {
+        await setDoc(doc(db, 'cohortMembers', memberId), {
+          id: memberId,
+          cohortId: cid,
+          learnerId: params.learnerId,
+          learnerName: cleanName,
+          learnerCode: digitalId,
+          ...(isPrimary && resolvedLevelId ? { levelId: resolvedLevelId, levelName: resolvedLevelName } : {}),
+          ...(isPrimary && resolvedClassId ? { classId: resolvedClassId, className: resolvedClassName } : {}),
+          joinedAt: existingMem.exists() ? existingMem.data()?.joinedAt || nowIso : nowIso,
+          status: 'active',
+        });
+      }
     }
 
     await logAuditEvent({
@@ -2837,6 +3414,222 @@ export async function bulkUploadHistoricalAttendanceDirect(params: {
     if (error?.message?.includes('not found')) {
       throw error;
     }
+    handleFirestoreError(error, OperationType.WRITE, 'dailyRegisters');
+    throw error;
+  }
+}
+
+export interface BatchRegisterEntryInput {
+  learnerDocId: string;
+  learnerId: string;
+  learnerName: string;
+  status: AttendanceStatus;
+  didStudy?: boolean;
+  nonStudyReason?: string | null;
+  teacherNote?: string;
+}
+
+export interface BatchRegisterResult {
+  createdCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  errors: string[];
+}
+
+export async function markBatchAttendance(
+  params: {
+    cohortId: string;
+    cohortCode: string;
+    cohortName?: string;
+    date: string;
+    topicTitle?: string;
+    conflictMode?: 'skip' | 'overwrite';
+    defaultNonStudyReason?: string;
+    entries: BatchRegisterEntryInput[];
+    teacherId: string;
+    teacherName: string;
+    teacherRole?: string;
+  },
+  teacherToken?: string | null
+): Promise<BatchRegisterResult> {
+  let shouldFallbackToFirestore = false;
+
+  try {
+    const res = await teacherFetch('/api/attendance/mark-batch', teacherToken, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        cohortId: params.cohortId,
+        date: params.date,
+        topicTitle: params.topicTitle,
+        conflictMode: params.conflictMode || 'skip',
+        defaultNonStudyReason: params.defaultNonStudyReason,
+        entries: params.entries.map((e) => ({
+          learnerDocId: e.learnerDocId,
+          status: e.status,
+          didStudy: e.didStudy,
+          nonStudyReason: e.nonStudyReason,
+          teacherNote: e.teacherNote,
+        })),
+      }),
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success) {
+      return {
+        createdCount: Number(data.createdCount || 0),
+        updatedCount: Number(data.updatedCount || 0),
+        skippedCount: Number(data.skippedCount || 0),
+        failedCount: Number(data.failedCount || 0),
+        errors: Array.isArray(data.errors) ? data.errors : [],
+      };
+    }
+
+    if (isAdminSdkUnavailableResponse(res.status, data) && auth.currentUser) {
+      shouldFallbackToFirestore = true;
+    } else {
+      throw new Error(data.error || `Failed to save whole register (HTTP ${res.status})`);
+    }
+  } catch (err: any) {
+    if (err instanceof TypeError && auth.currentUser) {
+      shouldFallbackToFirestore = true;
+    } else if (!shouldFallbackToFirestore) {
+      throw err;
+    }
+  }
+
+  if (!shouldFallbackToFirestore) {
+    throw new Error('Failed to save whole cohort register.');
+  }
+
+  if (!auth.currentUser) {
+    throw new Error('Staff authentication required. Please sign in again.');
+  }
+
+  const nairobiToday = getNairobiTodayYmd();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(params.date) || params.date > nairobiToday) {
+    throw new Error(`Register date must be a valid date on or before ${nairobiToday}.`);
+  }
+
+  const cleanTopic = params.topicTitle ? params.topicTitle.trim().slice(0, 128) : null;
+  const cleanDefaultReason = params.defaultNonStudyReason
+    ? params.defaultNonStudyReason.trim().slice(0, 256)
+    : '';
+  const mode: 'skip' | 'overwrite' = params.conflictMode === 'overwrite' ? 'overwrite' : 'skip';
+  const nowIso = new Date().toISOString();
+
+  let createdCount = 0;
+  let updatedCount = 0;
+  let skippedCount = 0;
+  const errors: string[] = [];
+
+  try {
+    for (const item of params.entries) {
+      const isStudyStatus = item.status === 'present' || item.status === 'late';
+      const entryDidStudy = isStudyStatus ? item.didStudy !== false : true;
+      const entryNonStudyReason =
+        isStudyStatus && !entryDidStudy
+          ? String(item.nonStudyReason || cleanDefaultReason || '').trim().slice(0, 256)
+          : undefined;
+
+      if (isStudyStatus && !entryDidStudy && !entryNonStudyReason) {
+        errors.push(`${item.learnerName}: Reason for not studying is required.`);
+        continue;
+      }
+
+      const docId = `reg_${params.cohortId}_${item.learnerDocId}_${params.date}`;
+      const regRef = doc(db, 'dailyRegisters', docId);
+      const existingSnap = await getDoc(regRef);
+      const noteText = item.teacherNote
+        ? item.teacherNote.trim().slice(0, 1024)
+        : !entryDidStudy
+        ? `Teacher marked ${item.status} — Did not study (${entryNonStudyReason})`
+        : `Teacher marked ${item.status} (Batch Roll Call)`;
+
+      if (existingSnap.exists()) {
+        if (mode === 'skip') {
+          skippedCount++;
+          continue;
+        }
+        const existingData = existingSnap.data() as DailyRegister;
+        const prevHistory = Array.isArray(existingData.correctionHistory)
+          ? existingData.correctionHistory
+          : [];
+        const correctionEntry: CorrectionRecord = {
+          correctedBy: params.teacherId,
+          correctedByName: params.teacherName,
+          timestamp: nowIso,
+          previousStatus: existingData.status,
+          newStatus: item.status,
+          reason: noteText,
+        };
+
+        await updateDoc(regRef, {
+          cohortId: params.cohortId,
+          cohortCode: params.cohortCode || 'COHORT',
+          learnerDocId: item.learnerDocId,
+          learnerId: item.learnerId,
+          learnerName: item.learnerName,
+          date: params.date,
+          status: item.status,
+          didStudy: isStudyStatus ? entryDidStudy : null,
+          nonStudyReason: isStudyStatus && !entryDidStudy ? entryNonStudyReason ?? null : null,
+          verificationStatus: 'corrected',
+          topicTitle: isStudyStatus && !entryDidStudy ? null : (cleanTopic ?? existingData.topicTitle ?? null),
+          teacherNote: noteText,
+          reviewedBy: params.teacherId,
+          reviewedAt: nowIso,
+          correctionHistory: [...prevHistory, correctionEntry],
+        });
+        updatedCount++;
+      } else {
+        await setDoc(
+          regRef,
+          stripUndefinedDeep<DailyRegister>({
+            id: docId,
+            cohortId: params.cohortId,
+            cohortCode: params.cohortCode || 'COHORT',
+            learnerDocId: item.learnerDocId,
+            learnerId: item.learnerId,
+            learnerName: item.learnerName,
+            date: params.date,
+            timestamp: params.date === nairobiToday ? nowIso : `${params.date}T08:00:00+03:00`,
+            status: item.status,
+            didStudy: isStudyStatus ? entryDidStudy : undefined,
+            nonStudyReason: isStudyStatus && !entryDidStudy ? entryNonStudyReason : undefined,
+            verificationStatus: 'verified',
+            topicTitle: isStudyStatus && !entryDidStudy ? undefined : (cleanTopic ?? undefined),
+            teacherNote: noteText,
+            reviewedBy: params.teacherId,
+            reviewedAt: nowIso,
+            correctionHistory: [],
+          })
+        );
+        createdCount++;
+      }
+    }
+
+    if (createdCount > 0 || updatedCount > 0) {
+      await logAuditEvent({
+        actorId: params.teacherId,
+        actorName: params.teacherName,
+        actorRole: params.teacherRole || 'teacher',
+        action: 'TEACHER_MARK_BATCH_ATTENDANCE',
+        targetEntity: 'dailyRegister',
+        targetId: params.cohortId,
+        details: `Teacher marked whole register for ${params.cohortName || params.cohortCode} on ${params.date}: ${createdCount} created, ${updatedCount} updated, ${skippedCount} skipped.`,
+      });
+    }
+
+    return {
+      createdCount,
+      updatedCount,
+      skippedCount,
+      failedCount: errors.length,
+      errors,
+    };
+  } catch (error: any) {
     handleFirestoreError(error, OperationType.WRITE, 'dailyRegisters');
     throw error;
   }

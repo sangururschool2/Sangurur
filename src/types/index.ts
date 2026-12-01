@@ -36,6 +36,9 @@ export interface Learner {
   createdAt: string;
   updatedAt?: string;
   initialPassword?: string; // transient for printable access slip
+  reusedExisting?: boolean;
+  importAction?: 'created' | 'updated_cohort' | 'enrolled_existing';
+  matchReason?: string;
 }
 
 export interface CourseOffered {

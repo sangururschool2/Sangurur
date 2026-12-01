@@ -328,6 +328,8 @@ service cloud.firestore {
              incoming().learnerDocId == existing().learnerDocId &&
              incoming().date == existing().date &&
              incoming().status in ['present', 'late', 'absent', 'excused'] &&
+             (!incoming().keys().hasAny(['didStudy']) || incoming().didStudy == null || incoming().didStudy is bool) &&
+             (!incoming().keys().hasAny(['nonStudyReason']) || incoming().nonStudyReason == null || (incoming().nonStudyReason is string && incoming().nonStudyReason.size() <= 256)) &&
              (!incoming().keys().hasAny(['verificationStatus']) || incoming().verificationStatus in ['pending_verification', 'verified', 'corrected']) &&
              (!incoming().keys().hasAny(['teacherNote']) || incoming().teacherNote == null || (incoming().teacherNote is string && incoming().teacherNote.size() <= 1024)) &&
              (!incoming().keys().hasAny(['reviewedBy']) || incoming().reviewedBy == null || (incoming().reviewedBy is string && incoming().reviewedBy.size() <= 128)) &&
@@ -335,7 +337,7 @@ service cloud.firestore {
              (!incoming().keys().hasAny(['correctionHistory']) || incoming().correctionHistory == null || (incoming().correctionHistory is list && incoming().correctionHistory.size() <= 50)) &&
              incoming().diff(existing()).affectedKeys().hasOnly([
                'verificationStatus', 'reviewedBy', 'reviewedAt',
-               'status', 'teacherNote', 'correctionHistory',
+               'status', 'didStudy', 'nonStudyReason', 'teacherNote', 'correctionHistory',
                'cohortCode', 'learnerId', 'learnerName',
                'topicTitle', 'understandingLevel'
              ]);
