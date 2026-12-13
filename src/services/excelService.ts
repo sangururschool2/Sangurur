@@ -2,6 +2,17 @@ import * as XLSX from 'xlsx';
 import ExcelJS from 'exceljs';
 import { DailyRegister, Learner, AttendanceStatus, UnderstandingLevel, WeeklyTimetableEntry, Cohort } from '../types';
 import { getSchoolLogoArrayBuffer } from './logoAsset';
+import {
+  ReportLookupContext,
+  buildCohortLookup,
+  buildLearnerLookup,
+  findCohortForRegister,
+  findLearnerForRegister,
+  resolveReportAreaOfStudy,
+  resolveReportLearnerLevel,
+  resolveReportLearnerName,
+} from '../utils/reportFieldUtils';
+import { computeWeeklyReportSummary } from '../utils/weeklyReportSummaryUtils';
 
 export interface ParsedLearnerRow {
   fullName: string;
@@ -641,7 +652,14 @@ export function downloadSampleLearnerTemplate() {
   XLSX.writeFile(wb, 'SDLR_Learner_Import_Template.xlsx');
 }
 
-export async function exportRegistersToExcel(registers: DailyRegister[], filename: string) {
+export async function exportRegistersToExcel(
+  registers: DailyRegister[],
+  filename: string,
+  context?: ReportLookupContext
+) {
+  const learnerMap = buildLearnerLookup(context?.learners);
+  const cohortMap = buildCohortLookup(context?.cohorts);
+
   const workbook = new ExcelJS.Workbook();
   workbook.creator = 'Sangurur Comprehensive School - SDLR';
   workbook.created = new Date();
@@ -667,19 +685,19 @@ export async function exportRegistersToExcel(registers: DailyRegister[], filenam
     });
   }
 
-  worksheet.mergeCells('B1:N1');
+  worksheet.mergeCells('B1:P1');
   worksheet.getCell('B1').value = 'SANGURUR COMPREHENSIVE SCHOOL';
   worksheet.getCell('B1').font = { name: 'Lato', size: 14, bold: true, color: { argb: 'FF0F172A' } };
 
-  worksheet.mergeCells('B2:N2');
+  worksheet.mergeCells('B2:P2');
   worksheet.getCell('B2').value = 'MOTTO: THINK, CODE, CHANGE THE WORLD';
   worksheet.getCell('B2').font = { name: 'Lato', size: 10, bold: true, color: { argb: 'FF0F766E' } };
 
-  worksheet.mergeCells('B3:N3');
+  worksheet.mergeCells('B3:P3');
   worksheet.getCell('B3').value = 'SANGURUR DIGITAL LEARNER REGISTER (SDLR) — OFFICIAL EXPORT';
   worksheet.getCell('B3').font = { name: 'Lato', size: 10, bold: true, color: { argb: 'FF1E3A8A' } };
 
-  worksheet.mergeCells('B4:N4');
+  worksheet.mergeCells('B4:P4');
   worksheet.getCell('B4').value = `Generated: ${new Date().toLocaleString('en-KE', { timeZone: 'Africa/Nairobi' })} (EAT) • Total Records: ${registers.length}`;
   worksheet.getCell('B4').font = { name: 'Lato', size: 9, color: { argb: 'FF475569' } };
 
@@ -689,8 +707,10 @@ export async function exportRegistersToExcel(registers: DailyRegister[], filenam
     'Cohort Code',
     'Learner Name',
     'Digital ID',
+    'Level',
     'Attendance Status',
     'Time (EAT)',
+    'Area of Study',
     'Topic Covered',
     'Understanding Level',
     'Reflection: Learned',
@@ -714,18 +734,24 @@ export async function exportRegistersToExcel(registers: DailyRegister[], filenam
   });
 
   registers.forEach((r, idx) => {
+    const learner = findLearnerForRegister(r, learnerMap);
+    const cohort = findCohortForRegister(r, cohortMap, context?.fallbackCohort);
+    const learnerName = resolveReportLearnerName(r, learner);
+    const levelLabel = resolveReportLearnerLevel(r, learner, cohort, context);
+    const areaOfStudy = resolveReportAreaOfStudy(r, cohort, context, learner);
+
     const row = worksheet.addRow([
       idx + 1,
       r.date,
       r.cohortCode,
-      r.learnerName,
+      learnerName,
       r.learnerId,
+      levelLabel,
       r.status.toUpperCase(),
       r.timestamp ? new Date(r.timestamp).toLocaleTimeString('en-KE', { timeZone: 'Africa/Nairobi' }) : '—',
+      areaOfStudy,
       r.didStudy === false
         ? `DID NOT STUDY (${r.nonStudyReason || 'Reason recorded'})`
-        : r.learningAreaTitle
-        ? `[${r.learningAreaTitle}] ${r.topicTitle || ''}`.trim()
         : r.topicTitle || '—',
       r.didStudy === false
         ? 'N/A (No Study)'
@@ -742,13 +768,15 @@ export async function exportRegistersToExcel(registers: DailyRegister[], filenam
   });
 
   worksheet.columns = [
-    { width: 12 },
+    { width: 10 },
     { width: 14 },
     { width: 16 },
     { width: 24 },
     { width: 18 },
+    { width: 24 },
     { width: 18 },
     { width: 14 },
+    { width: 26 },
     { width: 28 },
     { width: 20 },
     { width: 32 },
@@ -762,24 +790,317 @@ export async function exportRegistersToExcel(registers: DailyRegister[], filenam
   triggerExcelDownload(buffer as ArrayBuffer, `${filename}.xlsx`);
 }
 
-export function exportRegistersToCSV(registers: DailyRegister[], filename: string) {
-  const exportData = registers.map((r, idx) => ({
-    'No': idx + 1,
-    'Date': r.date,
-    'Cohort': r.cohortCode,
-    'LearnerName': r.learnerName,
-    'LearnerID': r.learnerId,
-    'Status': r.status,
-    'Topic':
+export function exportRegistersToCSV(
+  registers: DailyRegister[],
+  filename: string,
+  context?: ReportLookupContext
+) {
+  const learnerMap = buildLearnerLookup(context?.learners);
+  const cohortMap = buildCohortLookup(context?.cohorts);
+
+  const exportData = registers.map((r, idx) => {
+    const learner = findLearnerForRegister(r, learnerMap);
+    const cohort = findCohortForRegister(r, cohortMap, context?.fallbackCohort);
+    return {
+      'No': idx + 1,
+      'Date': r.date,
+      'Cohort': r.cohortCode,
+      'Learner Name': resolveReportLearnerName(r, learner),
+      'Digital ID': r.learnerId,
+      'Level': resolveReportLearnerLevel(r, learner, cohort, context),
+      'Area of Study': resolveReportAreaOfStudy(r, cohort, context, learner),
+      'Status': r.status,
+      'Topic Covered':
+        r.didStudy === false
+          ? `DID NOT STUDY (${r.nonStudyReason || 'Reason recorded'})`
+          : r.topicTitle || '',
+      'Understanding':
+        r.didStudy === false ? 'N/A (No Study)' : r.understandingLevel || '',
+      'Reflection': r.reflectionLearned || '',
+      'Teacher Notes': r.teacherNote || '',
+    };
+  });
+
+  const ws = XLSX.utils.json_to_sheet(exportData);
+  const csv = XLSX.utils.sheet_to_csv(ws);
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const link = document.createElement('a');
+  const url = URL.createObjectURL(blob);
+  link.setAttribute('href', url);
+  link.setAttribute('download', `${filename}.csv`);
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+
+export async function exportWeeklySummaryToExcel(
+  registers: DailyRegister[],
+  cohort: Cohort,
+  weekLabel: string,
+  filename: string,
+  context?: ReportLookupContext
+) {
+  const learnerMap = buildLearnerLookup(context?.learners);
+  const cohortMap = buildCohortLookup(context?.cohorts);
+  const summary = computeWeeklyReportSummary(registers, {
+    ...context,
+    fallbackCohort: cohort,
+  });
+  const ov = summary.overview;
+
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = 'Sangurur Comprehensive School - SDLR';
+  workbook.created = new Date();
+
+  const summarySheet = workbook.addWorksheet('Weekly_Summary');
+  summarySheet.getRow(1).height = 20;
+  summarySheet.getRow(2).height = 18;
+  summarySheet.getRow(3).height = 18;
+  summarySheet.getRow(4).height = 16;
+  summarySheet.getRow(5).height = 10;
+
+  const logoBuffer = await getSchoolLogoArrayBuffer();
+  if (logoBuffer) {
+    const imageId = workbook.addImage({
+      buffer: logoBuffer,
+      extension: 'png',
+    });
+    summarySheet.addImage(imageId, {
+      tl: { col: 0.1, row: 0.15 },
+      ext: { width: 72, height: 72 },
+    });
+  }
+
+  summarySheet.mergeCells('B1:L1');
+  summarySheet.getCell('B1').value = 'SANGURUR COMPREHENSIVE SCHOOL';
+  summarySheet.getCell('B1').font = { name: 'Lato', size: 14, bold: true, color: { argb: 'FF0F172A' } };
+
+  summarySheet.mergeCells('B2:L2');
+  summarySheet.getCell('B2').value = 'MOTTO: THINK, CODE, CHANGE THE WORLD';
+  summarySheet.getCell('B2').font = { name: 'Lato', size: 10, bold: true, color: { argb: 'FF0F766E' } };
+
+  summarySheet.mergeCells('B3:L3');
+  summarySheet.getCell('B3').value = `WEEKLY SUMMARY REPORT — WHAT WAS TAUGHT & LEVEL OF UNDERSTANDING (${cohort.name})`;
+  summarySheet.getCell('B3').font = { name: 'Lato', size: 10, bold: true, color: { argb: 'FF1E3A8A' } };
+
+  summarySheet.mergeCells('B4:L4');
+  summarySheet.getCell('B4').value = `Week: ${weekLabel} • Generated: ${new Date().toLocaleString('en-KE', { timeZone: 'Africa/Nairobi' })} (EAT)`;
+  summarySheet.getCell('B4').font = { name: 'Lato', size: 9, color: { argb: 'FF475569' } };
+
+  const execRow1 = summarySheet.addRow([
+    'WEEKLY OVERVIEW',
+    `Learners Reached: ${ov.uniqueLearnersCount}`,
+    `Male: ${ov.maleLearnersCount}`,
+    `Female: ${ov.femaleLearnersCount}`,
+    `Days Logged: ${ov.distinctDatesCount}`,
+    `Entries: ${ov.totalEntries}`,
+    `Present/Late: ${ov.presentCount + ov.lateCount}`,
+    `Attendance Rate: ${ov.attendanceRatePct}%`,
+    `Topics Taught: ${ov.topicsTaughtCount}`,
+    `Overall Understanding: ${ov.overallUnderstandingLabel} (${ov.positivePct}% Positive)`,
+    `Exc: ${ov.excellentCount} | Good: ${ov.goodCount}`,
+    `Fair: ${ov.fairCount} | Support: ${ov.needsSupportCount}`,
+  ]);
+  execRow1.font = { name: 'Lato', size: 9.5, bold: true, color: { argb: 'FF0F172A' } };
+  execRow1.eachCell((cell) => {
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF0FDFA' } };
+  });
+
+  summarySheet.addRow([]);
+  const sec1Title = summarySheet.addRow(['1. SUMMARY OF WHAT WAS TAUGHT & LEVEL OF UNDERSTANDING']);
+  sec1Title.font = { name: 'Lato', size: 11, bold: true, color: { argb: 'FF0F766E' } };
+
+  const taughtHeaderRow = summarySheet.addRow([
+    '#',
+    'Level',
+    'Area of Study',
+    'What Was Taught (Topic)',
+    'Date(s)',
+    'Learners Taught',
+    'Present / Late',
+    'Excellent',
+    'Good',
+    'Fair',
+    'Needs Support',
+    'Overall Understanding',
+  ]);
+  taughtHeaderRow.height = 22;
+  taughtHeaderRow.eachCell((cell) => {
+    cell.font = { name: 'Lato', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F766E' } };
+    cell.alignment = { vertical: 'middle', horizontal: 'left' };
+  });
+
+  summary.taughtTopics.forEach((t, idx) => {
+    const row = summarySheet.addRow([
+      idx + 1,
+      t.level,
+      t.areaOfStudy,
+      t.topicTaught,
+      t.dateRangeLabel,
+      t.learnerCount,
+      t.presentOrLateCount,
+      t.didStudy ? t.excellentCount : '—',
+      t.didStudy ? t.goodCount : '—',
+      t.didStudy ? t.fairCount : '—',
+      t.didStudy ? t.needsSupportCount : '—',
+      t.didStudy
+        ? t.positivePct !== null
+          ? `${t.dominantUnderstanding} (${t.positivePct}% Positive)`
+          : t.dominantUnderstanding
+        : 'No Study Logged',
+    ]);
+    row.font = { name: 'Lato', size: 9.5 };
+  });
+
+  summarySheet.addRow([]);
+  const sec2Title = summarySheet.addRow(['2. LEARNER WEEKLY SUMMARY (ATTENDANCE, TOPICS TAUGHT & UNDERSTANDING)']);
+  sec2Title.font = { name: 'Lato', size: 11, bold: true, color: { argb: 'FF1E3A8A' } };
+
+  const learnerHeaderRow = summarySheet.addRow([
+    '#',
+    'Learner Name',
+    'Digital ID',
+    'Gender',
+    'Level',
+    'Sessions Attended',
+    'Areas of Study',
+    'Topics Taught',
+    'Excellent',
+    'Good',
+    'Fair / Support',
+    'Overall Understanding',
+  ]);
+  learnerHeaderRow.height = 22;
+  learnerHeaderRow.eachCell((cell) => {
+    cell.font = { name: 'Lato', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E3A8A' } };
+    cell.alignment = { vertical: 'middle', horizontal: 'left' };
+  });
+
+  summary.learnerSummaries.forEach((l, idx) => {
+    const row = summarySheet.addRow([
+      idx + 1,
+      l.learnerName,
+      l.digitalId,
+      l.gender,
+      l.level,
+      `${l.presentOrLateCount}/${l.totalEntries}`,
+      l.areasTaught.join(', ') || '—',
+      l.topicsTaught.join('; ') || '—',
+      l.excellentCount,
+      l.goodCount,
+      l.fairCount + l.needsSupportCount,
+      l.positivePct !== null ? `${l.overallUnderstanding} (${l.positivePct}%)` : l.overallUnderstanding,
+    ]);
+    row.font = { name: 'Lato', size: 9.5 };
+  });
+
+  summarySheet.columns = [
+    { width: 8 },
+    { width: 24 },
+    { width: 22 },
+    { width: 32 },
+    { width: 24 },
+    { width: 16 },
+    { width: 22 },
+    { width: 30 },
+    { width: 12 },
+    { width: 12 },
+    { width: 14 },
+    { width: 28 },
+  ];
+
+  // Sheet 2: Detailed Daily Register Log
+  const detailSheet = workbook.addWorksheet('Daily_Register_Log');
+  detailSheet.getRow(1).height = 20;
+  detailSheet.mergeCells('A1:K1');
+  detailSheet.getCell('A1').value = `SANGURUR COMPREHENSIVE SCHOOL — DETAILED DAILY REGISTER LOG (${weekLabel})`;
+  detailSheet.getCell('A1').font = { name: 'Lato', size: 12, bold: true, color: { argb: 'FF0F172A' } };
+
+  const detailHeader = detailSheet.getRow(3);
+  detailHeader.values = [
+    '#',
+    'Date',
+    'Cohort',
+    'Learner Name',
+    'Digital ID',
+    'Level',
+    'Attendance',
+    'Area of Study',
+    'Topic Covered',
+    'Understanding Level',
+    'Reflection',
+  ];
+  detailHeader.height = 22;
+  detailHeader.eachCell((cell) => {
+    cell.font = { name: 'Lato', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF475569' } };
+  });
+
+  registers.forEach((r, idx) => {
+    const lr = findLearnerForRegister(r, learnerMap);
+    const regCohort = findCohortForRegister(r, cohortMap, cohort);
+    const row = detailSheet.addRow([
+      idx + 1,
+      r.date,
+      r.cohortCode,
+      resolveReportLearnerName(r, lr),
+      r.learnerId,
+      resolveReportLearnerLevel(r, lr, regCohort, context),
+      r.status.toUpperCase(),
+      resolveReportAreaOfStudy(r, regCohort, context, lr),
       r.didStudy === false
         ? `DID NOT STUDY (${r.nonStudyReason || 'Reason recorded'})`
-        : r.learningAreaTitle
-        ? `[${r.learningAreaTitle}] ${r.topicTitle || ''}`.trim()
-        : r.topicTitle || '',
-    'Understanding':
-      r.didStudy === false ? 'N/A (No Study)' : r.understandingLevel || '',
-    'Reflection': r.reflectionLearned || '',
-    'TeacherNotes': r.teacherNote || '',
+        : r.topicTitle || '—',
+      r.didStudy === false
+        ? 'N/A'
+        : r.understandingLevel
+        ? r.understandingLevel.toUpperCase().replace('_', ' ')
+        : '—',
+      r.reflectionLearned || '',
+    ]);
+    row.font = { name: 'Lato', size: 9.5 };
+  });
+
+  detailSheet.columns = [
+    { width: 8 },
+    { width: 14 },
+    { width: 14 },
+    { width: 24 },
+    { width: 18 },
+    { width: 24 },
+    { width: 14 },
+    { width: 24 },
+    { width: 30 },
+    { width: 18 },
+    { width: 32 },
+  ];
+
+  const buffer = await workbook.xlsx.writeBuffer();
+  triggerExcelDownload(buffer as ArrayBuffer, `${filename}.xlsx`);
+}
+
+export function exportWeeklySummaryToCSV(
+  registers: DailyRegister[],
+  filename: string,
+  context?: ReportLookupContext
+) {
+  const summary = computeWeeklyReportSummary(registers, context);
+  const exportData = summary.taughtTopics.map((t, idx) => ({
+    'No': idx + 1,
+    'Date(s)': t.dateRangeLabel,
+    'Level': t.level,
+    'Area of Study': t.areaOfStudy,
+    'What Was Taught (Topic)': t.topicTaught,
+    'Learners Taught': t.learnerCount,
+    'Present or Late': t.presentOrLateCount,
+    'Excellent': t.didStudy ? t.excellentCount : 'N/A',
+    'Good': t.didStudy ? t.goodCount : 'N/A',
+    'Fair': t.didStudy ? t.fairCount : 'N/A',
+    'Needs Support': t.didStudy ? t.needsSupportCount : 'N/A',
+    'Positive Understanding %': t.positivePct !== null ? `${t.positivePct}%` : 'N/A',
+    'Overall Understanding': t.dominantUnderstanding,
   }));
 
   const ws = XLSX.utils.json_to_sheet(exportData);

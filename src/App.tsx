@@ -21,6 +21,7 @@ import {
   getCohorts,
   getCohortLevels,
   getCohortClasses,
+  getWeeklyTimetables,
   getLearners,
   getCurricula,
   getDailyRegisters,
@@ -33,6 +34,7 @@ import {
   Cohort,
   CohortLevel,
   CohortClass,
+  WeeklyTimetableEntry,
   Learner,
   Curriculum,
   DailyRegister,
@@ -51,6 +53,7 @@ const MainApplication: React.FC = () => {
   const [cohorts, setCohorts] = useState<Cohort[]>([]);
   const [cohortLevels, setCohortLevels] = useState<CohortLevel[]>([]);
   const [cohortClasses, setCohortClasses] = useState<CohortClass[]>([]);
+  const [weeklyTimetables, setWeeklyTimetables] = useState<WeeklyTimetableEntry[]>([]);
   const [learners, setLearners] = useState<Learner[]>([]);
   const [curricula, setCurricula] = useState<Curriculum[]>([]);
   const [registers, setRegisters] = useState<DailyRegister[]>([]);
@@ -65,6 +68,7 @@ const MainApplication: React.FC = () => {
   const [learnerGradeFilter, setLearnerGradeFilter] = useState<string>('all');
   const [learnerSchoolFilter, setLearnerSchoolFilter] = useState<string>('all');
   const [learnerCohortFilter, setLearnerCohortFilter] = useState<string>('all');
+  const [learnerGenderFilter, setLearnerGenderFilter] = useState<string>('all');
   const [attendanceCohortFilter, setAttendanceCohortFilter] = useState<string>('all');
 
   // Learner first-time login modal state
@@ -107,11 +111,12 @@ const MainApplication: React.FC = () => {
 
         const scopedCohortIds = scopedCohorts.map((c) => c.id);
         const cohortScopeFilter = hasSchoolWideAccess ? undefined : { cohortIds: scopedCohortIds };
-        const [lrData, regData, levelData, classData] = await Promise.all([
+        const [lrData, regData, levelData, classData, timetableData] = await Promise.all([
           getLearners(hasSchoolWideAccess ? undefined : scopedCohortIds),
           getDailyRegisters(cohortScopeFilter),
           getCohortLevels(cohortScopeFilter),
           getCohortClasses(cohortScopeFilter),
+          getWeeklyTimetables(cohortScopeFilter),
         ]);
 
         const scopedCohortIdSet = new Set(scopedCohortIds);
@@ -125,6 +130,7 @@ const MainApplication: React.FC = () => {
         setCohorts(scopedCohorts);
         setCohortLevels(levelData);
         setCohortClasses(classData);
+        setWeeklyTimetables(timetableData);
         setLearners(scopedLearners);
         setCurricula(currData);
         setRegisters(scopedRegisters);
@@ -157,6 +163,23 @@ const MainApplication: React.FC = () => {
 
     loadInFlightRef.current = run;
     return run;
+  };
+
+  const refreshWeeklyTimetables = async () => {
+    if (!teacherProfile) return;
+    try {
+      const hasSchoolWideAccess =
+        teacherProfile.role === 'admin' ||
+        teacherProfile.role === 'super_admin' ||
+        teacherProfile.uid === 'teacher_default_staff';
+      const cohortScopeFilter = hasSchoolWideAccess
+        ? undefined
+        : { cohortIds: cohorts.map((c) => c.id) };
+      const timetableData = await getWeeklyTimetables(cohortScopeFilter);
+      setWeeklyTimetables(timetableData);
+    } catch {
+      // Keep existing cached timetables if background refresh fails
+    }
   };
 
   useEffect(() => {
@@ -237,6 +260,7 @@ const MainApplication: React.FC = () => {
   const handleSelectGradeFilterFromDashboard = (levelFilter: string) => {
     setLearnerSchoolFilter('all');
     setLearnerCohortFilter('all');
+    setLearnerGenderFilter('all');
     setLearnerGradeFilter(levelFilter);
     setCurrentTab('learners');
   };
@@ -244,13 +268,23 @@ const MainApplication: React.FC = () => {
   const handleSelectSchoolFilterFromDashboard = (schoolFilter: string) => {
     setLearnerGradeFilter('all');
     setLearnerCohortFilter('all');
+    setLearnerGenderFilter('all');
     setLearnerSchoolFilter(schoolFilter);
+    setCurrentTab('learners');
+  };
+
+  const handleSelectGenderFilterFromDashboard = (genderFilter: string) => {
+    setLearnerGradeFilter('all');
+    setLearnerSchoolFilter('all');
+    setLearnerCohortFilter('all');
+    setLearnerGenderFilter(genderFilter || 'all');
     setCurrentTab('learners');
   };
 
   const handleOpenCohortRegistry = (cohortId: string) => {
     setLearnerGradeFilter('all');
     setLearnerSchoolFilter('all');
+    setLearnerGenderFilter('all');
     setLearnerCohortFilter(cohortId || 'all');
     setCurrentTab('learners');
   };
@@ -324,10 +358,15 @@ const MainApplication: React.FC = () => {
                   cohortClasses={cohortClasses}
                   learners={learners}
                   registers={registers}
+                  currentTeacherId={teacherProfile?.uid || 'teacher_staff'}
+                  currentTeacherName={teacherProfile?.fullName || 'Staff Teacher'}
+                  currentTeacherRole={teacherProfile?.role || 'teacher'}
+                  onRefresh={loadSystemData}
                   onNavigate={(tab) => setCurrentTab(tab)}
                   onVerifyRegister={handleVerifyRegister}
                   onSelectGradeFilter={handleSelectGradeFilterFromDashboard}
                   onSelectSchoolFilter={handleSelectSchoolFilterFromDashboard}
+                  onSelectGenderFilter={handleSelectGenderFilterFromDashboard}
                   onOpenCohortRegistry={handleOpenCohortRegistry}
                   onOpenCohortRegister={handleOpenCohortRegister}
                 />
@@ -366,6 +405,7 @@ const MainApplication: React.FC = () => {
                   initialGradeFilter={learnerGradeFilter}
                   initialSchoolFilter={learnerSchoolFilter}
                   initialCohortFilter={learnerCohortFilter}
+                  initialGenderFilter={learnerGenderFilter}
                 />
               )}
 
@@ -387,12 +427,16 @@ const MainApplication: React.FC = () => {
                   learners={learners}
                   currentTeacherName={teacherProfile?.fullName || 'Sangurur Staff'}
                   registers={registers}
+                  onTimetableUpdated={refreshWeeklyTimetables}
                 />
               )}
 
               {currentTab === 'attendance' && (
                 <AttendanceRegisterView
                   cohorts={cohorts}
+                  cohortLevels={cohortLevels}
+                  cohortClasses={cohortClasses}
+                  weeklyTimetables={weeklyTimetables}
                   learners={learners}
                   registers={registers}
                   currentTeacherId={teacherProfile?.uid || 'teacher_staff'}
@@ -405,6 +449,9 @@ const MainApplication: React.FC = () => {
               {currentTab === 'progress' && (
                 <LearningProgressView
                   cohorts={cohorts}
+                  cohortLevels={cohortLevels}
+                  cohortClasses={cohortClasses}
+                  weeklyTimetables={weeklyTimetables}
                   learners={learners}
                   registers={registers}
                 />
@@ -413,6 +460,9 @@ const MainApplication: React.FC = () => {
               {currentTab === 'understanding' && (
                 <UnderstandingAnalyticsView
                   cohorts={cohorts}
+                  cohortLevels={cohortLevels}
+                  cohortClasses={cohortClasses}
+                  weeklyTimetables={weeklyTimetables}
                   learners={learners}
                   registers={registers}
                   currentTeacherId={teacherProfile?.uid || 'teacher_staff'}
@@ -424,6 +474,9 @@ const MainApplication: React.FC = () => {
               {currentTab === 'reports' && (
                 <ReportsView
                   cohorts={cohorts}
+                  cohortLevels={cohortLevels}
+                  cohortClasses={cohortClasses}
+                  weeklyTimetables={weeklyTimetables}
                   learners={learners}
                   registers={registers}
                 />

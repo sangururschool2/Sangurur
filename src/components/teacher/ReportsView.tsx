@@ -1,5 +1,12 @@
-import React, { useState } from 'react';
-import { Cohort, Learner, DailyRegister } from '../../types';
+import React, { useMemo, useState } from 'react';
+import {
+  Cohort,
+  CohortClass,
+  CohortLevel,
+  Learner,
+  DailyRegister,
+  WeeklyTimetableEntry,
+} from '../../types';
 import {
   generateDailyAttendancePDF,
   generateWeeklyAttendancePDF,
@@ -11,24 +18,39 @@ import {
   generateIndividualProgressPDF,
   generateSupportNeededPDF,
 } from '../../services/pdfReportGenerator';
-import { exportRegistersToExcel, exportRegistersToCSV } from '../../services/excelService';
+import {
+  exportRegistersToExcel,
+  exportRegistersToCSV,
+  exportWeeklySummaryToExcel,
+  exportWeeklySummaryToCSV,
+} from '../../services/excelService';
+import {
+  buildCohortLookup,
+  buildLearnerLookup,
+  findCohortForRegister,
+  findLearnerForRegister,
+  resolveReportAreaOfStudy,
+  resolveReportLearnerLevel,
+  resolveReportLearnerName,
+} from '../../utils/reportFieldUtils';
+import { computeWeeklyReportSummary } from '../../utils/weeklyReportSummaryUtils';
+import { doesRegisterBelongToCohort, isLearnerInCohort } from '../../utils/cohortUtils';
 import { SchoolLogo } from '../common/SchoolLogo';
 import {
   FileSpreadsheet,
   Printer,
   Download,
   Calendar,
-  Filter,
-  CheckCircle,
-  FileText,
-  Clock,
   BookOpen,
-  AlertTriangle,
   Award,
+  Users,
 } from 'lucide-react';
 
 interface ReportsViewProps {
   cohorts: Cohort[];
+  cohortLevels?: CohortLevel[];
+  cohortClasses?: CohortClass[];
+  weeklyTimetables?: WeeklyTimetableEntry[];
   learners: Learner[];
   registers: DailyRegister[];
 }
@@ -44,8 +66,29 @@ type ReportType =
   | 'individual_progress'
   | 'support_needed';
 
+function shiftIsoDate(ymd: string, deltaDays: number): string {
+  const ms = Date.parse(`${ymd}T00:00:00Z`);
+  if (Number.isNaN(ms)) return ymd;
+  return new Date(ms + deltaDays * 86400000).toISOString().slice(0, 10);
+}
+
+function getMondayToSundayBounds(refYmd: string): { startStr: string; endStr: string } {
+  const ms = Date.parse(`${refYmd}T00:00:00Z`);
+  if (Number.isNaN(ms)) return { startStr: refYmd, endStr: refYmd };
+  const day = new Date(ms).getUTCDay(); // 0 = Sun, 1 = Mon ... 6 = Sat
+  const diffToMonday = day === 0 ? -6 : 1 - day;
+  const startStr = new Date(ms + diffToMonday * 86400000).toISOString().slice(0, 10);
+  const endStr = new Date(Date.parse(`${startStr}T00:00:00Z`) + 6 * 86400000)
+    .toISOString()
+    .slice(0, 10);
+  return { startStr, endStr };
+}
+
 export const ReportsView: React.FC<ReportsViewProps> = ({
   cohorts,
+  cohortLevels = [],
+  cohortClasses = [],
+  weeklyTimetables = [],
   learners,
   registers,
 }) => {
@@ -56,10 +99,13 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     day: '2-digit',
   }).format(new Date());
 
-  const [selectedReport, setSelectedReport] = useState<ReportType>('daily_attendance');
+  const [selectedReport, setSelectedReport] = useState<ReportType>('weekly_attendance');
   const [selectedCohortId, setSelectedCohortId] = useState<string>(cohorts[0]?.id || 'all');
   const [selectedLearnerId, setSelectedLearnerId] = useState<string>(learners[0]?.id || '');
   const [selectedDate, setSelectedDate] = useState<string>(nairobiToday);
+  const [weekStartDate, setWeekStartDate] = useState<string>(() => shiftIsoDate(nairobiToday, -6));
+  const [weekEndDate, setWeekEndDate] = useState<string>(nairobiToday);
+  const [weeklyPreviewTab, setWeeklyPreviewTab] = useState<'summary' | 'learners' | 'raw'>('summary');
 
   const allCohortsPlaceholder: Cohort = {
     id: 'all',
@@ -82,92 +128,112 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       : cohorts.find((c) => c.id === selectedCohortId) || allCohortsPlaceholder;
 
   const cohortFilteredLearners = learners.filter(
-    (l) => selectedCohortId === 'all' || (l.assignedCohortIds || []).includes(selectedCohortId)
+    (l) => selectedCohortId === 'all' || isLearnerInCohort(l, activeCohort)
   );
   const activeLearner =
     cohortFilteredLearners.find((l) => l.id === selectedLearnerId) || cohortFilteredLearners[0];
 
-  // Compute 7-day inclusive window ending on selectedDate
-  const getWeeklyBounds = (endDateStr: string) => {
-    const endMs = Date.parse(`${endDateStr}T00:00:00Z`);
-    if (Number.isNaN(endMs)) return { startStr: endDateStr, endStr: endDateStr };
-    const startMs = endMs - 6 * 24 * 60 * 60 * 1000;
-    const startStr = new Date(startMs).toISOString().slice(0, 10);
-    return { startStr, endStr: endDateStr };
-  };
+  const cohortRegisters = useMemo(
+    () =>
+      registers.filter(
+        (r) => selectedCohortId === 'all' || doesRegisterBelongToCohort(r, activeCohort)
+      ),
+    [registers, selectedCohortId, activeCohort]
+  );
+
+  const latestActiveWeekBounds = useMemo(() => {
+    const validDates = cohortRegisters
+      .map((r) => String(r.date || '').trim())
+      .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+      .sort();
+    if (validDates.length === 0) return null;
+    const latestDate = validDates[validDates.length - 1];
+    return getMondayToSundayBounds(latestDate);
+  }, [cohortRegisters]);
+
+  const normalizedWeekBounds = useMemo(() => {
+    const start = weekStartDate <= weekEndDate ? weekStartDate : weekEndDate;
+    const end = weekStartDate <= weekEndDate ? weekEndDate : weekStartDate;
+    return { startStr: start, endStr: end };
+  }, [weekStartDate, weekEndDate]);
 
   // Filter registers based on report type
-  const getReportData = (): DailyRegister[] => {
+  const reportData = useMemo((): DailyRegister[] => {
     switch (selectedReport) {
       case 'daily_attendance':
-        return registers.filter(
-          (r) =>
-            r.date === selectedDate &&
-            (selectedCohortId === 'all' || r.cohortId === selectedCohortId)
-        );
+        return cohortRegisters.filter((r) => r.date === selectedDate);
       case 'weekly_attendance': {
-        const { startStr, endStr } = getWeeklyBounds(selectedDate);
-        return registers.filter(
-          (r) =>
-            r.date >= startStr &&
-            r.date <= endStr &&
-            (selectedCohortId === 'all' || r.cohortId === selectedCohortId)
-        );
+        const { startStr, endStr } = normalizedWeekBounds;
+        return cohortRegisters.filter((r) => r.date >= startStr && r.date <= endStr);
       }
       case 'monthly_attendance': {
         const monthPrefix = selectedDate.slice(0, 7);
-        return registers.filter(
-          (r) =>
-            r.date.startsWith(monthPrefix) &&
-            (selectedCohortId === 'all' || r.cohortId === selectedCohortId)
-        );
+        return cohortRegisters.filter((r) => r.date.startsWith(monthPrefix));
       }
       case 'individual_attendance':
       case 'individual_progress':
-        return registers.filter(
+        return cohortRegisters.filter(
           (r) =>
-            r.learnerDocId === activeLearner?.id &&
-            (selectedCohortId === 'all' || r.cohortId === selectedCohortId)
+            r.learnerDocId === activeLearner?.id ||
+            (activeLearner?.digitalId && r.learnerId === activeLearner.digitalId)
         );
       case 'support_needed':
-        return registers.filter(
-          (r) =>
-            (r.understandingLevel === 'needs_support' || r.understandingLevel === 'fair') &&
-            (selectedCohortId === 'all' || r.cohortId === selectedCohortId)
+        return cohortRegisters.filter(
+          (r) => r.understandingLevel === 'needs_support' || r.understandingLevel === 'fair'
         );
       case 'cohort_attendance':
       case 'curriculum_coverage':
       case 'learner_understanding':
       default:
-        return registers.filter(
-          (r) => selectedCohortId === 'all' || r.cohortId === selectedCohortId
-        );
+        return cohortRegisters;
     }
-  };
+  }, [selectedReport, cohortRegisters, selectedDate, normalizedWeekBounds, activeLearner]);
 
-  const reportData = getReportData();
+  const reportContext = useMemo(
+    () => ({
+      learners,
+      cohorts,
+      levels: cohortLevels,
+      classes: cohortClasses,
+      timetableEntries: weeklyTimetables,
+    }),
+    [learners, cohorts, cohortLevels, cohortClasses, weeklyTimetables]
+  );
+  const learnerMap = useMemo(() => buildLearnerLookup(learners), [learners]);
+  const cohortMap = useMemo(() => buildCohortLookup(cohorts), [cohorts]);
+
+  const weeklySummary = useMemo(
+    () =>
+      selectedReport === 'weekly_attendance'
+        ? computeWeeklyReportSummary(reportData, {
+            ...reportContext,
+            fallbackCohort: activeCohort,
+          })
+        : null,
+    [selectedReport, reportData, reportContext, activeCohort]
+  );
 
   // Export PDF Dispatcher
   const handleExportPDF = () => {
     switch (selectedReport) {
       case 'daily_attendance':
-        generateDailyAttendancePDF(reportData, activeCohort, selectedDate);
+        generateDailyAttendancePDF(reportData, activeCohort, selectedDate, reportContext);
         break;
       case 'weekly_attendance': {
-        const { startStr, endStr } = getWeeklyBounds(selectedDate);
-        generateWeeklyAttendancePDF(reportData, activeCohort, `${startStr} to ${endStr}`);
+        const { startStr, endStr } = normalizedWeekBounds;
+        generateWeeklyAttendancePDF(reportData, activeCohort, `${startStr} to ${endStr}`, reportContext);
         break;
       }
       case 'monthly_attendance':
-        generateMonthlyAttendancePDF(reportData, activeCohort, `Month of ${selectedDate.slice(0, 7)}`);
+        generateMonthlyAttendancePDF(reportData, activeCohort, `Month of ${selectedDate.slice(0, 7)}`, reportContext);
         break;
       case 'individual_attendance':
         if (activeLearner) {
-          generateIndividualAttendancePDF(reportData, activeLearner, activeCohort.name);
+          generateIndividualAttendancePDF(reportData, activeLearner, activeCohort.name, reportContext);
         }
         break;
       case 'cohort_attendance':
-        generateCohortAttendancePDF(reportData, activeCohort);
+        generateCohortAttendancePDF(reportData, activeCohort, reportContext);
         break;
       case 'curriculum_coverage': {
         const totalTopics =
@@ -186,31 +252,57 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                 0
               ) || 0;
         const coveredCount = new Set(reportData.map((r) => r.topicId).filter(Boolean)).size;
-        generateCurriculumCoveragePDF(activeCohort, coveredCount, totalTopics, reportData);
+        generateCurriculumCoveragePDF(activeCohort, coveredCount, totalTopics, reportData, reportContext);
         break;
       }
       case 'learner_understanding':
-        generateLearnerUnderstandingPDF(reportData, activeCohort);
+        generateLearnerUnderstandingPDF(reportData, activeCohort, reportContext);
         break;
       case 'individual_progress':
         if (activeLearner) {
-          generateIndividualProgressPDF(activeLearner, reportData, activeCohort.name);
+          generateIndividualProgressPDF(activeLearner, reportData, activeCohort.name, reportContext);
         }
         break;
       case 'support_needed':
-        generateSupportNeededPDF(reportData, activeCohort);
+        generateSupportNeededPDF(reportData, activeCohort, reportContext);
         break;
     }
   };
 
   // Export Excel
   const handleExportExcel = () => {
-    exportRegistersToExcel(reportData, `SDLR_${selectedReport}_${selectedCohortId}`);
+    if (selectedReport === 'weekly_attendance') {
+      const { startStr, endStr } = normalizedWeekBounds;
+      exportWeeklySummaryToExcel(
+        reportData,
+        activeCohort,
+        `${startStr} to ${endStr}`,
+        `SDLR_Weekly_Summary_${activeCohort.code}_${startStr}_to_${endStr}`,
+        { ...reportContext, fallbackCohort: activeCohort }
+      );
+      return;
+    }
+    exportRegistersToExcel(reportData, `SDLR_${selectedReport}_${selectedCohortId}`, {
+      ...reportContext,
+      fallbackCohort: activeCohort,
+    });
   };
 
   // Export CSV
   const handleExportCSV = () => {
-    exportRegistersToCSV(reportData, `SDLR_${selectedReport}_${selectedCohortId}`);
+    if (selectedReport === 'weekly_attendance') {
+      const { startStr, endStr } = normalizedWeekBounds;
+      exportWeeklySummaryToCSV(
+        reportData,
+        `SDLR_Weekly_Summary_${activeCohort.code}_${startStr}_to_${endStr}`,
+        { ...reportContext, fallbackCohort: activeCohort }
+      );
+      return;
+    }
+    exportRegistersToCSV(reportData, `SDLR_${selectedReport}_${selectedCohortId}`, {
+      ...reportContext,
+      fallbackCohort: activeCohort,
+    });
   };
 
   const reportList = [
@@ -221,8 +313,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     },
     {
       id: 'weekly_attendance' as ReportType,
-      title: '2. Weekly Attendance Report',
-      desc: '7-day summary of cohort sessions and presence.',
+      title: '2. Weekly Summary Report',
+      desc: 'Summarized 7-day dossier: what was taught, attendance & level of understanding.',
     },
     {
       id: 'monthly_attendance' as ReportType,
@@ -261,6 +353,15 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     },
   ];
 
+  const getUnderstandingPillClass = (label: string) => {
+    const l = label.toLowerCase();
+    if (l.includes('excellent')) return 'bg-emerald-100 text-emerald-900 border-emerald-200';
+    if (l.includes('good')) return 'bg-blue-100 text-blue-900 border-blue-200';
+    if (l.includes('fair')) return 'bg-amber-100 text-amber-900 border-amber-200';
+    if (l.includes('support')) return 'bg-rose-100 text-rose-900 border-rose-200';
+    return 'bg-slate-100 text-slate-700 border-slate-200';
+  };
+
   return (
     <div className="space-y-5 sm:space-y-6">
       {/* Top Header Card */}
@@ -277,10 +378,10 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
               <span className="text-sm text-slate-500 font-medium">Sangurur Comprehensive School</span>
             </div>
             <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 tracking-tight mt-1">
-              Reports & Multi-Format Exports
+              Reports &amp; Multi-Format Exports
             </h2>
             <p className="text-sm text-slate-500">
-              Generate print-ready PDFs formatted with the official school logo, motto (Think, Code, Change the World), dates, and totals, or export branded Excel/CSV.
+              Generate summarized weekly teaching &amp; understanding reports, print-ready PDFs with official branding, or summarized Excel/CSV workbooks.
             </p>
           </div>
         </div>
@@ -292,7 +393,9 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-sm inline-flex items-center justify-center space-x-1.5 transition shadow-xs cursor-pointer"
           >
             <Printer className="w-4 h-4 text-amber-300 shrink-0" />
-            <span>Generate PDF Report</span>
+            <span>
+              {selectedReport === 'weekly_attendance' ? 'Generate Weekly Summary PDF' : 'Generate PDF Report'}
+            </span>
           </button>
 
           <button
@@ -300,7 +403,9 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm inline-flex items-center justify-center space-x-1.5 transition shadow-xs cursor-pointer"
           >
             <FileSpreadsheet className="w-4 h-4 shrink-0" />
-            <span>Export Excel (.xlsx)</span>
+            <span>
+              {selectedReport === 'weekly_attendance' ? 'Export Weekly Excel (.xlsx)' : 'Export Excel (.xlsx)'}
+            </span>
           </button>
 
           <button
@@ -336,162 +441,504 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       </div>
 
       {/* Filter Parameters */}
-      <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-sm">
-        <div>
-          <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">
-            Target Cohort:
-          </label>
-          <select
-            value={selectedCohortId}
-            onChange={(e) => setSelectedCohortId(e.target.value)}
-            className="w-full min-h-[44px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-base sm:text-sm font-bold text-slate-800 outline-none"
-          >
-            <option value="all">All School Cohorts</option>
-            {cohorts.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name} ({c.code})
-              </option>
-            ))}
-          </select>
-        </div>
-
-        {(selectedReport === 'daily_attendance' ||
-          selectedReport === 'weekly_attendance' ||
-          selectedReport === 'monthly_attendance') && (
+      <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs space-y-3 text-sm">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
           <div>
             <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">
-              Select Reference Date:
-            </label>
-            <input
-              type="date"
-              value={selectedDate}
-              onChange={(e) => setSelectedDate(e.target.value)}
-              className="w-full min-h-[44px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-base sm:text-sm font-bold text-slate-800 outline-none"
-            />
-          </div>
-        )}
-
-        {(selectedReport === 'individual_attendance' ||
-          selectedReport === 'individual_progress') && (
-          <div>
-            <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">
-              Select Learner:
+              Target Cohort:
             </label>
             <select
-              value={activeLearner?.id || ''}
-              onChange={(e) => setSelectedLearnerId(e.target.value)}
+              value={selectedCohortId}
+              onChange={(e) => setSelectedCohortId(e.target.value)}
               className="w-full min-h-[44px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-base sm:text-sm font-bold text-slate-800 outline-none"
             >
-              {cohortFilteredLearners.length === 0 ? (
-                <option value="">No learners in cohort</option>
-              ) : (
-                cohortFilteredLearners.map((lr) => (
-                  <option key={lr.id} value={lr.id}>
-                    {lr.fullName} ({lr.digitalId || lr.learnerId})
-                  </option>
-                ))
-              )}
+              <option value="all">All School Cohorts</option>
+              {cohorts.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} ({c.code})
+                </option>
+              ))}
             </select>
+          </div>
+
+          {(selectedReport === 'daily_attendance' || selectedReport === 'monthly_attendance') && (
+            <div>
+              <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">
+                Select Reference Date:
+              </label>
+              <input
+                type="date"
+                value={selectedDate}
+                onChange={(e) => setSelectedDate(e.target.value)}
+                className="w-full min-h-[44px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-base sm:text-sm font-bold text-slate-800 outline-none"
+              />
+            </div>
+          )}
+
+          {selectedReport === 'weekly_attendance' && (
+            <>
+              <div>
+                <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">
+                  Week Start Date:
+                </label>
+                <input
+                  type="date"
+                  value={weekStartDate}
+                  onChange={(e) => setWeekStartDate(e.target.value)}
+                  className="w-full min-h-[44px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-base sm:text-sm font-bold text-slate-800 outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">
+                  Week End Date:
+                </label>
+                <input
+                  type="date"
+                  value={weekEndDate}
+                  onChange={(e) => setWeekEndDate(e.target.value)}
+                  className="w-full min-h-[44px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-base sm:text-sm font-bold text-slate-800 outline-none"
+                />
+              </div>
+            </>
+          )}
+
+          {(selectedReport === 'individual_attendance' ||
+            selectedReport === 'individual_progress') && (
+            <div>
+              <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">
+                Select Learner:
+              </label>
+              <select
+                value={activeLearner?.id || ''}
+                onChange={(e) => setSelectedLearnerId(e.target.value)}
+                className="w-full min-h-[44px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-base sm:text-sm font-bold text-slate-800 outline-none"
+              >
+                {cohortFilteredLearners.length === 0 ? (
+                  <option value="">No learners in cohort</option>
+                ) : (
+                  cohortFilteredLearners.map((lr) => (
+                    <option key={lr.id} value={lr.id}>
+                      {lr.fullName} ({lr.digitalId || lr.learnerId})
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+          )}
+        </div>
+
+        {selectedReport === 'weekly_attendance' && (
+          <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-100">
+            <span className="text-xs font-bold text-slate-500 inline-flex items-center space-x-1">
+              <Calendar className="w-3.5 h-3.5" />
+              <span>Quick Week Presets:</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setWeekStartDate(shiftIsoDate(nairobiToday, -6));
+                setWeekEndDate(nairobiToday);
+              }}
+              className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold cursor-pointer"
+            >
+              Last 7 Days
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const b = getMondayToSundayBounds(nairobiToday);
+                setWeekStartDate(b.startStr);
+                setWeekEndDate(b.endStr);
+              }}
+              className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold cursor-pointer"
+            >
+              This Week (Mon–Sun)
+            </button>
+            {latestActiveWeekBounds &&
+              (latestActiveWeekBounds.startStr !== normalizedWeekBounds.startStr ||
+                latestActiveWeekBounds.endStr !== normalizedWeekBounds.endStr) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWeekStartDate(latestActiveWeekBounds.startStr);
+                    setWeekEndDate(latestActiveWeekBounds.endStr);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-900 text-xs font-extrabold cursor-pointer tabular-nums-sdlr"
+                >
+                  Latest Active Week ({latestActiveWeekBounds.startStr} to {latestActiveWeekBounds.endStr})
+                </button>
+              )}
           </div>
         )}
       </div>
 
-      {/* Live Table Preview */}
+      {/* Live Table / Weekly Summary Preview */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-        <div className="p-4 border-b border-slate-200 flex items-center space-x-3 bg-slate-50/60">
-          <div className="bg-white p-0.5 rounded-lg border border-slate-200 shrink-0">
-            <SchoolLogo className="w-9 h-9" />
+        <div className="p-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-50/60">
+          <div className="flex items-center space-x-3 min-w-0">
+            <div className="bg-white p-0.5 rounded-lg border border-slate-200 shrink-0">
+              <SchoolLogo className="w-9 h-9" />
+            </div>
+            <div className="min-w-0">
+              <span className="text-sm font-bold text-slate-800 block tabular-nums-sdlr">
+                {selectedReport === 'weekly_attendance'
+                  ? `Weekly Summary (${normalizedWeekBounds.startStr} to ${normalizedWeekBounds.endStr}) • ${reportData.length} Entries`
+                  : `Live Preview: ${reportData.length} Records in Selection`}
+              </span>
+              <p className="text-xs text-slate-500 break-words">
+                Institution: Sangurur Comprehensive School • Motto: THINK, CODE, CHANGE THE WORLD
+              </p>
+            </div>
           </div>
-          <div className="min-w-0">
-            <span className="text-sm font-bold text-slate-800 block tabular-nums-sdlr">
-              Live Preview: {reportData.length} Records in Selection
-            </span>
-            <p className="text-xs text-slate-500 break-words">
-              Institution: Sangurur Comprehensive School • Motto: THINK, CODE, CHANGE THE WORLD
-            </p>
-          </div>
+
+          {selectedReport === 'weekly_attendance' && reportData.length > 0 && (
+            <div className="inline-flex rounded-xl border border-slate-200 bg-white p-1 self-start sm:self-auto">
+              <button
+                type="button"
+                onClick={() => setWeeklyPreviewTab('summary')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition ${
+                  weeklyPreviewTab === 'summary'
+                    ? 'bg-emerald-700 text-white'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Taught &amp; Understanding
+              </button>
+              <button
+                type="button"
+                onClick={() => setWeeklyPreviewTab('learners')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition ${
+                  weeklyPreviewTab === 'learners'
+                    ? 'bg-emerald-700 text-white'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                By Learner ({weeklySummary?.learnerSummaries.length || 0})
+              </button>
+              <button
+                type="button"
+                onClick={() => setWeeklyPreviewTab('raw')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition ${
+                  weeklyPreviewTab === 'raw'
+                    ? 'bg-emerald-700 text-white'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Daily Entries ({reportData.length})
+              </button>
+            </div>
+          )}
         </div>
 
         {reportData.length === 0 ? (
-          <div className="p-8 text-center text-sm text-slate-500 space-y-1">
+          <div className="p-8 text-center text-sm text-slate-500 space-y-2">
             <FileSpreadsheet className="w-8 h-8 text-slate-300 mx-auto" />
             <p className="font-bold text-slate-700">No records found for current parameters</p>
-            <p>Try switching date or cohort to preview records.</p>
+            <p>
+              {selectedReport === 'weekly_attendance' && latestActiveWeekBounds
+                ? 'Try clicking "Latest Active Week" above or switching the cohort.'
+                : 'Try switching date or cohort to preview records.'}
+            </p>
+          </div>
+        ) : selectedReport === 'weekly_attendance' && weeklySummary && weeklyPreviewTab !== 'raw' ? (
+          <div className="p-4 space-y-4">
+            {/* Executive Weekly Summary Strip */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 tabular-nums-sdlr">
+              <div className="p-3 rounded-xl border border-blue-200 bg-blue-50/60">
+                <span className="text-xs font-bold text-blue-900 uppercase inline-flex items-center space-x-1">
+                  <Users className="w-3.5 h-3.5" />
+                  <span>Learners Reached</span>
+                </span>
+                <p className="text-xl font-black text-slate-900 mt-0.5">
+                  {weeklySummary.overview.uniqueLearnersCount}
+                </p>
+                <p className="text-xs text-blue-800 font-semibold">
+                  Male: {weeklySummary.overview.maleLearnersCount} • Female: {weeklySummary.overview.femaleLearnersCount}
+                </p>
+              </div>
+
+              <div className="p-3 rounded-xl border border-emerald-200 bg-emerald-50/60">
+                <span className="text-xs font-bold text-emerald-900 uppercase block">Weekly Attendance</span>
+                <p className="text-xl font-black text-emerald-800 mt-0.5">
+                  {weeklySummary.overview.attendanceRatePct}%
+                </p>
+                <p className="text-xs text-emerald-800 font-semibold">
+                  {weeklySummary.overview.presentCount + weeklySummary.overview.lateCount}/{weeklySummary.overview.totalEntries} sessions ({weeklySummary.overview.distinctDatesCount}d)
+                </p>
+              </div>
+
+              <div className="p-3 rounded-xl border border-teal-200 bg-teal-50/60">
+                <span className="text-xs font-bold text-teal-900 uppercase inline-flex items-center space-x-1">
+                  <BookOpen className="w-3.5 h-3.5" />
+                  <span>What Was Taught</span>
+                </span>
+                <p className="text-xl font-black text-slate-900 mt-0.5">
+                  {weeklySummary.overview.topicsTaughtCount} Topics
+                </p>
+                <p className="text-xs text-teal-800 font-semibold">
+                  Across {weeklySummary.overview.areasOfStudyCount} Area{weeklySummary.overview.areasOfStudyCount === 1 ? '' : 's'} of Study
+                </p>
+              </div>
+
+              <div className="p-3 rounded-xl border border-indigo-200 bg-indigo-50/60">
+                <span className="text-xs font-bold text-indigo-900 uppercase inline-flex items-center space-x-1">
+                  <Award className="w-3.5 h-3.5" />
+                  <span>Understanding</span>
+                </span>
+                <p className="text-xl font-black text-indigo-900 mt-0.5">
+                  {weeklySummary.overview.overallUnderstandingLabel} ({weeklySummary.overview.positivePct}%)
+                </p>
+                <p className="text-xs text-indigo-800 font-semibold">
+                  Exc: {weeklySummary.overview.excellentCount} • Good: {weeklySummary.overview.goodCount} • Fair: {weeklySummary.overview.fairCount} • Support: {weeklySummary.overview.needsSupportCount}
+                </p>
+              </div>
+            </div>
+
+            {weeklyPreviewTab === 'summary' ? (
+              <>
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-extrabold text-slate-900">
+                    Summary of What Was Taught &amp; Level of Understanding ({weeklySummary.taughtTopics.length})
+                  </h3>
+                </div>
+
+                {/* Mobile Cards */}
+                <div className="md:hidden divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+                  {weeklySummary.taughtTopics.map((t, idx) => (
+                    <div key={t.key} className="p-3.5 space-y-2 bg-white">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <span className="text-xs font-bold text-slate-400 mr-1.5">#{idx + 1}</span>
+                          <strong className="text-sm text-slate-900">{t.topicTaught}</strong>
+                          <p className="text-xs text-slate-500 mt-0.5">
+                            {t.level} • {t.areaOfStudy}
+                          </p>
+                        </div>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-xs font-bold border shrink-0 ${getUnderstandingPillClass(
+                            t.dominantUnderstanding
+                          )}`}
+                        >
+                          {t.dominantUnderstanding}
+                        </span>
+                      </div>
+                      <div className="text-xs text-slate-600 flex flex-wrap gap-2 tabular-nums-sdlr">
+                        <span>Dates: <strong>{t.dateRangeLabel}</strong></span>
+                        <span>Learners: <strong>{t.learnerCount}</strong></span>
+                        {t.didStudy && (
+                          <span>
+                            Exc: <strong>{t.excellentCount}</strong> | Good: <strong>{t.goodCount}</strong> | Fair: <strong>{t.fairCount}</strong> | Support: <strong>{t.needsSupportCount}</strong>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Desktop Table */}
+                <div className="hidden md:block sdlr-scroll-x border border-slate-200 rounded-xl overflow-hidden">
+                  <table className="w-full min-w-[920px] text-left text-sm">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold text-xs uppercase">
+                      <tr>
+                        <th className="py-2.5 px-3">#</th>
+                        <th className="py-2.5 px-3">Level</th>
+                        <th className="py-2.5 px-3">Area of Study</th>
+                        <th className="py-2.5 px-3">What Was Taught (Topic)</th>
+                        <th className="py-2.5 px-3 whitespace-nowrap">Date(s)</th>
+                        <th className="py-2.5 px-3 text-right">Learners</th>
+                        <th className="py-2.5 px-3 text-right">Excellent</th>
+                        <th className="py-2.5 px-3 text-right">Good</th>
+                        <th className="py-2.5 px-3 text-right">Fair</th>
+                        <th className="py-2.5 px-3 text-right">Support</th>
+                        <th className="py-2.5 px-3">Level of Understanding</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 text-slate-700 tabular-nums-sdlr">
+                      {weeklySummary.taughtTopics.map((t, idx) => (
+                        <tr key={t.key} className="hover:bg-slate-50/80">
+                          <td className="py-2 px-3 text-slate-400">{idx + 1}</td>
+                          <td className="py-2 px-3 text-xs font-semibold text-slate-700 whitespace-nowrap">{t.level}</td>
+                          <td className="py-2 px-3 font-medium text-emerald-900">{t.areaOfStudy}</td>
+                          <td className="py-2 px-3 font-bold text-slate-900">{t.topicTaught}</td>
+                          <td className="py-2 px-3 text-xs whitespace-nowrap">{t.dateRangeLabel}</td>
+                          <td className="py-2 px-3 text-right font-bold">{t.learnerCount}</td>
+                          <td className="py-2 px-3 text-right font-semibold text-emerald-700">
+                            {t.didStudy ? t.excellentCount : '—'}
+                          </td>
+                          <td className="py-2 px-3 text-right font-semibold text-blue-700">
+                            {t.didStudy ? t.goodCount : '—'}
+                          </td>
+                          <td className="py-2 px-3 text-right font-semibold text-amber-700">
+                            {t.didStudy ? t.fairCount : '—'}
+                          </td>
+                          <td className="py-2 px-3 text-right font-semibold text-rose-700">
+                            {t.didStudy ? t.needsSupportCount : '—'}
+                          </td>
+                          <td className="py-2 px-3 whitespace-nowrap">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-xs font-bold border ${getUnderstandingPillClass(
+                                t.dominantUnderstanding
+                              )}`}
+                            >
+                              {t.dominantUnderstanding}
+                              {t.positivePct !== null ? ` (${t.positivePct}%)` : ''}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            ) : (
+              <>
+                <h3 className="text-sm font-extrabold text-slate-900">
+                  Learner Weekly Summary ({weeklySummary.learnerSummaries.length} Learners)
+                </h3>
+                <div className="sdlr-scroll-x border border-slate-200 rounded-xl overflow-hidden">
+                  <table className="w-full min-w-[860px] text-left text-sm">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold text-xs uppercase">
+                      <tr>
+                        <th className="py-2.5 px-3">#</th>
+                        <th className="py-2.5 px-3">Learner Name</th>
+                        <th className="py-2.5 px-3">Gender</th>
+                        <th className="py-2.5 px-3">Level</th>
+                        <th className="py-2.5 px-3 text-right">Attended</th>
+                        <th className="py-2.5 px-3">Area(s) of Study</th>
+                        <th className="py-2.5 px-3">Topics Taught</th>
+                        <th className="py-2.5 px-3">Level of Understanding</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 text-slate-700 tabular-nums-sdlr">
+                      {weeklySummary.learnerSummaries.map((l, idx) => (
+                        <tr key={l.learnerKey} className="hover:bg-slate-50/80">
+                          <td className="py-2 px-3 text-slate-400">{idx + 1}</td>
+                          <td className="py-2 px-3 font-bold text-slate-900">
+                            {l.learnerName}
+                            <span className="block text-xs font-mono text-slate-400">{l.digitalId}</span>
+                          </td>
+                          <td className="py-2 px-3 text-xs font-semibold">{l.gender}</td>
+                          <td className="py-2 px-3 text-xs font-semibold whitespace-nowrap">{l.level}</td>
+                          <td className="py-2 px-3 text-right font-bold">
+                            {l.presentOrLateCount}/{l.totalEntries}
+                          </td>
+                          <td className="py-2 px-3 text-xs text-emerald-900 font-medium">
+                            {l.areasTaught.join(', ') || '—'}
+                          </td>
+                          <td className="py-2 px-3 text-xs max-w-xs">
+                            {l.topicsTaught.join('; ') || '—'}
+                          </td>
+                          <td className="py-2 px-3 whitespace-nowrap">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-xs font-bold border ${getUnderstandingPillClass(
+                                l.overallUnderstanding
+                              )}`}
+                            >
+                              {l.overallUnderstanding}
+                              {l.positivePct !== null ? ` (${l.positivePct}%)` : ''}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
           </div>
         ) : (
           <>
             {/* Mobile Preview Cards */}
             <div className="md:hidden divide-y divide-slate-100">
-              {reportData.slice(0, 15).map((r, idx) => (
-                <div key={r.id} className="p-4 space-y-1.5">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <span className="text-xs text-slate-400 font-bold mr-1.5 tabular-nums-sdlr">
-                        #{idx + 1}
+              {reportData.slice(0, 15).map((r, idx) => {
+                const lr = findLearnerForRegister(r, learnerMap);
+                const regCohort = findCohortForRegister(r, cohortMap, activeCohort);
+                return (
+                  <div key={r.id} className="p-4 space-y-1.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="text-xs text-slate-400 font-bold mr-1.5 tabular-nums-sdlr">
+                          #{idx + 1}
+                        </span>
+                        <strong className="text-sm text-slate-900">{resolveReportLearnerName(r, lr)}</strong>
+                        <p className="text-xs text-slate-500 tabular-nums-sdlr">
+                          {r.date} • {r.cohortCode} • {resolveReportLearnerLevel(r, lr, regCohort, reportContext)}
+                        </p>
+                      </div>
+                      <span className="font-bold uppercase text-xs text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded-full shrink-0">
+                        {r.status}
                       </span>
-                      <strong className="text-sm text-slate-900">{r.learnerName}</strong>
-                      <p className="text-xs text-slate-500 tabular-nums-sdlr">
-                        {r.date} • {r.cohortCode}
-                      </p>
                     </div>
-                    <span className="font-bold uppercase text-xs text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded-full shrink-0">
-                      {r.status}
-                    </span>
+                    <div className="text-xs text-slate-700 space-y-0.5">
+                      <p className="break-words">
+                        <strong>Area of Study:</strong> {resolveReportAreaOfStudy(r, regCohort, reportContext, lr)}
+                      </p>
+                      <p className="break-words">
+                        <strong>Topic:</strong> {r.topicTitle || '—'}
+                      </p>
+                      <p>
+                        <strong>Understanding:</strong>{' '}
+                        <span className="font-bold text-blue-700 uppercase">
+                          {r.understandingLevel ? r.understandingLevel.replace('_', ' ') : '—'}
+                        </span>
+                      </p>
+                      {r.reflectionLearned && (
+                        <p className="text-slate-500 break-words">{r.reflectionLearned}</p>
+                      )}
+                    </div>
                   </div>
-                  <div className="text-xs text-slate-700 space-y-0.5">
-                    <p className="break-words">
-                      <strong>Topic:</strong> {r.topicTitle || '—'}
-                    </p>
-                    <p>
-                      <strong>Understanding:</strong>{' '}
-                      <span className="font-bold text-blue-700 uppercase">
-                        {r.understandingLevel ? r.understandingLevel.replace('_', ' ') : '—'}
-                      </span>
-                    </p>
-                    {r.reflectionLearned && (
-                      <p className="text-slate-500 break-words">{r.reflectionLearned}</p>
-                    )}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             {/* Desktop Table */}
             <div className="hidden md:block sdlr-scroll-x">
-              <table className="w-full min-w-[820px] text-left text-sm">
+              <table className="w-full min-w-[980px] text-left text-sm">
                 <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold">
                   <tr>
                     <th className="py-2.5 px-3">#</th>
                     <th className="py-2.5 px-3 whitespace-nowrap">Date</th>
                     <th className="py-2.5 px-3">Learner Name</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Level</th>
                     <th className="py-2.5 px-3 whitespace-nowrap">Cohort</th>
                     <th className="py-2.5 px-3">Attendance</th>
+                    <th className="py-2.5 px-3">Area of Study</th>
                     <th className="py-2.5 px-3">Topic Covered</th>
                     <th className="py-2.5 px-3">Understanding</th>
                     <th className="py-2.5 px-3">Learner Reflection</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-slate-700">
-                  {reportData.slice(0, 15).map((r, idx) => (
-                    <tr key={r.id} className="hover:bg-slate-50/80">
-                      <td className="py-2 px-3 text-slate-400 tabular-nums-sdlr">{idx + 1}</td>
-                      <td className="py-2 px-3 font-semibold text-slate-900 whitespace-nowrap tabular-nums-sdlr">{r.date}</td>
-                      <td className="py-2 px-3 font-bold text-slate-900">{r.learnerName}</td>
-                      <td className="py-2 px-3 whitespace-nowrap">{r.cohortCode}</td>
-                      <td className="py-2 px-3">
-                        <span className="font-bold uppercase text-xs text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded-full">
-                          {r.status}
-                        </span>
-                      </td>
-                      <td className="py-2 px-3 max-w-[150px] truncate">{r.topicTitle || '—'}</td>
-                      <td className="py-2 px-3 font-bold text-blue-700 uppercase whitespace-nowrap">
-                        {r.understandingLevel ? r.understandingLevel.replace('_', ' ') : '—'}
-                      </td>
-                      <td className="py-2 px-3 max-w-xs truncate text-slate-500">
-                        {r.reflectionLearned || '—'}
-                      </td>
-                    </tr>
-                  ))}
+                  {reportData.slice(0, 15).map((r, idx) => {
+                    const lr = findLearnerForRegister(r, learnerMap);
+                    const regCohort = findCohortForRegister(r, cohortMap, activeCohort);
+                    return (
+                      <tr key={r.id} className="hover:bg-slate-50/80">
+                        <td className="py-2 px-3 text-slate-400 tabular-nums-sdlr">{idx + 1}</td>
+                        <td className="py-2 px-3 font-semibold text-slate-900 whitespace-nowrap tabular-nums-sdlr">{r.date}</td>
+                        <td className="py-2 px-3 font-bold text-slate-900">{resolveReportLearnerName(r, lr)}</td>
+                        <td className="py-2 px-3 whitespace-nowrap text-xs font-semibold text-slate-700">
+                          {resolveReportLearnerLevel(r, lr, regCohort, reportContext)}
+                        </td>
+                        <td className="py-2 px-3 whitespace-nowrap">{r.cohortCode}</td>
+                        <td className="py-2 px-3">
+                          <span className="font-bold uppercase text-xs text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded-full">
+                            {r.status}
+                          </span>
+                        </td>
+                        <td className="py-2 px-3 max-w-[160px] truncate text-emerald-900 font-medium">
+                          {resolveReportAreaOfStudy(r, regCohort, reportContext, lr)}
+                        </td>
+                        <td className="py-2 px-3 max-w-[150px] truncate">{r.topicTitle || '—'}</td>
+                        <td className="py-2 px-3 font-bold text-blue-700 uppercase whitespace-nowrap">
+                          {r.understandingLevel ? r.understandingLevel.replace('_', ' ') : '—'}
+                        </td>
+                        <td className="py-2 px-3 max-w-xs truncate text-slate-500">
+                          {r.reflectionLearned || '—'}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -501,3 +948,4 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     </div>
   );
 };
+

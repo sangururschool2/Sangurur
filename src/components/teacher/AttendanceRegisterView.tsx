@@ -1,11 +1,22 @@
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
-import { Cohort, Learner, DailyRegister, AttendanceStatus } from '../../types';
+import {
+  Cohort,
+  CohortClass,
+  CohortLevel,
+  Learner,
+  DailyRegister,
+  AttendanceStatus,
+  WeeklyTimetableEntry,
+  UnderstandingLevel,
+} from '../../types';
 import {
   verifyDailyRegister,
   correctAttendance,
   logTeacherAttendanceEntry,
   bulkUploadHistoricalAttendanceDirect,
   markBatchAttendance,
+  deleteDailyRegister,
+  clearCohortAttendanceRegister,
 } from '../../services/dataService';
 import {
   exportRegistersToExcel,
@@ -43,6 +54,8 @@ import {
   CalendarDays,
   Users,
   ZapOff,
+  Trash2,
+  Brain,
 } from 'lucide-react';
 
 const TEACHER_NON_STUDY_REASONS = [
@@ -58,9 +71,97 @@ const TEACHER_NON_STUDY_REASONS = [
 type BatchChoice = AttendanceStatus | 'present_no_study' | '';
 type CorrectionChoice = AttendanceStatus | 'present_no_study';
 type ManualChoice = 'present_no_study' | 'absent' | 'excused';
+type UnderstandingCountsMap = Record<UnderstandingLevel, number>;
+
+const EMPTY_UNDERSTANDING_COUNTS: UnderstandingCountsMap = {
+  excellent: 0,
+  good: 0,
+  fair: 0,
+  needs_support: 0,
+};
+
+const UNDERSTANDING_LEVEL_OPTIONS: Array<{
+  value: UnderstandingLevel;
+  label: string;
+  shortLabel: string;
+  pillActive: string;
+  cardBorder: string;
+  labelColor: string;
+}> = [
+  {
+    value: 'excellent',
+    label: 'Excellent',
+    shortLabel: 'Exc',
+    pillActive: 'bg-emerald-700 text-white border-emerald-700',
+    cardBorder: 'border-emerald-200 bg-emerald-50/70',
+    labelColor: 'text-emerald-900',
+  },
+  {
+    value: 'good',
+    label: 'Good',
+    shortLabel: 'Good',
+    pillActive: 'bg-blue-700 text-white border-blue-700',
+    cardBorder: 'border-blue-200 bg-blue-50/70',
+    labelColor: 'text-blue-900',
+  },
+  {
+    value: 'fair',
+    label: 'Fair',
+    shortLabel: 'Fair',
+    pillActive: 'bg-amber-600 text-white border-amber-700',
+    cardBorder: 'border-amber-200 bg-amber-50/70',
+    labelColor: 'text-amber-900',
+  },
+  {
+    value: 'needs_support',
+    label: 'Needs Support',
+    shortLabel: 'Support',
+    pillActive: 'bg-rose-700 text-white border-rose-700',
+    cardBorder: 'border-rose-200 bg-rose-50/70',
+    labelColor: 'text-rose-900',
+  },
+];
+
+function countUnderstandingAssignments(
+  map: Record<string, UnderstandingLevel | ''>,
+  studyingLearners: Learner[]
+): UnderstandingCountsMap {
+  const counts: UnderstandingCountsMap = {
+    excellent: 0,
+    good: 0,
+    fair: 0,
+    needs_support: 0,
+  };
+  studyingLearners.forEach((l) => {
+    const level = map[l.id];
+    if (level && level in counts) {
+      counts[level] += 1;
+    }
+  });
+  return counts;
+}
+
+function distributeUnderstandingCounts(
+  counts: UnderstandingCountsMap,
+  studyingLearners: Learner[]
+): Record<string, UnderstandingLevel | ''> {
+  const next: Record<string, UnderstandingLevel | ''> = {};
+  let idx = 0;
+  (['excellent', 'good', 'fair', 'needs_support'] as UnderstandingLevel[]).forEach((level) => {
+    const target = Math.max(0, counts[level] || 0);
+    for (let i = 0; i < target && idx < studyingLearners.length; i++) {
+      next[studyingLearners[idx].id] = level;
+      idx += 1;
+    }
+  });
+  return next;
+}
 
 interface AttendanceRegisterViewProps {
   cohorts: Cohort[];
+  cohortLevels?: CohortLevel[];
+  cohortClasses?: CohortClass[];
+  weeklyTimetables?: WeeklyTimetableEntry[];
   learners: Learner[];
   registers: DailyRegister[];
   currentTeacherId: string;
@@ -71,6 +172,9 @@ interface AttendanceRegisterViewProps {
 
 export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
   cohorts,
+  cohortLevels = [],
+  cohortClasses = [],
+  weeklyTimetables = [],
   learners,
   registers,
   currentTeacherId,
@@ -175,6 +279,10 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
   const [batchConflictMode, setBatchConflictMode] = useState<'skip' | 'overwrite'>('skip');
   const [batchSearch, setBatchSearch] = useState('');
   const [batchStatuses, setBatchStatuses] = useState<Record<string, BatchChoice>>({});
+  const [batchUnderstandings, setBatchUnderstandings] = useState<Record<string, UnderstandingLevel | ''>>({});
+  const [batchUnderstandingCounts, setBatchUnderstandingCounts] = useState<UnderstandingCountsMap>(
+    EMPTY_UNDERSTANDING_COUNTS
+  );
   const [batchNonStudyChip, setBatchNonStudyChip] = useState<string>('Power blackout');
   const [batchNonStudyReason, setBatchNonStudyReason] = useState<string>('Power blackout');
   const [batchLearnerReasons, setBatchLearnerReasons] = useState<Record<string, string>>({});
@@ -202,6 +310,15 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
     errors: string[];
     uploadedDates: string[];
   } | null>(null);
+
+  // Delete single entry / Delete cohort registry state
+  const [confirmDeleteReg, setConfirmDeleteReg] = useState<DailyRegister | null>(null);
+  const [deletingRegId, setDeletingRegId] = useState<string | null>(null);
+  const [showDeleteRegistryModal, setShowDeleteRegistryModal] = useState<boolean>(false);
+  const [deleteRegistryCohortId, setDeleteRegistryCohortId] = useState<string>('');
+  const [deleteRegistryScope, setDeleteRegistryScope] = useState<'date' | 'all'>('all');
+  const [deletingRegistry, setDeletingRegistry] = useState<boolean>(false);
+  const [deleteRegistryError, setDeleteRegistryError] = useState<string | null>(null);
 
   const activeCohort = useMemo(
     () =>
@@ -283,6 +400,83 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
       await onRefresh();
     } catch (err: any) {
       setActionError(err.message || 'Error verifying register');
+    }
+  };
+
+  // Delete single attendance register entry
+  const handleConfirmDeleteSingleRegister = async () => {
+    if (!confirmDeleteReg) return;
+    setDeletingRegId(confirmDeleteReg.id);
+    setActionError(null);
+    try {
+      await deleteDailyRegister(
+        {
+          register: confirmDeleteReg,
+          teacherId: currentTeacherId,
+          teacherName: currentTeacherName,
+        },
+        teacherToken
+      );
+      const removedLabel = `${confirmDeleteReg.learnerName} (${confirmDeleteReg.date})`;
+      setConfirmDeleteReg(null);
+      setBatchSuccessBanner(`Deleted attendance entry for ${removedLabel}.`);
+      await onRefresh();
+    } catch (err: any) {
+      setActionError(err?.message || 'Failed to delete register entry');
+      setConfirmDeleteReg(null);
+    } finally {
+      setDeletingRegId(null);
+    }
+  };
+
+  const handleOpenDeleteRegistryModal = () => {
+    const targetCohortId =
+      selectedCohortId !== 'all' ? selectedCohortId : orderedCohorts[0]?.id || '';
+    const targetCohortObj = orderedCohorts.find((c) => c.id === targetCohortId) || null;
+    const hasDateEntries = Boolean(
+      selectedDate &&
+        targetCohortObj &&
+        registers.some((r) => doesRegisterBelongToCohort(r, targetCohortObj) && r.date === selectedDate)
+    );
+    setDeleteRegistryCohortId(targetCohortId);
+    setDeleteRegistryScope(hasDateEntries ? 'date' : 'all');
+    setDeleteRegistryError(null);
+    setShowDeleteRegistryModal(true);
+  };
+
+  const handleConfirmDeleteCohortRegistry = async () => {
+    const targetCohortObj = orderedCohorts.find((c) => c.id === deleteRegistryCohortId);
+    if (!targetCohortObj) {
+      setDeleteRegistryError('Please select a cohort registry to delete.');
+      return;
+    }
+    setDeletingRegistry(true);
+    setDeleteRegistryError(null);
+    setActionError(null);
+    try {
+      const dateToClear = deleteRegistryScope === 'date' && selectedDate ? selectedDate : undefined;
+      const result = await clearCohortAttendanceRegister(
+        {
+          cohortId: targetCohortObj.id,
+          cohortCode: targetCohortObj.code,
+          cohortName: targetCohortObj.name,
+          date: dateToClear,
+          teacherId: currentTeacherId,
+          teacherName: currentTeacherName,
+        },
+        teacherToken
+      );
+      setShowDeleteRegistryModal(false);
+      setBatchSuccessBanner(
+        `Deleted ${result.deletedCount} attendance ${
+          result.deletedCount === 1 ? 'entry' : 'entries'
+        } from ${targetCohortObj.name}${dateToClear ? ` (${dateToClear})` : ' (entire registry)'}.`
+      );
+      await onRefresh();
+    } catch (err: any) {
+      setDeleteRegistryError(err?.message || 'Failed to delete cohort attendance registry.');
+    } finally {
+      setDeletingRegistry(false);
     }
   };
 
@@ -419,7 +613,13 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
       programme: 'General',
     } as Cohort;
 
-    generateDailyAttendancePDF(filteredRegisters, targetCohort, selectedDate || 'All Dates');
+    generateDailyAttendancePDF(filteredRegisters, targetCohort, selectedDate || 'All Dates', {
+      learners,
+      cohorts,
+      levels: cohortLevels,
+      classes: cohortClasses,
+      timetableEntries: weeklyTimetables,
+    });
   };
 
   // Export Excel
@@ -427,7 +627,15 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
     const cohortTag = activeCohort ? activeCohort.code : 'ALL';
     exportRegistersToExcel(
       filteredRegisters,
-      `SDLR_Attendance_${cohortTag}_${selectedDate || 'all_dates'}`
+      `SDLR_Attendance_${cohortTag}_${selectedDate || 'all_dates'}`,
+      {
+        learners,
+        cohorts,
+        levels: cohortLevels,
+        classes: cohortClasses,
+        timetableEntries: weeklyTimetables,
+        fallbackCohort: activeCohort,
+      }
     );
   };
 
@@ -496,6 +704,67 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
     return { present, presentNoStudy, late, absent, excused, unmarked, pendingToSave };
   }, [batchCohortLearners, batchExistingByLearner, batchStatuses, batchConflictMode]);
 
+  const pendingStudyingLearners = useMemo(() => {
+    return batchCohortLearners.filter((l) => {
+      const chosen = batchStatuses[l.id];
+      if (chosen !== 'present' && chosen !== 'late') return false;
+      if (batchConflictMode === 'skip' && batchExistingByLearner.has(l.id)) return false;
+      return true;
+    });
+  }, [batchCohortLearners, batchStatuses, batchConflictMode, batchExistingByLearner]);
+
+  const totalEnteredUnderstandingCount =
+    batchUnderstandingCounts.excellent +
+    batchUnderstandingCounts.good +
+    batchUnderstandingCounts.fair +
+    batchUnderstandingCounts.needs_support;
+
+  const understandingCountExceedsStudying =
+    totalEnteredUnderstandingCount > pendingStudyingLearners.length;
+
+  const syncUnderstandingsAfterAttendanceChange = useCallback(
+    (
+      nextStatuses: Record<string, BatchChoice>,
+      nextConflictMode: 'skip' | 'overwrite'
+    ) => {
+      const nextStudying = batchCohortLearners.filter((l) => {
+        const chosen = nextStatuses[l.id];
+        if (chosen !== 'present' && chosen !== 'late') return false;
+        if (nextConflictMode === 'skip' && batchExistingByLearner.has(l.id)) return false;
+        return true;
+      });
+
+      const kept: Record<string, UnderstandingLevel | ''> = {};
+      let keptAssignedCount = 0;
+      nextStudying.forEach((l) => {
+        const val = batchUnderstandings[l.id];
+        if (val) {
+          kept[l.id] = val;
+          keptAssignedCount += 1;
+        }
+      });
+
+      const draftTotal =
+        batchUnderstandingCounts.excellent +
+        batchUnderstandingCounts.good +
+        batchUnderstandingCounts.fair +
+        batchUnderstandingCounts.needs_support;
+
+      if (keptAssignedCount === 0 && draftTotal > 0) {
+        if (draftTotal <= nextStudying.length) {
+          setBatchUnderstandings(distributeUnderstandingCounts(batchUnderstandingCounts, nextStudying));
+        } else {
+          setBatchUnderstandings({});
+        }
+        return;
+      }
+
+      setBatchUnderstandings(kept);
+      setBatchUnderstandingCounts(countUnderstandingAssignments(kept, nextStudying));
+    },
+    [batchCohortLearners, batchExistingByLearner, batchUnderstandings, batchUnderstandingCounts]
+  );
+
   const handleOpenBatchModal = () => {
     const defaultId = selectedCohortId !== 'all' ? selectedCohortId : orderedCohorts[0]?.id || '';
     const targetCohortObj = orderedCohorts.find((c) => c.id === defaultId);
@@ -511,6 +780,8 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
     setBatchConflictMode('skip');
     setBatchSearch('');
     setBatchStatuses({});
+    setBatchUnderstandings({});
+    setBatchUnderstandingCounts({ ...EMPTY_UNDERSTANDING_COUNTS });
     setBatchNonStudyChip('Power blackout');
     setBatchNonStudyReason('Power blackout');
     setBatchLearnerReasons({});
@@ -579,20 +850,65 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
   };
 
   const handleSetAllBatchStatus = (status: BatchChoice) => {
-    setBatchStatuses((prev) => {
-      const next = { ...prev };
-      filteredBatchLearners.forEach((l) => {
-        if (status === '') {
-          delete next[l.id];
-        } else {
-          if (batchConflictMode === 'skip' && batchExistingByLearner.has(l.id)) {
-            return;
-          }
-          next[l.id] = status;
+    const next = { ...batchStatuses };
+    filteredBatchLearners.forEach((l) => {
+      if (status === '') {
+        delete next[l.id];
+      } else {
+        if (batchConflictMode === 'skip' && batchExistingByLearner.has(l.id)) {
+          return;
         }
-      });
-      return next;
+        next[l.id] = status;
+      }
     });
+    setBatchStatuses(next);
+    syncUnderstandingsAfterAttendanceChange(next, batchConflictMode);
+    setBatchError(null);
+  };
+
+  const handleToggleBatchLearnerStatus = (learnerId: string, optValue: BatchChoice) => {
+    const next = {
+      ...batchStatuses,
+      [learnerId]: batchStatuses[learnerId] === optValue ? '' : optValue,
+    };
+    setBatchStatuses(next);
+    syncUnderstandingsAfterAttendanceChange(next, batchConflictMode);
+    setBatchError(null);
+  };
+
+  const handleBatchUnderstandingCountChange = (level: UnderstandingLevel, rawValue: string) => {
+    const parsed = rawValue.trim() === '' ? 0 : Math.max(0, Math.floor(Number(rawValue) || 0));
+    const nextCounts: UnderstandingCountsMap = {
+      ...batchUnderstandingCounts,
+      [level]: parsed,
+    };
+    setBatchUnderstandingCounts(nextCounts);
+    setBatchError(null);
+
+    const nextTotal =
+      nextCounts.excellent +
+      nextCounts.good +
+      nextCounts.fair +
+      nextCounts.needs_support;
+    if (nextTotal <= pendingStudyingLearners.length) {
+      setBatchUnderstandings(distributeUnderstandingCounts(nextCounts, pendingStudyingLearners));
+    }
+  };
+
+  const handleClearBatchUnderstandings = () => {
+    setBatchUnderstandingCounts({ ...EMPTY_UNDERSTANDING_COUNTS });
+    setBatchUnderstandings({});
+    setBatchError(null);
+  };
+
+  const handleSelectLearnerUnderstanding = (learnerId: string, level: UnderstandingLevel) => {
+    const nextMap: Record<string, UnderstandingLevel | ''> = {
+      ...batchUnderstandings,
+      [learnerId]: batchUnderstandings[learnerId] === level ? '' : level,
+    };
+    setBatchUnderstandings(nextMap);
+    setBatchUnderstandingCounts(countUnderstandingAssignments(nextMap, pendingStudyingLearners));
+    setBatchError(null);
   };
 
   const handleSubmitBatchRegister = async () => {
@@ -602,6 +918,15 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
     }
     if (!batchDate || batchDate > nairobiToday) {
       setBatchError(`Please choose a valid register date on or before ${nairobiToday}.`);
+      return;
+    }
+
+    if (understandingCountExceedsStudying) {
+      setBatchError(
+        `Understanding level counts total (${totalEnteredUnderstandingCount}) cannot exceed the ${pendingStudyingLearners.length} marked studying (Present / Late) ${
+          pendingStudyingLearners.length === 1 ? 'learner' : 'learners'
+        }.`
+      );
       return;
     }
 
@@ -629,12 +954,14 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
           };
         }
 
+        const isStudying = chosen === 'present' || chosen === 'late';
         return {
           learnerDocId: l.id,
           learnerId: l.digitalId || l.learnerId || l.id,
           learnerName: l.fullName,
           status: chosen,
-          didStudy: chosen === 'present' || chosen === 'late' ? true : undefined,
+          didStudy: isStudying ? true : undefined,
+          understandingLevel: isStudying ? batchUnderstandings[l.id] || undefined : undefined,
         };
       })
       .filter((x): x is NonNullable<typeof x> => Boolean(x));
@@ -678,6 +1005,11 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
         teacherToken
       );
 
+      const understandingBannerSuffix =
+        totalEnteredUnderstandingCount > 0
+          ? ` • Understanding recorded: ${batchUnderstandingCounts.excellent} Excellent, ${batchUnderstandingCounts.good} Good, ${batchUnderstandingCounts.fair} Fair, ${batchUnderstandingCounts.needs_support} Needs Support`
+          : '';
+
       await onRefresh();
       setSelectedCohortId(batchTargetCohort.id);
       setSelectedDate(batchDate);
@@ -686,6 +1018,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
         `Saved register for ${batchTargetCohort.name} (${batchDate}): ${res.createdCount} recorded` +
           (res.updatedCount > 0 ? `, ${res.updatedCount} updated` : '') +
           (res.skippedCount > 0 ? `, ${res.skippedCount} skipped` : '') +
+          understandingBannerSuffix +
           '.'
       );
     } catch (err: any) {
@@ -991,9 +1324,23 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                 Cohort Attendance Registers
               </span>
             </div>
-            <span className="text-xs text-slate-500">
-              Each cohort maintains an independent attendance register
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs text-slate-500 hidden sm:inline">
+                Each cohort maintains an independent attendance register
+              </span>
+              {registers.length > 0 && orderedCohorts.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleOpenDeleteRegistryModal}
+                  className="min-h-[36px] px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 text-xs font-bold inline-flex items-center space-x-1.5 transition cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5 text-rose-700 shrink-0" />
+                  <span>
+                    {activeCohort ? `Delete ${activeCohort.code} Registry` : 'Delete Registry'}
+                  </span>
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="flex items-stretch gap-2 sdlr-scroll-x pb-1">
@@ -1359,12 +1706,12 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                     )}
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="flex flex-wrap gap-2">
                     {reg.verificationStatus === 'pending_verification' && (
                       <button
                         type="button"
                         onClick={() => handleVerify(reg)}
-                        className="min-h-[44px] py-2 px-3 bg-emerald-100 hover:bg-emerald-200 text-emerald-800 font-bold rounded-xl text-xs transition cursor-pointer"
+                        className="flex-1 min-h-[44px] py-2 px-3 bg-emerald-100 hover:bg-emerald-200 text-emerald-800 font-bold rounded-xl text-xs transition cursor-pointer"
                       >
                         Verify Entry
                       </button>
@@ -1372,13 +1719,21 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                     <button
                       type="button"
                       onClick={() => handleOpenCorrection(reg)}
-                      className={`${
-                        reg.verificationStatus === 'pending_verification' ? '' : 'col-span-2'
-                      } min-h-[44px] py-2 px-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition inline-flex items-center justify-center space-x-1 cursor-pointer`}
+                      className="flex-1 min-h-[44px] py-2 px-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition inline-flex items-center justify-center space-x-1 cursor-pointer"
                       title="Correct attendance record"
                     >
                       <Edit3 className="w-3.5 h-3.5" />
                       <span>Correct Record</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteReg(reg)}
+                      disabled={deletingRegId === reg.id}
+                      className="min-h-[44px] py-2 px-3 bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 rounded-xl text-xs font-bold transition inline-flex items-center justify-center space-x-1 cursor-pointer"
+                      title="Delete this attendance entry"
+                    >
+                      <Trash2 className="w-3.5 h-3.5 text-rose-700" />
+                      <span>Delete</span>
                     </button>
                   </div>
                 </div>
@@ -1493,6 +1848,16 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                         >
                           <Edit3 className="w-3.5 h-3.5 inline mr-1" />
                           <span>Correct</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteReg(reg)}
+                          disabled={deletingRegId === reg.id}
+                          className="py-1.5 px-2.5 bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 rounded-lg text-xs font-semibold transition cursor-pointer"
+                          title="Delete this attendance entry"
+                        >
+                          <Trash2 className="w-3.5 h-3.5 inline mr-1 text-rose-700" />
+                          <span>Delete</span>
                         </button>
                       </td>
                     </tr>
@@ -2139,7 +2504,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
               <button
                 type="button"
                 onClick={handleSubmitBatchRegister}
-                disabled={batchSubmitting || batchCounts.pendingToSave === 0}
+                disabled={batchSubmitting || batchCounts.pendingToSave === 0 || understandingCountExceedsStudying}
                 className="w-full sm:w-auto min-h-[44px] py-2.5 px-5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm shadow-md transition inline-flex items-center justify-center space-x-1.5 cursor-pointer"
               >
                 <CheckCircle className="w-4 h-4 shrink-0" />
@@ -2179,6 +2544,8 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                     setBatchDate(resolveHistoricalCohortDate(nextCohort, nairobiToday));
                   }
                   setBatchStatuses({});
+                  setBatchUnderstandings({});
+                  setBatchUnderstandingCounts({ ...EMPTY_UNDERSTANDING_COUNTS });
                   setBatchLearnerReasons({});
                   setBatchError(null);
                 }}
@@ -2203,6 +2570,8 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                 onChange={(e) => {
                   setBatchDate(e.target.value);
                   setBatchStatuses({});
+                  setBatchUnderstandings({});
+                  setBatchUnderstandingCounts({ ...EMPTY_UNDERSTANDING_COUNTS });
                   setBatchLearnerReasons({});
                   setBatchError(null);
                 }}
@@ -2244,7 +2613,10 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                     type="radio"
                     name="batchConflictMode"
                     checked={batchConflictMode === 'skip'}
-                    onChange={() => setBatchConflictMode('skip')}
+                    onChange={() => {
+                      setBatchConflictMode('skip');
+                      syncUnderstandingsAfterAttendanceChange(batchStatuses, 'skip');
+                    }}
                     className="accent-emerald-700"
                   />
                   <span>Skip already marked</span>
@@ -2254,7 +2626,10 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                     type="radio"
                     name="batchConflictMode"
                     checked={batchConflictMode === 'overwrite'}
-                    onChange={() => setBatchConflictMode('overwrite')}
+                    onChange={() => {
+                      setBatchConflictMode('overwrite');
+                      syncUnderstandingsAfterAttendanceChange(batchStatuses, 'overwrite');
+                    }}
                     className="accent-emerald-700"
                   />
                   <span>Update existing too</span>
@@ -2308,6 +2683,80 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                 Clear
               </button>
             </div>
+          </div>
+
+          {/* Understanding Level Counts Panel */}
+          <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center space-x-2 text-slate-900 font-extrabold text-xs uppercase tracking-wider">
+                <Brain className="w-4 h-4 text-emerald-700 shrink-0" />
+                <span>Understanding Level Counts (Learners per Level)</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`px-2.5 py-1 rounded-lg text-xs font-bold tabular-nums-sdlr border ${
+                    understandingCountExceedsStudying
+                      ? 'bg-rose-50 border-rose-300 text-rose-800'
+                      : 'bg-white border-slate-200 text-slate-700'
+                  }`}
+                >
+                  Categorized: {totalEnteredUnderstandingCount} / {pendingStudyingLearners.length} studying
+                </span>
+                {totalEnteredUnderstandingCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleClearBatchUnderstandings}
+                    className="min-h-[30px] px-2.5 py-1 rounded-lg bg-white hover:bg-slate-200 border border-slate-300 text-slate-700 text-xs font-bold transition cursor-pointer"
+                  >
+                    Clear Counts
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              {UNDERSTANDING_LEVEL_OPTIONS.map((opt) => (
+                <div
+                  key={opt.value}
+                  className={`rounded-xl border p-2.5 space-y-1 ${opt.cardBorder}`}
+                >
+                  <label
+                    htmlFor={`batch-understanding-${opt.value}`}
+                    className={`block text-xs font-extrabold uppercase tracking-wide ${opt.labelColor}`}
+                  >
+                    {opt.label}
+                  </label>
+                  <input
+                    id={`batch-understanding-${opt.value}`}
+                    type="number"
+                    min={0}
+                    max={Math.max(pendingStudyingLearners.length, batchCohortLearners.length, 500)}
+                    inputMode="numeric"
+                    value={batchUnderstandingCounts[opt.value]}
+                    onChange={(e) => handleBatchUnderstandingCountChange(opt.value, e.target.value)}
+                    className="w-full min-h-[40px] px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-sm font-extrabold text-slate-900 tabular-nums-sdlr outline-none focus:ring-2 focus:ring-emerald-600"
+                  />
+                </div>
+              ))}
+            </div>
+
+            {understandingCountExceedsStudying ? (
+              <p className="text-xs font-bold text-rose-700 flex items-center space-x-1.5">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  Total entered ({totalEnteredUnderstandingCount}) exceeds studying learners marked Present or Late (
+                  {pendingStudyingLearners.length}). Reduce counts by{' '}
+                  {totalEnteredUnderstandingCount - pendingStudyingLearners.length} or mark more learners Present/Late.
+                </span>
+              </p>
+            ) : (
+              <p className="text-xs text-slate-600">
+                Enter how many studying learners reached each level, or adjust any individual learner below.
+                {pendingStudyingLearners.length > totalEnteredUnderstandingCount
+                  ? ` (${pendingStudyingLearners.length - totalEnteredUnderstandingCount} unrated)`
+                  : ''}
+              </p>
+            )}
           </div>
 
           {/* Reason Panel when any learner is marked Present — Did Not Study */}
@@ -2459,12 +2908,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                               key={opt.value}
                               type="button"
                               disabled={isLockedBySkip}
-                              onClick={() =>
-                                setBatchStatuses((prev) => ({
-                                  ...prev,
-                                  [learner.id]: prev[learner.id] === opt.value ? '' : opt.value,
-                                }))
-                              }
+                              onClick={() => handleToggleBatchLearnerStatus(learner.id, opt.value)}
                               className={`min-h-[42px] px-2 py-1.5 rounded-xl border text-xs font-bold leading-tight text-center transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                                 isSelected
                                   ? opt.active
@@ -2477,6 +2921,31 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                         })}
                       </div>
                     </div>
+
+                    {(chosen === 'present' || chosen === 'late') && !isLockedBySkip && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 pl-0 sm:pl-5 pt-1">
+                        <span className="text-xs font-bold text-slate-600">Understanding:</span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {UNDERSTANDING_LEVEL_OPTIONS.map((uOpt) => {
+                            const isUSelected = batchUnderstandings[learner.id] === uOpt.value;
+                            return (
+                              <button
+                                key={uOpt.value}
+                                type="button"
+                                onClick={() => handleSelectLearnerUnderstanding(learner.id, uOpt.value)}
+                                className={`min-h-[32px] px-2.5 py-1 rounded-lg border text-xs font-bold transition cursor-pointer ${
+                                  isUSelected
+                                    ? uOpt.pillActive
+                                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                                }`}
+                              >
+                                {uOpt.shortLabel}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
 
                     {chosen === 'present_no_study' && !isLockedBySkip && (
                       <div className="flex flex-col sm:flex-row sm:items-center gap-2 pl-0 sm:pl-5">
@@ -2508,6 +2977,191 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
             </div>
           )}
         </div>
+      </ResponsiveModal>
+
+      {/* CONFIRM DELETE SINGLE REGISTER ENTRY MODAL */}
+      <ResponsiveModal
+        open={Boolean(confirmDeleteReg)}
+        onClose={() => setConfirmDeleteReg(null)}
+        title="Delete Attendance Entry?"
+        icon={<Trash2 className="w-5 h-5" />}
+        headerVariant="rose"
+        maxWidthClass="max-w-sm"
+        closeDisabled={Boolean(confirmDeleteReg && deletingRegId === confirmDeleteReg.id)}
+      >
+        {confirmDeleteReg && (
+          <div className="p-5 sm:p-6 space-y-4">
+            <p className="text-sm text-slate-600">
+              Delete the attendance register entry for{' '}
+              <strong>{confirmDeleteReg.learnerName}</strong> ({confirmDeleteReg.learnerId}) in{' '}
+              <strong>{confirmDeleteReg.cohortCode}</strong> on{' '}
+              <strong>{confirmDeleteReg.date}</strong>?
+            </p>
+            <p className="text-xs text-rose-800 bg-rose-50 border border-rose-200 rounded-lg p-2.5">
+              This removes the attendance entry permanently from this date&apos;s register. The learner&apos;s account and Digital ID remain intact.
+            </p>
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteReg(null)}
+                disabled={deletingRegId === confirmDeleteReg.id}
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 text-sm text-slate-600 font-semibold hover:bg-slate-100 rounded-xl transition cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteSingleRegister}
+                disabled={deletingRegId === confirmDeleteReg.id}
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-rose-700 hover:bg-rose-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm transition cursor-pointer"
+              >
+                {deletingRegId === confirmDeleteReg.id ? 'Deleting...' : 'Delete Entry'}
+              </button>
+            </div>
+          </div>
+        )}
+      </ResponsiveModal>
+
+      {/* DELETE / CLEAR COHORT ATTENDANCE REGISTRY MODAL */}
+      <ResponsiveModal
+        open={showDeleteRegistryModal}
+        onClose={() => setShowDeleteRegistryModal(false)}
+        title="Delete Cohort Attendance Registry"
+        subtitle="Clear attendance records for a cohort or specific session date"
+        icon={<Trash2 className="w-5 h-5" />}
+        headerVariant="rose"
+        maxWidthClass="max-w-md"
+        closeDisabled={deletingRegistry}
+      >
+        {(() => {
+          const targetCohortObj = orderedCohorts.find((c) => c.id === deleteRegistryCohortId) || null;
+          const totalInCohort = targetCohortObj
+            ? registers.filter((r) => doesRegisterBelongToCohort(r, targetCohortObj)).length
+            : 0;
+          const dateInCohort =
+            targetCohortObj && selectedDate
+              ? registers.filter(
+                  (r) => doesRegisterBelongToCohort(r, targetCohortObj) && r.date === selectedDate
+                ).length
+              : 0;
+
+          return (
+            <div className="p-5 sm:p-6 space-y-4">
+              {deleteRegistryError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 font-medium">
+                  {deleteRegistryError}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                  Target Cohort Registry *
+                </label>
+                <select
+                  value={deleteRegistryCohortId}
+                  onChange={(e) => {
+                    setDeleteRegistryCohortId(e.target.value);
+                    setDeleteRegistryError(null);
+                  }}
+                  className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-semibold text-slate-800 outline-none focus:ring-2 focus:ring-rose-600"
+                >
+                  {orderedCohorts.map((c) => {
+                    const cnt = registers.filter((r) => doesRegisterBelongToCohort(r, c)).length;
+                    return (
+                      <option key={c.id} value={c.id}>
+                        {c.name} ({c.code}) — {cnt} {cnt === 1 ? 'Entry' : 'Entries'}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              <div className="space-y-2">
+                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                  What to Delete
+                </label>
+                {selectedDate && (
+                  <label
+                    className={`flex items-start space-x-2.5 p-3 rounded-xl border cursor-pointer transition ${
+                      deleteRegistryScope === 'date'
+                        ? 'bg-rose-50 border-rose-400'
+                        : 'bg-white border-slate-200 hover:bg-slate-50'
+                    } ${dateInCohort === 0 ? 'opacity-50 cursor-not-allowed' : ''}`}
+                  >
+                    <input
+                      type="radio"
+                      name="deleteRegistryScope"
+                      checked={deleteRegistryScope === 'date'}
+                      disabled={dateInCohort === 0}
+                      onChange={() => setDeleteRegistryScope('date')}
+                      className="mt-0.5 accent-rose-700"
+                    />
+                    <div className="text-xs">
+                      <span className="font-bold text-slate-900 block">
+                        Delete Only {selectedDate} ({dateInCohort}{' '}
+                        {dateInCohort === 1 ? 'entry' : 'entries'})
+                      </span>
+                      <span className="text-slate-600">
+                        Removes attendance logs for {selectedDate} while keeping other dates.
+                      </span>
+                    </div>
+                  </label>
+                )}
+
+                <label
+                  className={`flex items-start space-x-2.5 p-3 rounded-xl border cursor-pointer transition ${
+                    deleteRegistryScope === 'all'
+                      ? 'bg-rose-50 border-rose-400'
+                      : 'bg-white border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="deleteRegistryScope"
+                    checked={deleteRegistryScope === 'all'}
+                    onChange={() => setDeleteRegistryScope('all')}
+                    className="mt-0.5 accent-rose-700"
+                  />
+                  <div className="text-xs">
+                    <span className="font-bold text-slate-900 block">
+                      Delete Entire {targetCohortObj?.name || 'Cohort'} Registry ({totalInCohort}{' '}
+                      {totalInCohort === 1 ? 'entry' : 'entries'})
+                    </span>
+                    <span className="text-slate-600">
+                      Deletes every attendance log across all dates in this cohort. Enrolled learner profiles and Digital IDs remain intact.
+                    </span>
+                  </div>
+                </label>
+              </div>
+
+              <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowDeleteRegistryModal(false)}
+                  disabled={deletingRegistry}
+                  className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 text-sm text-slate-600 font-semibold hover:bg-slate-100 rounded-xl transition cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmDeleteCohortRegistry}
+                  disabled={
+                    deletingRegistry ||
+                    (deleteRegistryScope === 'date' ? dateInCohort === 0 : totalInCohort === 0)
+                  }
+                  className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-rose-700 hover:bg-rose-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm transition cursor-pointer"
+                >
+                  {deletingRegistry
+                    ? 'Deleting Registry...'
+                    : deleteRegistryScope === 'date'
+                    ? `Delete ${dateInCohort} Entries (${selectedDate})`
+                    : `Delete All ${totalInCohort} Entries`}
+                </button>
+              </div>
+            </div>
+          );
+        })()}
       </ResponsiveModal>
     </div>
   );

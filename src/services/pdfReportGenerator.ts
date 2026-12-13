@@ -2,6 +2,19 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { DailyRegister, Cohort, Learner, WeeklyTimetableEntry } from '../types';
 import { getSchoolLogoDataUrl } from './logoAsset';
+import {
+  ReportLookupContext,
+  buildCohortLookup,
+  buildLearnerLookup,
+  findCohortForRegister,
+  findLearnerForRegister,
+  resolveReportAreaOfStudy,
+  resolveReportLearnerLevel,
+  resolveReportLearnerName,
+} from '../utils/reportFieldUtils';
+import { computeWeeklyReportSummary } from '../utils/weeklyReportSummaryUtils';
+
+export type PdfReportContext = ReportLookupContext;
 
 interface HeaderOptions {
   doc: jsPDF;
@@ -12,20 +25,23 @@ interface HeaderOptions {
 }
 
 function drawSchoolHeader({ doc, title, cohortName, period, logoDataUrl }: HeaderOptions): number {
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const rightMargin = pageWidth - 14;
+
   // Primary brand bar
   doc.setFillColor(15, 118, 110); // #0f766e Forest Green
-  doc.rect(0, 0, 210, 7, 'F');
+  doc.rect(0, 0, pageWidth, 7, 'F');
 
   // Secondary accent bar
   doc.setFillColor(30, 58, 138); // #1e3a8a Navy Blue
-  doc.rect(0, 7, 210, 2.5, 'F');
+  doc.rect(0, 7, pageWidth, 2.5, 'F');
 
   // Official Unmodified School Logo (1:1 aspect ratio, clean white background)
   if (logoDataUrl) {
     doc.addImage(logoDataUrl, 'PNG', 14, 12, 19, 19);
   }
 
-  const centerX = logoDataUrl ? 114 : 105;
+  const centerX = logoDataUrl && pageWidth <= 220 ? pageWidth / 2 + 9 : pageWidth / 2;
 
   doc.setTextColor(15, 23, 42); // slate-900
   doc.setFont('helvetica', 'bold');
@@ -45,7 +61,7 @@ function drawSchoolHeader({ doc, title, cohortName, period, logoDataUrl }: Heade
   // Divider
   doc.setDrawColor(203, 213, 225);
   doc.setLineWidth(0.5);
-  doc.line(14, 34, 196, 34);
+  doc.line(14, 34, rightMargin, 34);
 
   // Report Specific Header
   doc.setTextColor(15, 23, 42);
@@ -64,28 +80,41 @@ function drawSchoolHeader({ doc, title, cohortName, period, logoDataUrl }: Heade
   doc.text(leftDetails.join(' | '), 14, 48);
 
   const genDate = `Generated: ${new Date().toLocaleString('en-KE', { timeZone: 'Africa/Nairobi' })} (EAT)`;
-  doc.text(genDate, 196, 48, { align: 'right' });
+  doc.text(genDate, rightMargin, 48, { align: 'right' });
 
   return 53;
 }
 
 function drawSchoolFooter(doc: jsPDF) {
   const pageCount = (doc as any).internal.getNumberOfPages();
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const rightMargin = pageWidth - 14;
+  const lineY = pageHeight - 13;
+  const textY = pageHeight - 7;
+
   for (let i = 1; i <= pageCount; i++) {
     doc.setPage(i);
     doc.setDrawColor(226, 232, 240);
-    doc.line(14, 284, 196, 284);
+    doc.line(14, lineY, rightMargin, lineY);
     doc.setFontSize(8);
     doc.setTextColor(100, 116, 139);
-    doc.text('Sangurur Comprehensive School • Think, Code, Change the World • Sangurur Digital Learner Register (SDLR)', 14, 290);
-    doc.text(`Page ${i} of ${pageCount}`, 196, 290, { align: 'right' });
+    doc.text('Sangurur Comprehensive School • Think, Code, Change the World • Sangurur Digital Learner Register (SDLR)', 14, textY);
+    doc.text(`Page ${i} of ${pageCount}`, rightMargin, textY, { align: 'right' });
   }
 }
 
 // 1. Daily Attendance Report
-export async function generateDailyAttendancePDF(registers: DailyRegister[], cohort: Cohort, dateStr: string) {
+export async function generateDailyAttendancePDF(
+  registers: DailyRegister[],
+  cohort: Cohort,
+  dateStr: string,
+  context?: PdfReportContext
+) {
   const logoDataUrl = await getSchoolLogoDataUrl();
-  const doc = new jsPDF();
+  const doc = new jsPDF({ orientation: 'landscape' });
+  const learnerMap = buildLearnerLookup(context?.learners);
+  const cohortMap = buildCohortLookup(context?.cohorts);
   const startY = drawSchoolHeader({
     doc,
     title: 'Daily Attendance & Learning Report',
@@ -108,79 +137,250 @@ export async function generateDailyAttendancePDF(registers: DailyRegister[], coh
     startY
   );
 
-  const tableData = registers.map((r, idx) => [
-    idx + 1,
-    r.learnerName,
-    r.learnerId,
-    r.status.toUpperCase(),
-    r.timestamp ? new Date(r.timestamp).toLocaleTimeString('en-KE', { timeZone: 'Africa/Nairobi', hour: '2-digit', minute: '2-digit' }) : '—',
-    r.didStudy === false
-      ? `DID NOT STUDY (${r.nonStudyReason || 'No study'})`
-      : r.learningAreaTitle
-      ? `${r.learningAreaTitle}: ${r.topicTitle || '—'}`
-      : r.topicTitle || '—',
-    r.didStudy === false
-      ? 'N/A'
-      : r.understandingLevel
-      ? r.understandingLevel.toUpperCase().replace('_', ' ')
-      : '—',
-    r.verificationStatus === 'verified' ? 'Verified' : r.verificationStatus === 'corrected' ? 'Corrected' : 'Pending',
-  ]);
+  const tableData = registers.map((r, idx) => {
+    const lr = findLearnerForRegister(r, learnerMap);
+    const regCohort = findCohortForRegister(r, cohortMap, cohort);
+    return [
+      idx + 1,
+      resolveReportLearnerName(r, lr),
+      r.learnerId,
+      resolveReportLearnerLevel(r, lr, regCohort, context),
+      r.status.toUpperCase(),
+      r.timestamp ? new Date(r.timestamp).toLocaleTimeString('en-KE', { timeZone: 'Africa/Nairobi', hour: '2-digit', minute: '2-digit' }) : '—',
+      resolveReportAreaOfStudy(r, regCohort, context, lr),
+      r.didStudy === false
+        ? `DID NOT STUDY (${r.nonStudyReason || 'No study'})`
+        : r.topicTitle || '—',
+      r.didStudy === false
+        ? 'N/A'
+        : r.understandingLevel
+        ? r.understandingLevel.toUpperCase().replace('_', ' ')
+        : '—',
+      r.verificationStatus === 'verified' ? 'Verified' : r.verificationStatus === 'corrected' ? 'Corrected' : 'Pending',
+    ];
+  });
 
   autoTable(doc, {
     startY: startY + 4,
-    head: [['#', 'Learner Name', 'ID', 'Status', 'Time', 'Topic Covered', 'Understanding', 'Review']],
+    head: [['#', 'Learner Name', 'Digital ID', 'Level', 'Status', 'Time', 'Area of Study', 'Topic Covered', 'Understanding', 'Review']],
     body: tableData,
     theme: 'grid',
     headStyles: { fillColor: [15, 118, 110], textColor: [255, 255, 255], fontStyle: 'bold' },
-    styles: { fontSize: 8, cellPadding: 2.5 },
+    styles: { fontSize: 7.5, cellPadding: 2.2 },
   });
 
   drawSchoolFooter(doc);
   doc.save(`SDLR_Daily_Attendance_${cohort.code}_${dateStr}.pdf`);
 }
 
-// 2. Weekly Attendance Report
-export async function generateWeeklyAttendancePDF(registers: DailyRegister[], cohort: Cohort, weekLabel: string) {
+// 2. Weekly Summarized Report (Attendance, What Was Taught & Level of Understanding)
+export async function generateWeeklyAttendancePDF(
+  registers: DailyRegister[],
+  cohort: Cohort,
+  weekLabel: string,
+  context?: PdfReportContext
+) {
   const logoDataUrl = await getSchoolLogoDataUrl();
-  const doc = new jsPDF();
+  const doc = new jsPDF({ orientation: 'landscape' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const learnerMap = buildLearnerLookup(context?.learners);
+  const cohortMap = buildCohortLookup(context?.cohorts);
+  const summary = computeWeeklyReportSummary(registers, {
+    ...context,
+    fallbackCohort: cohort,
+  });
+  const ov = summary.overview;
+
   const startY = drawSchoolHeader({
     doc,
-    title: 'Weekly Cohort Attendance Summary',
+    title: 'Weekly Summary Report: Teaching, Attendance & Understanding',
     cohortName: `${cohort.name} (${cohort.code})`,
     period: weekLabel,
     logoDataUrl,
   });
 
-  const tableData = registers.map((r, idx) => [
+  // Executive Summary Box
+  const boxWidth = pageWidth - 28;
+  doc.setFillColor(240, 253, 250); // teal-50
+  doc.setDrawColor(153, 246, 228); // teal-200
+  doc.roundedRect(14, startY, boxWidth, 18, 2, 2, 'FD');
+
+  doc.setTextColor(15, 23, 42);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.text(
+    `ATTENDANCE & ENROLLMENT SUMMARY:  Learners Reached: ${ov.uniqueLearnersCount} (Male: ${ov.maleLearnersCount}, Female: ${ov.femaleLearnersCount})  |  Days Logged: ${ov.distinctDatesCount}  |  Total Entries: ${ov.totalEntries}  |  Present: ${ov.presentCount}  |  Late: ${ov.lateCount}  |  Absent: ${ov.absentCount}  |  Excused: ${ov.excusedCount}  |  Rate: ${ov.attendanceRatePct}%`,
+    17,
+    startY + 6.5
+  );
+
+  doc.setTextColor(30, 58, 138);
+  doc.text(
+    `TEACHING & UNDERSTANDING SUMMARY:  Topics Taught: ${ov.topicsTaughtCount} (${ov.areasOfStudyCount} Areas)  |  Overall Understanding: ${ov.overallUnderstandingLabel} (${ov.positivePct}% Positive)  |  Excellent: ${ov.excellentCount} (${ov.excellentPct}%)  |  Good: ${ov.goodCount} (${ov.goodPct}%)  |  Fair: ${ov.fairCount} (${ov.fairPct}%)  |  Needs Support: ${ov.needsSupportCount} (${ov.needsSupportPct}%)`,
+    17,
+    startY + 13.5
+  );
+  doc.setTextColor(15, 23, 42);
+
+  // Section 1: Summary of What Was Taught & Level of Understanding
+  let currentY = startY + 24;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.text('1. SUMMARY OF WHAT WAS TAUGHT & LEVEL OF UNDERSTANDING', 14, currentY);
+
+  const taughtRows = summary.taughtTopics.map((t, idx) => [
     idx + 1,
-    r.date,
-    r.learnerName,
-    r.learnerId,
-    r.status.toUpperCase(),
-    r.didStudy === false
-      ? `DID NOT STUDY (${r.nonStudyReason || 'No study'})`
-      : r.topicTitle || '—',
-    r.didStudy === false ? 'N/A' : r.understandingLevel?.toUpperCase().replace('_', ' ') || '—',
+    t.level,
+    t.areaOfStudy,
+    t.topicTaught,
+    t.dateRangeLabel,
+    t.learnerCount,
+    t.didStudy ? t.excellentCount : '—',
+    t.didStudy ? t.goodCount : '—',
+    t.didStudy ? t.fairCount : '—',
+    t.didStudy ? t.needsSupportCount : '—',
+    t.didStudy
+      ? t.positivePct !== null
+        ? `${t.dominantUnderstanding} (${t.positivePct}%)`
+        : t.dominantUnderstanding
+      : 'No Study',
   ]);
 
   autoTable(doc, {
-    startY,
-    head: [['#', 'Date', 'Learner Name', 'ID', 'Attendance', 'Topic Covered', 'Understanding']],
+    startY: currentY + 3,
+    head: [
+      [
+        '#',
+        'Level',
+        'Area of Study',
+        'What Was Taught (Topic)',
+        'Date(s)',
+        'Learners',
+        'Excellent',
+        'Good',
+        'Fair',
+        'Needs Support',
+        'Overall Understanding',
+      ],
+    ],
+    body:
+      taughtRows.length > 0
+        ? taughtRows
+        : [['—', '—', '—', 'No lessons or register records found for this week.', '—', 0, 0, 0, 0, 0, '—']],
+    theme: 'grid',
+    headStyles: { fillColor: [15, 118, 110], textColor: [255, 255, 255], fontStyle: 'bold' },
+    styles: { fontSize: 7.5, cellPadding: 2.2 },
+  });
+
+  // Section 2: Summarized Weekly Learner Progress
+  const afterTable1Y = ((doc as any).lastAutoTable?.finalY || currentY + 30) + 8;
+  const pageHeight = doc.internal.pageSize.getHeight();
+  if (afterTable1Y > pageHeight - 35) {
+    doc.addPage();
+    currentY = 18;
+  } else {
+    currentY = afterTable1Y;
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.setTextColor(15, 23, 42);
+  doc.text('2. LEARNER WEEKLY SUMMARY (WHAT EACH LEARNER WAS TAUGHT & UNDERSTANDING)', 14, currentY);
+
+  const learnerRows = summary.learnerSummaries.map((l, idx) => [
+    idx + 1,
+    l.learnerName,
+    l.digitalId,
+    l.gender,
+    l.level,
+    `${l.presentOrLateCount}/${l.totalEntries}`,
+    l.areasTaught.length > 0 ? l.areasTaught.join(', ') : '—',
+    l.topicsTaught.length > 0 ? l.topicsTaught.join('; ') : '—',
+    l.positivePct !== null ? `${l.overallUnderstanding} (${l.positivePct}%)` : l.overallUnderstanding,
+    l.supportNotes,
+  ]);
+
+  autoTable(doc, {
+    startY: currentY + 3,
+    head: [
+      [
+        '#',
+        'Learner Name',
+        'Digital ID',
+        'Gender',
+        'Level',
+        'Attended',
+        'Area(s) of Study',
+        'Topics Taught',
+        'Level of Understanding',
+        'Support / Notes',
+      ],
+    ],
+    body:
+      learnerRows.length > 0
+        ? learnerRows
+        : [['—', 'No learner records in selected week.', '—', '—', '—', '0/0', '—', '—', '—', '—']],
+    theme: 'grid',
+    headStyles: { fillColor: [30, 58, 138], textColor: [255, 255, 255], fontStyle: 'bold' },
+    styles: { fontSize: 7.2, cellPadding: 2 },
+  });
+
+  // Section 3: Detailed Daily Register Appendix
+  const afterTable2Y = ((doc as any).lastAutoTable?.finalY || currentY + 30) + 8;
+  if (afterTable2Y > pageHeight - 35) {
+    doc.addPage();
+    currentY = 18;
+  } else {
+    currentY = afterTable2Y;
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.setTextColor(15, 23, 42);
+  doc.text('3. DETAILED DAILY REGISTER ENTRIES', 14, currentY);
+
+  const tableData = registers.map((r, idx) => {
+    const lr = findLearnerForRegister(r, learnerMap);
+    const regCohort = findCohortForRegister(r, cohortMap, cohort);
+    return [
+      idx + 1,
+      r.date,
+      resolveReportLearnerName(r, lr),
+      r.learnerId,
+      resolveReportLearnerLevel(r, lr, regCohort, context),
+      r.status.toUpperCase(),
+      resolveReportAreaOfStudy(r, regCohort, context, lr),
+      r.didStudy === false
+        ? `DID NOT STUDY (${r.nonStudyReason || 'No study'})`
+        : r.topicTitle || '—',
+      r.didStudy === false ? 'N/A' : r.understandingLevel?.toUpperCase().replace('_', ' ') || '—',
+    ];
+  });
+
+  autoTable(doc, {
+    startY: currentY + 3,
+    head: [['#', 'Date', 'Learner Name', 'Digital ID', 'Level', 'Attendance', 'Area of Study', 'Topic Covered', 'Understanding']],
     body: tableData,
     theme: 'grid',
-    headStyles: { fillColor: [30, 58, 138], textColor: [255, 255, 255] },
-    styles: { fontSize: 8, cellPadding: 2.5 },
+    headStyles: { fillColor: [71, 85, 105], textColor: [255, 255, 255] },
+    styles: { fontSize: 7.2, cellPadding: 2 },
   });
 
   drawSchoolFooter(doc);
-  doc.save(`SDLR_Weekly_${cohort.code}_${weekLabel.replace(/\s+/g, '_')}.pdf`);
+  doc.save(`SDLR_Weekly_Summary_${cohort.code}_${weekLabel.replace(/\s+/g, '_')}.pdf`);
 }
 
 // 3. Monthly Attendance Report
-export async function generateMonthlyAttendancePDF(registers: DailyRegister[], cohort: Cohort, monthLabel: string) {
+export async function generateMonthlyAttendancePDF(
+  registers: DailyRegister[],
+  cohort: Cohort,
+  monthLabel: string,
+  context?: PdfReportContext
+) {
   const logoDataUrl = await getSchoolLogoDataUrl();
-  const doc = new jsPDF();
+  const doc = new jsPDF({ orientation: 'landscape' });
+  const learnerMap = buildLearnerLookup(context?.learners);
+  const cohortMap = buildCohortLookup(context?.cohorts);
   const startY = drawSchoolHeader({
     doc,
     title: 'Monthly Attendance & Activity Register',
@@ -189,28 +389,35 @@ export async function generateMonthlyAttendancePDF(registers: DailyRegister[], c
     logoDataUrl,
   });
 
-  const tableData = registers.map((r, idx) => [
-    idx + 1,
-    r.date,
-    r.learnerName,
-    r.status.toUpperCase(),
-    r.didStudy === false
-      ? `DID NOT STUDY (${r.nonStudyReason || 'No study'})`
-      : r.topicTitle || '—',
-    r.didStudy === false
-      ? 'N/A'
-      : r.understandingLevel
-      ? r.understandingLevel.toUpperCase().replace('_', ' ')
-      : '—',
-  ]);
+  const tableData = registers.map((r, idx) => {
+    const lr = findLearnerForRegister(r, learnerMap);
+    const regCohort = findCohortForRegister(r, cohortMap, cohort);
+    return [
+      idx + 1,
+      r.date,
+      resolveReportLearnerName(r, lr),
+      r.learnerId,
+      resolveReportLearnerLevel(r, lr, regCohort, context),
+      r.status.toUpperCase(),
+      resolveReportAreaOfStudy(r, regCohort, context, lr),
+      r.didStudy === false
+        ? `DID NOT STUDY (${r.nonStudyReason || 'No study'})`
+        : r.topicTitle || '—',
+      r.didStudy === false
+        ? 'N/A'
+        : r.understandingLevel
+        ? r.understandingLevel.toUpperCase().replace('_', ' ')
+        : '—',
+    ];
+  });
 
   autoTable(doc, {
     startY,
-    head: [['#', 'Date', 'Learner Name', 'Status', 'Topic Covered', 'Understanding']],
+    head: [['#', 'Date', 'Learner Name', 'Digital ID', 'Level', 'Status', 'Area of Study', 'Topic Covered', 'Understanding']],
     body: tableData,
     theme: 'grid',
     headStyles: { fillColor: [15, 118, 110], textColor: [255, 255, 255] },
-    styles: { fontSize: 8, cellPadding: 2.5 },
+    styles: { fontSize: 7.5, cellPadding: 2.2 },
   });
 
   drawSchoolFooter(doc);
@@ -218,9 +425,15 @@ export async function generateMonthlyAttendancePDF(registers: DailyRegister[], c
 }
 
 // 4. Individual Learner Attendance Report
-export async function generateIndividualAttendancePDF(registers: DailyRegister[], learner: Learner, cohortName: string) {
+export async function generateIndividualAttendancePDF(
+  registers: DailyRegister[],
+  learner: Learner,
+  cohortName: string,
+  context?: PdfReportContext
+) {
   const logoDataUrl = await getSchoolLogoDataUrl();
-  const doc = new jsPDF();
+  const doc = new jsPDF({ orientation: 'landscape' });
+  const cohortMap = buildCohortLookup(context?.cohorts);
   const startY = drawSchoolHeader({
     doc,
     title: 'Individual Learner Attendance Profile',
@@ -229,9 +442,15 @@ export async function generateIndividualAttendancePDF(registers: DailyRegister[]
     logoDataUrl,
   });
 
+  const firstRegCohort = registers[0] ? findCohortForRegister(registers[0], cohortMap) : null;
+  const summaryLevel = resolveReportLearnerLevel(registers[0] || null, learner, firstRegCohort, context);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(10);
-  doc.text(`Learner: ${learner.fullName} (Digital ID: ${learner.digitalId || learner.learnerId})`, 14, startY);
+  doc.text(
+    `Learner: ${learner.fullName} (Digital ID: ${learner.digitalId || learner.learnerId}) | Level: ${summaryLevel}`,
+    14,
+    startY
+  );
 
   const presentCount = registers.filter(r => r.status === 'present').length;
   const lateCount = registers.filter(r => r.status === 'late').length;
@@ -241,30 +460,34 @@ export async function generateIndividualAttendancePDF(registers: DailyRegister[]
   doc.setFontSize(9);
   doc.text(`Attendance Rate: ${attendanceRate}% | Present: ${presentCount} | Late: ${lateCount} | Excused/Absent: ${registers.length - presentCount - lateCount}`, 14, startY + 5);
 
-  const tableData = registers.map((r, idx) => [
-    idx + 1,
-    r.date,
-    r.status.toUpperCase(),
-    r.didStudy === false
-      ? `DID NOT STUDY (${r.nonStudyReason || 'No study'})`
-      : r.learningAreaTitle
-      ? `${r.learningAreaTitle}: ${r.topicTitle || '—'}`
-      : r.topicTitle || '—',
-    r.didStudy === false
-      ? 'N/A'
-      : r.understandingLevel
-      ? r.understandingLevel.toUpperCase().replace('_', ' ')
-      : '—',
-    r.reflectionLearned ? (r.reflectionLearned.slice(0, 50) + (r.reflectionLearned.length > 50 ? '...' : '')) : '—',
-  ]);
+  const tableData = registers.map((r, idx) => {
+    const regCohort = findCohortForRegister(r, cohortMap);
+    return [
+      idx + 1,
+      r.date,
+      resolveReportLearnerName(r, learner),
+      resolveReportLearnerLevel(r, learner, regCohort, context),
+      r.status.toUpperCase(),
+      resolveReportAreaOfStudy(r, regCohort, context, learner),
+      r.didStudy === false
+        ? `DID NOT STUDY (${r.nonStudyReason || 'No study'})`
+        : r.topicTitle || '—',
+      r.didStudy === false
+        ? 'N/A'
+        : r.understandingLevel
+        ? r.understandingLevel.toUpperCase().replace('_', ' ')
+        : '—',
+      r.reflectionLearned ? (r.reflectionLearned.slice(0, 60) + (r.reflectionLearned.length > 60 ? '...' : '')) : '—',
+    ];
+  });
 
   autoTable(doc, {
     startY: startY + 8,
-    head: [['#', 'Date', 'Status', 'Topic Studied', 'Understanding', 'Learner Reflection']],
+    head: [['#', 'Date', 'Learner Name', 'Level', 'Status', 'Area of Study', 'Topic Studied', 'Understanding', 'Learner Reflection']],
     body: tableData,
     theme: 'grid',
     headStyles: { fillColor: [15, 118, 110] },
-    styles: { fontSize: 8, cellPadding: 2.5 },
+    styles: { fontSize: 7.5, cellPadding: 2.2 },
   });
 
   drawSchoolFooter(doc);
@@ -272,9 +495,15 @@ export async function generateIndividualAttendancePDF(registers: DailyRegister[]
 }
 
 // 5. Cohort Attendance Report
-export async function generateCohortAttendancePDF(registers: DailyRegister[], cohort: Cohort) {
+export async function generateCohortAttendancePDF(
+  registers: DailyRegister[],
+  cohort: Cohort,
+  context?: PdfReportContext
+) {
   const logoDataUrl = await getSchoolLogoDataUrl();
-  const doc = new jsPDF();
+  const doc = new jsPDF({ orientation: 'landscape' });
+  const learnerMap = buildLearnerLookup(context?.learners);
+  const cohortMap = buildCohortLookup(context?.cohorts);
   const startY = drawSchoolHeader({
     doc,
     title: 'Cohort Master Attendance Dossier',
@@ -283,23 +512,31 @@ export async function generateCohortAttendancePDF(registers: DailyRegister[], co
     logoDataUrl,
   });
 
-  const tableData = registers.map((r, idx) => [
-    idx + 1,
-    r.date,
-    r.learnerName,
-    r.learnerId,
-    r.status.toUpperCase(),
-    r.topicTitle || '—',
-    r.verificationStatus === 'verified' ? 'Verified' : r.verificationStatus === 'corrected' ? 'Corrected' : 'Pending',
-  ]);
+  const tableData = registers.map((r, idx) => {
+    const lr = findLearnerForRegister(r, learnerMap);
+    const regCohort = findCohortForRegister(r, cohortMap, cohort);
+    return [
+      idx + 1,
+      r.date,
+      resolveReportLearnerName(r, lr),
+      r.learnerId,
+      resolveReportLearnerLevel(r, lr, regCohort, context),
+      r.status.toUpperCase(),
+      resolveReportAreaOfStudy(r, regCohort, context, lr),
+      r.didStudy === false
+        ? `DID NOT STUDY (${r.nonStudyReason || 'No study'})`
+        : r.topicTitle || '—',
+      r.verificationStatus === 'verified' ? 'Verified' : r.verificationStatus === 'corrected' ? 'Corrected' : 'Pending',
+    ];
+  });
 
   autoTable(doc, {
     startY,
-    head: [['#', 'Date', 'Learner Name', 'Learner Code', 'Status', 'Topic Covered', 'Audit State']],
+    head: [['#', 'Date', 'Learner Name', 'Digital ID', 'Level', 'Status', 'Area of Study', 'Topic Covered', 'Audit State']],
     body: tableData,
     theme: 'grid',
     headStyles: { fillColor: [30, 58, 138] },
-    styles: { fontSize: 8 },
+    styles: { fontSize: 7.5, cellPadding: 2.2 },
   });
 
   drawSchoolFooter(doc);
@@ -307,9 +544,17 @@ export async function generateCohortAttendancePDF(registers: DailyRegister[], co
 }
 
 // 6. Curriculum Coverage Report
-export async function generateCurriculumCoveragePDF(cohort: Cohort, topicsCoveredCount: number, totalTopics: number, registers: DailyRegister[]) {
+export async function generateCurriculumCoveragePDF(
+  cohort: Cohort,
+  topicsCoveredCount: number,
+  totalTopics: number,
+  registers: DailyRegister[],
+  context?: PdfReportContext
+) {
   const logoDataUrl = await getSchoolLogoDataUrl();
-  const doc = new jsPDF();
+  const doc = new jsPDF({ orientation: 'landscape' });
+  const learnerMap = buildLearnerLookup(context?.learners);
+  const cohortMap = buildCohortLookup(context?.cohorts);
   const startY = drawSchoolHeader({
     doc,
     title: 'Curriculum Progression & Coverage Audit',
@@ -321,33 +566,39 @@ export async function generateCurriculumCoveragePDF(cohort: Cohort, topicsCovere
   const percent = totalTopics > 0 ? Math.round((topicsCoveredCount / totalTopics) * 100) : 0;
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(10);
-  doc.text(`Programme: ${cohort.programme} | Level: ${cohort.learningLevel}`, 14, startY);
+  doc.text(`Programme / Area: ${cohort.programme} | Level: ${cohort.learningLevel || 'All Levels'}`, 14, startY);
   doc.text(`Curriculum Progress: ${topicsCoveredCount} of ${totalTopics} topics covered (${percent}%)`, 14, startY + 6);
 
-  const coveredMap = new Map<string, { topicTitle: string; count: number; date: string }>();
-  registers.forEach(r => {
-    if (r.topicTitle) {
-      const existing = coveredMap.get(r.topicTitle) || { topicTitle: r.topicTitle, count: 0, date: r.date };
-      existing.count += 1;
-      coveredMap.set(r.topicTitle, existing);
-    }
-  });
-
-  const tableData = Array.from(coveredMap.entries()).map(([_, val], idx) => [
-    idx + 1,
-    val.topicTitle,
-    val.date,
-    val.count,
-    val.count >= 3 ? 'Reinforced' : 'Introduced',
-  ]);
+  const tableData = registers
+    .filter((r) => {
+      if (r.didStudy === false) return false;
+      if (r.topicTitle || r.learningAreaTitle) return true;
+      const lr = findLearnerForRegister(r, learnerMap);
+      const regCohort = findCohortForRegister(r, cohortMap, cohort);
+      return resolveReportAreaOfStudy(r, regCohort, context, lr) !== '—';
+    })
+    .map((r, idx) => {
+      const lr = findLearnerForRegister(r, learnerMap);
+      const regCohort = findCohortForRegister(r, cohortMap, cohort);
+      return [
+        idx + 1,
+        r.date,
+        resolveReportLearnerName(r, lr),
+        r.learnerId,
+        resolveReportLearnerLevel(r, lr, regCohort, context),
+        resolveReportAreaOfStudy(r, regCohort, context, lr),
+        r.topicTitle || '—',
+        r.understandingLevel ? r.understandingLevel.toUpperCase().replace('_', ' ') : '—',
+      ];
+    });
 
   autoTable(doc, {
-    startY: startY + 12,
-    head: [['#', 'Topic Title', 'First Session', 'Sessions Held', 'Exposure Level']],
-    body: tableData.length > 0 ? tableData : [['—', 'No topics marked yet', '—', '0', '—']],
+    startY: startY + 11,
+    head: [['#', 'Date', 'Learner Name', 'Digital ID', 'Level', 'Area of Study', 'Topic Covered', 'Understanding']],
+    body: tableData.length > 0 ? tableData : [['—', '—', 'No learner topic logs recorded yet', '—', '—', '—', '—', '—']],
     theme: 'grid',
     headStyles: { fillColor: [15, 118, 110] },
-    styles: { fontSize: 8 },
+    styles: { fontSize: 7.5, cellPadding: 2.2 },
   });
 
   drawSchoolFooter(doc);
@@ -355,9 +606,15 @@ export async function generateCurriculumCoveragePDF(cohort: Cohort, topicsCovere
 }
 
 // 7. Learner Understanding Report
-export async function generateLearnerUnderstandingPDF(registers: DailyRegister[], cohort: Cohort) {
+export async function generateLearnerUnderstandingPDF(
+  registers: DailyRegister[],
+  cohort: Cohort,
+  context?: PdfReportContext
+) {
   const logoDataUrl = await getSchoolLogoDataUrl();
-  const doc = new jsPDF();
+  const doc = new jsPDF({ orientation: 'landscape' });
+  const learnerMap = buildLearnerLookup(context?.learners);
+  const cohortMap = buildCohortLookup(context?.cohorts);
   const startY = drawSchoolHeader({
     doc,
     title: 'Comprehensive Learner Understanding Assessment',
@@ -380,22 +637,29 @@ export async function generateLearnerUnderstandingPDF(registers: DailyRegister[]
     startY
   );
 
-  const tableData = registers.filter(r => r.understandingLevel).map((r, idx) => [
-    idx + 1,
-    r.date,
-    r.learnerName,
-    r.topicTitle || '—',
-    r.understandingLevel ? r.understandingLevel.toUpperCase().replace('_', ' ') : '—',
-    r.reflectionDifficult || 'None logged',
-  ]);
+  const tableData = registers.filter(r => r.understandingLevel).map((r, idx) => {
+    const lr = findLearnerForRegister(r, learnerMap);
+    const regCohort = findCohortForRegister(r, cohortMap, cohort);
+    return [
+      idx + 1,
+      r.date,
+      resolveReportLearnerName(r, lr),
+      r.learnerId,
+      resolveReportLearnerLevel(r, lr, regCohort, context),
+      resolveReportAreaOfStudy(r, regCohort, context, lr),
+      r.topicTitle || '—',
+      r.understandingLevel ? r.understandingLevel.toUpperCase().replace('_', ' ') : '—',
+      r.reflectionDifficult || 'None logged',
+    ];
+  });
 
   autoTable(doc, {
     startY: startY + 5,
-    head: [['#', 'Date', 'Learner', 'Topic', 'Self-Rated Understanding', 'Reported Difficulties']],
+    head: [['#', 'Date', 'Learner Name', 'Digital ID', 'Level', 'Area of Study', 'Topic', 'Understanding', 'Reported Difficulties']],
     body: tableData,
     theme: 'grid',
     headStyles: { fillColor: [15, 118, 110] },
-    styles: { fontSize: 8 },
+    styles: { fontSize: 7.5, cellPadding: 2.2 },
   });
 
   drawSchoolFooter(doc);
@@ -403,9 +667,15 @@ export async function generateLearnerUnderstandingPDF(registers: DailyRegister[]
 }
 
 // 8. Individual Learner Progress Report
-export async function generateIndividualProgressPDF(learner: Learner, registers: DailyRegister[], cohortName: string) {
+export async function generateIndividualProgressPDF(
+  learner: Learner,
+  registers: DailyRegister[],
+  cohortName: string,
+  context?: PdfReportContext
+) {
   const logoDataUrl = await getSchoolLogoDataUrl();
-  const doc = new jsPDF();
+  const doc = new jsPDF({ orientation: 'landscape' });
+  const cohortMap = buildCohortLookup(context?.cohorts);
   const startY = drawSchoolHeader({
     doc,
     title: 'Individual Academic & Practical Progress Dossier',
@@ -414,27 +684,45 @@ export async function generateIndividualProgressPDF(learner: Learner, registers:
     logoDataUrl,
   });
 
+  const firstRegCohort = registers[0] ? findCohortForRegister(registers[0], cohortMap) : null;
+  const summaryLevel = resolveReportLearnerLevel(registers[0] || null, learner, firstRegCohort, context);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(10);
-  doc.text(`Learner: ${learner.fullName} | Digital ID: ${learner.digitalId || learner.learnerId}`, 14, startY);
+  doc.text(
+    `Learner: ${learner.fullName} | Digital ID: ${learner.digitalId || learner.learnerId} | Level: ${summaryLevel}`,
+    14,
+    startY
+  );
 
-  const tableData = registers.map((r, idx) => [
-    idx + 1,
-    r.date,
-    r.topicTitle || '—',
-    r.status.toUpperCase(),
-    r.understandingLevel ? r.understandingLevel.toUpperCase().replace('_', ' ') : '—',
-    r.reflectionLearned ? (r.reflectionLearned.slice(0, 45) + (r.reflectionLearned.length > 45 ? '...' : '')) : '—',
-    r.teacherNote ? r.teacherNote.slice(0, 30) : '—',
-  ]);
+  const tableData = registers.map((r, idx) => {
+    const regCohort = findCohortForRegister(r, cohortMap);
+    return [
+      idx + 1,
+      r.date,
+      resolveReportLearnerName(r, learner),
+      resolveReportLearnerLevel(r, learner, regCohort, context),
+      resolveReportAreaOfStudy(r, regCohort, context, learner),
+      r.didStudy === false
+        ? `DID NOT STUDY (${r.nonStudyReason || 'No study'})`
+        : r.topicTitle || '—',
+      r.status.toUpperCase(),
+      r.didStudy === false
+        ? 'N/A'
+        : r.understandingLevel
+        ? r.understandingLevel.toUpperCase().replace('_', ' ')
+        : '—',
+      r.reflectionLearned ? (r.reflectionLearned.slice(0, 50) + (r.reflectionLearned.length > 50 ? '...' : '')) : '—',
+      r.teacherNote ? r.teacherNote.slice(0, 35) : '—',
+    ];
+  });
 
   autoTable(doc, {
     startY: startY + 6,
-    head: [['#', 'Date', 'Topic', 'Status', 'Understanding', 'Learner Reflection', 'Teacher Note']],
+    head: [['#', 'Date', 'Learner Name', 'Level', 'Area of Study', 'Topic', 'Status', 'Understanding', 'Learner Reflection', 'Teacher Note']],
     body: tableData,
     theme: 'grid',
     headStyles: { fillColor: [30, 58, 138] },
-    styles: { fontSize: 8 },
+    styles: { fontSize: 7.5, cellPadding: 2.2 },
   });
 
   drawSchoolFooter(doc);
@@ -442,9 +730,15 @@ export async function generateIndividualProgressPDF(learner: Learner, registers:
 }
 
 // 9. Learners Requiring Additional Support Report
-export async function generateSupportNeededPDF(registers: DailyRegister[], cohort: Cohort) {
+export async function generateSupportNeededPDF(
+  registers: DailyRegister[],
+  cohort: Cohort,
+  context?: PdfReportContext
+) {
   const logoDataUrl = await getSchoolLogoDataUrl();
-  const doc = new jsPDF();
+  const doc = new jsPDF({ orientation: 'landscape' });
+  const learnerMap = buildLearnerLookup(context?.learners);
+  const cohortMap = buildCohortLookup(context?.cohorts);
   const startY = drawSchoolHeader({
     doc,
     title: 'Pedagogical Intervention: Learners Requiring Support',
@@ -461,23 +755,29 @@ export async function generateSupportNeededPDF(registers: DailyRegister[], cohor
   doc.text(`Action Required: ${supportRegisters.length} entries flagged with difficulty or needing guidance.`, 14, startY);
   doc.setTextColor(15, 23, 42);
 
-  const tableData = supportRegisters.map((r, idx) => [
-    idx + 1,
-    r.date,
-    r.learnerName,
-    r.learnerId,
-    r.topicTitle || '—',
-    r.understandingLevel === 'needs_support' ? 'CRITICAL - NEEDS HELP' : 'FAIR - PRACTICE NEEDED',
-    r.reflectionDifficult || r.reflectionTeacherExplain || 'Student flagged topic for teacher review.',
-  ]);
+  const tableData = supportRegisters.map((r, idx) => {
+    const lr = findLearnerForRegister(r, learnerMap);
+    const regCohort = findCohortForRegister(r, cohortMap, cohort);
+    return [
+      idx + 1,
+      r.date,
+      resolveReportLearnerName(r, lr),
+      r.learnerId,
+      resolveReportLearnerLevel(r, lr, regCohort, context),
+      resolveReportAreaOfStudy(r, regCohort, context, lr),
+      r.topicTitle || '—',
+      r.understandingLevel === 'needs_support' ? 'CRITICAL - NEEDS HELP' : 'FAIR - PRACTICE NEEDED',
+      r.reflectionDifficult || r.reflectionTeacherExplain || 'Student flagged topic for teacher review.',
+    ];
+  });
 
   autoTable(doc, {
     startY: startY + 5,
-    head: [['#', 'Date', 'Learner Name', 'ID', 'Topic Flagged', 'Assessment', 'Identified Challenge']],
-    body: tableData.length > 0 ? tableData : [['—', '—', 'No intervention alerts found', '—', '—', '—', 'All learners performing well']],
+    head: [['#', 'Date', 'Learner Name', 'Digital ID', 'Level', 'Area of Study', 'Topic Flagged', 'Assessment', 'Identified Challenge']],
+    body: tableData.length > 0 ? tableData : [['—', '—', 'No intervention alerts found', '—', '—', '—', '—', '—', 'All learners performing well']],
     theme: 'grid',
     headStyles: { fillColor: [185, 28, 28], textColor: [255, 255, 255] },
-    styles: { fontSize: 8 },
+    styles: { fontSize: 7.5, cellPadding: 2.2 },
   });
 
   drawSchoolFooter(doc);

@@ -2,8 +2,16 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import confetti from 'canvas-confetti';
 import { doc, runTransaction } from 'firebase/firestore';
 import { auth, db } from '../../services/firebase';
+import { getWeeklyTimetable } from '../../services/dataService';
 import { useAuth } from '../../context/AuthContext';
 import { learnerFetch } from '../../utils/authHeaders';
+import {
+  CohortMembershipLike,
+  filterTimetableEntriesForLearner,
+  getLearnerEducationTier,
+  mergeLearnerWithCohortMembership,
+  retrieveDayTimetableLesson,
+} from '../../utils/timetableAlignUtils';
 import {
   Cohort,
   CohortLevel,
@@ -39,6 +47,7 @@ interface DailyRegisterModalProps {
   cohort: Cohort;
   cohortLevel?: CohortLevel | null;
   cohortClass?: CohortClass | null;
+  cohortMembership?: CohortMembershipLike | null;
   learner: Learner;
   existingSubmission?: DailyRegister | null;
   allRegisters?: DailyRegister[];
@@ -95,6 +104,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
   cohort,
   cohortLevel,
   cohortClass,
+  cohortMembership,
   learner,
   existingSubmission,
   allRegisters = [],
@@ -132,6 +142,10 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
 
   // Extract all topics from cohort curriculum snapshot + weekly timetable for selectedDate
   const [timetableEntries, setTimetableEntries] = useState<WeeklyTimetableEntry[]>([]);
+  const [timetableLoading, setTimetableLoading] = useState<boolean>(false);
+  const [apiResolvedClass, setApiResolvedClass] = useState<CohortClass | null>(null);
+  const [apiResolvedLevel, setApiResolvedLevel] = useState<CohortLevel | null>(null);
+  const [apiResolvedLevelLabel, setApiResolvedLevelLabel] = useState<string>('');
   const [allTopics, setAllTopics] = useState<
     {
       topic: Topic;
@@ -193,31 +207,90 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
     return null;
   }, [allRegisters, selectedDate, nairobiToday, existingSubmission]);
 
-  // Load weekly timetable entries scoped to cohort + class via authenticated learner API
+  const effectiveCohortClass = cohortClass || apiResolvedClass || null;
+  const effectiveCohortLevel = cohortLevel || apiResolvedLevel || null;
+  const mergedLearnerForLevel = useMemo(
+    () => mergeLearnerWithCohortMembership(learner, cohortMembership) || learner,
+    [learner, cohortMembership]
+  );
+  const levelMeta = useMemo(
+    () => getLearnerEducationTier(mergedLearnerForLevel, cohort, effectiveCohortClass, effectiveCohortLevel),
+    [mergedLearnerForLevel, cohort, effectiveCohortClass, effectiveCohortLevel]
+  );
+  const detectedLevelName =
+    effectiveCohortLevel?.name ||
+    effectiveCohortClass?.levelName ||
+    cohortMembership?.levelName ||
+    apiResolvedLevelLabel ||
+    levelMeta.tierLabel;
+  const detectedClassName =
+    effectiveCohortClass?.name ||
+    cohortMembership?.className ||
+    learner.className ||
+    '';
+  const detectedLevelDisplay =
+    detectedClassName &&
+    detectedClassName.trim().toLowerCase() !== detectedLevelName.trim().toLowerCase()
+      ? `${detectedLevelName} → ${detectedClassName}`
+      : detectedClassName || detectedLevelName;
+
+  const dayAlignment = useMemo(
+    () => retrieveDayTimetableLesson({ entries: timetableEntries, dateYmd: selectedDate }),
+    [timetableEntries, selectedDate]
+  );
+
+  // Load weekly timetable entries scoped to cohort + learner level/class via authenticated learner API
   useEffect(() => {
     if (!learnerToken && !auth.currentUser) return;
     let cancelled = false;
+    setTimetableLoading(true);
     const classQuery = cohortClass?.id ? `&classId=${encodeURIComponent(cohortClass.id)}` : '';
     learnerFetch(`/api/learner/timetable?cohortId=${encodeURIComponent(cohort.id)}${classQuery}`, learnerToken)
-      .then((res) => (res.ok ? res.json() : { entries: [] }))
+      .then(async (res) => {
+        if (res.ok) {
+          return res.json();
+        }
+        if (res.status === 503 && auth.currentUser) {
+          const rawEntries = await getWeeklyTimetable(cohort.id);
+          const filtered = filterTimetableEntriesForLearner({
+            entries: rawEntries,
+            learner,
+            membership: cohortMembership,
+            cohort,
+            levels: cohortLevel ? [cohortLevel] : [],
+            classes: cohortClass ? [cohortClass] : [],
+            preferredClassId: cohortClass?.id || null,
+          });
+          return {
+            entries: filtered.entries,
+            resolvedClass: filtered.resolution.resolvedClass,
+            resolvedLevel: filtered.resolution.resolvedLevel,
+            resolvedLevelLabel: filtered.resolution.tierLabel,
+          };
+        }
+        return { entries: [] };
+      })
       .then((json) => {
-        if (!cancelled) setTimetableEntries(json.entries || []);
+        if (cancelled) return;
+        setTimetableEntries(json.entries || []);
+        if (json.resolvedClass) setApiResolvedClass(json.resolvedClass);
+        if (json.resolvedLevel) setApiResolvedLevel(json.resolvedLevel);
+        if (json.resolvedLevelLabel) setApiResolvedLevelLabel(json.resolvedLevelLabel);
       })
       .catch(() => {
         if (!cancelled) setTimetableEntries([]);
+      })
+      .finally(() => {
+        if (!cancelled) setTimetableLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [cohort.id, cohortClass?.id, learnerToken]);
+  }, [cohort, cohortClass, cohortLevel, cohortMembership, learner, learnerToken]);
 
   // Build topic list tailored to selectedDate's timetable week + curriculum snapshot
   useEffect(() => {
-    const matchedWeek =
-      timetableEntries.find((w) => w.startDate <= selectedDate && selectedDate <= w.endDate) ||
-      timetableEntries[0] ||
-      null;
-
+    const matchedWeek = dayAlignment.matchedWeek;
     setActiveTimetableWeek(matchedWeek);
 
     const timetableItems: {
@@ -262,6 +335,22 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
           scheduleLabel: `${slot.dayOfWeek || 'Session'} • ${slot.timeSlot || ''}`.trim(),
         });
       });
+
+      // Float lessons scheduled for selectedDate's weekday to the top so Thursday/Friday lessons are immediately visible
+      if (dayAlignment.weekday) {
+        const wdLower = dayAlignment.weekday.toLowerCase();
+        timetableItems.sort((a, b) => {
+          const aMatch =
+            (dayAlignment.primarySlot?.id && a.topic.id === dayAlignment.primarySlot.id) ||
+            Boolean(a.scheduleLabel?.toLowerCase().startsWith(wdLower));
+          const bMatch =
+            (dayAlignment.primarySlot?.id && b.topic.id === dayAlignment.primarySlot.id) ||
+            Boolean(b.scheduleLabel?.toLowerCase().startsWith(wdLower));
+          if (aMatch && !bMatch) return -1;
+          if (!aMatch && bMatch) return 1;
+          return 0;
+        });
+      }
     }
 
     const curriculumItems: {
@@ -272,7 +361,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
       scheduleLabel?: string;
     }[] = [];
 
-    const classAreas = cohortClass?.curriculumSnapshot?.learningAreas;
+    const classAreas = effectiveCohortClass?.curriculumSnapshot?.learningAreas;
     const cohortAreas = cohort.curriculumSnapshot?.learningAreas;
     const areas =
       Array.isArray(classAreas) && classAreas.length > 0
@@ -296,13 +385,13 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
     const existingAreaTitles = new Set(
       areas.map((a) => String(a?.title || '').trim().toLowerCase()).filter(Boolean)
     );
-    (cohortClass?.coursesOffered || []).forEach((course, idx) => {
+    (effectiveCohortClass?.coursesOffered || []).forEach((course, idx) => {
       const courseTitle = String(course?.title || '').trim();
       if (!courseTitle || existingAreaTitles.has(courseTitle.toLowerCase())) return;
       const syntheticTopic: Topic = {
         id: `course_topic_${course.id || idx}`,
         title: `${courseTitle} — Guided Class Session`,
-        description: course.description || `${cohortClass?.name || ''} course session`,
+        description: course.description || `${effectiveCohortClass?.name || ''} course session`,
         learningObjectives: [],
         expectedDuration: course.hoursPerWeek || '2 hours',
         order: idx + 1,
@@ -312,7 +401,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
         title: courseTitle,
         description: course.description || '',
         modules: [],
-        order: idx + 1,
+        order: 1,
       };
       const syntheticModule: Module = {
         id: `course_mod_${course.id || idx}`,
@@ -337,7 +426,17 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
       return;
     }
 
-    // If prefilling from existing previous day submission, preserve it cleanly
+    const alignedPrimarySlotId = dayAlignment.primarySlot?.id;
+    const dayMatchedItem = alignedPrimarySlotId
+      ? timetableItems.find((item) => item.topic.id === alignedPrimarySlotId)
+      : timetableItems.find(
+          (item) =>
+            dayAlignment.weekday &&
+            item.scheduleLabel?.toLowerCase().startsWith(dayAlignment.weekday.toLowerCase())
+        );
+
+    // If prefilling from existing previous day submission, preserve explicit topic if already logged;
+    // otherwise auto-align to what was taught on selectedDate per the learner's level timetable.
     if (existingForSelectedDate && existingForSelectedDate.date < nairobiToday) {
       if (existingForSelectedDate.status === 'present' || existingForSelectedDate.status === 'late') {
         setStatus(existingForSelectedDate.status);
@@ -363,7 +462,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
 
       const matchedExistingTopic = merged.find(
         (m) =>
-          m.topic.id === existingForSelectedDate.topicId ||
+          (existingForSelectedDate.topicId && m.topic.id === existingForSelectedDate.topicId) ||
           (existingForSelectedDate.topicTitle &&
             m.topic.title.toLowerCase() === existingForSelectedDate.topicTitle.toLowerCase())
       );
@@ -376,6 +475,10 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
         setUseCustomTopic(true);
         setCustomAreaTitle(existingForSelectedDate.learningAreaTitle || cohort.programme || '');
         setCustomTopicTitle(existingForSelectedDate.topicTitle);
+      } else if (dayMatchedItem) {
+        setUseCustomTopic(false);
+        setSelectedAreaFilter('ALL');
+        setSelectedTopicId(dayMatchedItem.topic.id);
       } else if (merged.length > 0) {
         setUseCustomTopic(false);
         setSelectedTopicId(merged[0].topic.id);
@@ -383,7 +486,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
         setUseCustomTopic(true);
         setCustomAreaTitle(
           existingForSelectedDate.learningAreaTitle ||
-            cohortClass?.coursesOffered?.[0]?.title ||
+            effectiveCohortClass?.coursesOffered?.[0]?.title ||
             cohort.programme ||
             'General ICT'
         );
@@ -391,19 +494,14 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
       return;
     }
 
-    // Default selection matching the day of the week of selectedDate
+    // Auto-select the lesson matching selectedDate's weekday & learner's level timetable
     setSelectedAreaFilter('ALL');
-    if (timetableItems.length > 0) {
+    if (dayMatchedItem) {
       setUseCustomTopic(false);
-      const [yy, mm, dd] = selectedDate.split('-').map(Number);
-      const weekday = new Intl.DateTimeFormat('en-US', {
-        timeZone: 'UTC',
-        weekday: 'long',
-      }).format(new Date(Date.UTC(yy, mm - 1, dd)));
-      const daySlot = timetableItems.find((item) =>
-        item.scheduleLabel?.toLowerCase().startsWith(weekday.toLowerCase())
-      );
-      setSelectedTopicId((daySlot || timetableItems[0]).topic.id);
+      setSelectedTopicId(dayMatchedItem.topic.id);
+    } else if (timetableItems.length > 0) {
+      setUseCustomTopic(false);
+      setSelectedTopicId(timetableItems[0].topic.id);
     } else if (curriculumItems.length > 0) {
       setUseCustomTopic(false);
       setSelectedTopicId(curriculumItems[0].topic.id);
@@ -412,7 +510,14 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
       setSelectedTopicId('');
       setCustomAreaTitle((prev) => prev || cohort.programme || 'General ICT');
     }
-  }, [cohort, cohortClass, timetableEntries, selectedDate, existingForSelectedDate, nairobiToday]);
+  }, [
+    cohort,
+    effectiveCohortClass,
+    dayAlignment,
+    selectedDate,
+    existingForSelectedDate,
+    nairobiToday,
+  ]);
 
   // Available unique learning areas for the learner to pick from
   const availableAreas = useMemo(() => {
@@ -610,10 +715,10 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
     const payload = {
       cohortId: cohort.id,
       cohortCode: cohort.code || 'COHORT',
-      levelId: cohortLevel?.id || cohortClass?.levelId || learner.levelId || null,
-      levelName: cohortLevel?.name || cohortClass?.levelName || learner.levelName || null,
-      classId: cohortClass?.id || learner.classId || null,
-      className: cohortClass?.name || learner.className || null,
+      levelId: effectiveCohortLevel?.id || effectiveCohortClass?.levelId || cohortMembership?.levelId || learner.levelId || null,
+      levelName: detectedLevelName || null,
+      classId: effectiveCohortClass?.id || cohortMembership?.classId || learner.classId || null,
+      className: detectedClassName || detectedLevelName || null,
       learnerDocId: learner.id,
       learnerId: learner.digitalId || learner.learnerId || learner.username || learner.id,
       learnerName: learner.fullName || 'Learner',
@@ -766,8 +871,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                 {isToday ? 'Daily Digital Register' : `Previous Day Register (${selectedDate})`}
               </h3>
               <p className="text-emerald-100 text-xs truncate">
-                Sangurur Comprehensive School • {cohort.name} ({cohort.code})
-                {cohortClass ? ` • ${cohortLevel?.name || cohortClass.levelName} → ${cohortClass.name}` : ''}
+                Sangurur Comprehensive School • {cohort.name} ({cohort.code}) • {detectedLevelDisplay}
               </p>
             </div>
           </div>
@@ -836,10 +940,10 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                   <span className="font-bold font-mono text-slate-900 break-all">{learner.learnerId}</span>
                 </div>
                 <div className="min-w-0">
-                  <span className="text-slate-500 text-xs block font-semibold">Cohort & Class</span>
+                  <span className="text-slate-500 text-xs block font-semibold">Cohort, Level &amp; Class</span>
                   <span className="font-bold text-slate-900 break-words">
-                    {cohort.name}
-                    {cohortClass ? ` • ${cohortClass.name}` : ''}
+                    {cohort.name} • {detectedLevelDisplay}
+                    {learner.grade ? ` (${learner.grade})` : ''}
                   </span>
                 </div>
               </div>
@@ -905,6 +1009,64 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                       : `Marking missed previous day register (${selectedDate}).`}
                   </span>
                 </div>
+              </div>
+
+              {/* Auto-Aligned Level & Daily Timetable Lesson Card */}
+              <div className="bg-emerald-50/90 border border-emerald-200 rounded-xl p-3.5 sm:p-4 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-extrabold uppercase tracking-wider text-emerald-900 flex items-center space-x-1.5">
+                    <Sparkles className="w-4 h-4 text-emerald-700 shrink-0" />
+                    <span>
+                      Auto-Aligned Timetable ({detectedLevelDisplay}
+                      {dayAlignment.weekday ? ` • ${dayAlignment.weekday}` : ''})
+                    </span>
+                  </span>
+                  {dayAlignment.primarySlot && (
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-700 text-white text-[11px] font-bold">
+                      Auto-Selected for {selectedDate}
+                    </span>
+                  )}
+                </div>
+
+                {timetableLoading ? (
+                  <p className="text-xs text-emerald-800">
+                    Retrieving what was taught on {selectedDate} for {detectedLevelDisplay}...
+                  </p>
+                ) : dayAlignment.primarySlot ? (
+                  <div className="text-xs text-emerald-950 space-y-1">
+                    <p className="font-extrabold text-sm text-slate-900">
+                      {dayAlignment.primarySlot.topicTitle}
+                    </p>
+                    <p className="font-semibold text-emerald-800">
+                      Area: {dayAlignment.primarySlot.learningArea}
+                      {dayAlignment.primarySlot.timeSlot ? ` • ${dayAlignment.primarySlot.timeSlot}` : ''}
+                      {dayAlignment.matchedWeek ? ` • ${dayAlignment.matchedWeek.weekLabel}` : ''}
+                    </p>
+                    {dayAlignment.primarySlot.practicalActivity && (
+                      <p className="text-slate-700">
+                        Activity: {dayAlignment.primarySlot.practicalActivity}
+                      </p>
+                    )}
+                    {dayAlignment.matchingSlots.length > 1 && (
+                      <p className="text-emerald-800 font-semibold">
+                        +{dayAlignment.matchingSlots.length - 1} more {dayAlignment.weekday} session(s) available in Section B.
+                      </p>
+                    )}
+                    {!dayAlignment.isExactDateWeekMatch && dayAlignment.matchedWeek && (
+                      <p className="text-amber-800 font-medium pt-0.5">
+                        Note: Showing closest timetable week ({dayAlignment.matchedWeek.startDate} to {dayAlignment.matchedWeek.endDate}) for {dayAlignment.weekday}.
+                      </p>
+                    )}
+                  </div>
+                ) : timetableEntries.length > 0 ? (
+                  <p className="text-xs text-emerald-900">
+                    No regular timetable class is scheduled on {dayAlignment.weekday} for {detectedLevelDisplay}. You can select or enter a makeup topic in Section B.
+                  </p>
+                ) : (
+                  <p className="text-xs text-emerald-900">
+                    No weekly timetable published yet for {detectedLevelDisplay}; curriculum topics will be shown in Section B.
+                  </p>
+                )}
               </div>
 
               {/* Attendance & Study Choice */}
@@ -1082,28 +1244,63 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
           {/* SECTION B: AREA LEARNED & CURRICULUM TOPIC */}
           {step === 2 && didStudy && (
             <div className="space-y-4">
-              <div className="bg-emerald-50 border border-emerald-200 p-3.5 rounded-xl text-sm text-emerald-900 flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <span className="font-bold">Logging Learning For: </span>
-                  <span className="font-extrabold">{selectedDate}</span> •{' '}
-                  <span className="font-semibold">
-                    {cohortClass?.name ? `${cohortClass.name} • ` : ''}
-                    {cohortClass?.curriculumSnapshot?.curriculumTitle ||
-                      cohort.curriculumSnapshot?.curriculumTitle ||
-                      cohort.programme}
-                  </span>
+              <div className="bg-emerald-50 border border-emerald-200 p-3.5 rounded-xl text-sm text-emerald-900 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="font-bold">Logging Learning For: </span>
+                    <span className="font-extrabold">{selectedDate}</span>
+                    {dayAlignment.weekday ? ` (${dayAlignment.weekday})` : ''} •{' '}
+                    <span className="font-semibold">
+                      {detectedLevelDisplay}
+                      {learner.grade ? ` (${learner.grade})` : ''} •{' '}
+                      {effectiveCohortClass?.curriculumSnapshot?.curriculumTitle ||
+                        cohort.curriculumSnapshot?.curriculumTitle ||
+                        cohort.programme}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      userModifiedTopicRef.current = true;
+                      setUseCustomTopic((prev) => !prev);
+                      setErrorMessage(null);
+                    }}
+                    className="text-xs font-bold text-blue-800 hover:underline"
+                  >
+                    {useCustomTopic ? 'Choose from Curriculum / Timetable' : '+ Enter Other Area / Topic'}
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    userModifiedTopicRef.current = true;
-                    setUseCustomTopic((prev) => !prev);
-                    setErrorMessage(null);
-                  }}
-                  className="text-xs font-bold text-blue-800 hover:underline"
-                >
-                  {useCustomTopic ? 'Choose from Curriculum / Timetable' : '+ Enter Other Area / Topic'}
-                </button>
+                {dayAlignment.primarySlot && !useCustomTopic && (
+                  <div className="text-xs text-emerald-800 flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                    <div className="flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                      <span>
+                        Auto-retrieved from your <strong>{detectedLevelDisplay}</strong> timetable:{' '}
+                        <strong>{dayAlignment.primarySlot.topicTitle}</strong> ({dayAlignment.primarySlot.learningArea}) for {dayAlignment.weekday}.
+                      </span>
+                    </div>
+                    {activeTopicItem?.topic.title !== dayAlignment.primarySlot.topicTitle && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = allTopics.find(
+                            (t) =>
+                              t.source === 'timetable' &&
+                              ((dayAlignment.primarySlot?.id && t.topic.id === dayAlignment.primarySlot.id) ||
+                                t.topic.title === dayAlignment.primarySlot?.topicTitle)
+                          );
+                          if (target) {
+                            setSelectedAreaFilter('ALL');
+                            setSelectedTopicId(target.topic.id);
+                          }
+                        }}
+                        className="px-2 py-0.5 rounded-md bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-[11px] shrink-0 cursor-pointer"
+                      >
+                        Reset to {dayAlignment.weekday} Lesson
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               {useCustomTopic ? (
@@ -1205,10 +1402,20 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                               <div className="text-xs font-extrabold uppercase tracking-wider text-blue-800 bg-blue-50 border border-blue-200 px-3 py-1.5 rounded-lg">
                                 Scheduled Timetable ({activeTimetableWeek.weekLabel})
                               </div>
-                              {filteredTopics
+                                {filteredTopics
                                 .filter((t) => t.source === 'timetable')
                                 .map((item) => {
                                   const isSelected = selectedTopicId === item.topic.id;
+                                  const isAutoDayMatch =
+                                    dayAlignment.matchingSlots.some(
+                                      (s) =>
+                                        (s.id && s.id === item.topic.id) ||
+                                        (s.topicTitle === item.topic.title &&
+                                          Boolean(
+                                            dayAlignment.weekday &&
+                                              item.scheduleLabel?.toLowerCase().startsWith(dayAlignment.weekday.toLowerCase())
+                                          ))
+                                    );
                                   return (
                                     <div
                                       key={item.topic.id}
@@ -1219,14 +1426,23 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                                       className={`p-3.5 rounded-xl border-2 cursor-pointer transition-all ${
                                         isSelected
                                           ? 'border-emerald-600 bg-emerald-50/70 shadow-xs ring-1 ring-emerald-500'
+                                          : isAutoDayMatch
+                                          ? 'border-emerald-300 bg-emerald-50/30 hover:border-emerald-400'
                                           : 'border-slate-200 hover:border-slate-300 bg-white'
                                       }`}
                                     >
                                       <div className="flex items-start justify-between">
                                         <div>
-                                          <span className="text-xs font-bold uppercase tracking-wider text-blue-800 bg-blue-100/80 px-2 py-0.5 rounded-md">
-                                            {item.scheduleLabel} • {item.learningArea.title}
-                                          </span>
+                                          <div className="flex flex-wrap items-center gap-1.5">
+                                            <span className="text-xs font-bold uppercase tracking-wider text-blue-800 bg-blue-100/80 px-2 py-0.5 rounded-md">
+                                              {item.scheduleLabel} • {item.learningArea.title}
+                                            </span>
+                                            {isAutoDayMatch && (
+                                              <span className="text-[11px] font-extrabold uppercase tracking-wider text-white bg-emerald-700 px-2 py-0.5 rounded-md">
+                                                {isToday ? `Today's Lesson (${dayAlignment.weekday})` : `${dayAlignment.weekday} Lesson`}
+                                              </span>
+                                            )}
+                                          </div>
                                           <h4 className="font-bold text-slate-900 text-base mt-1">
                                             {item.topic.title}
                                           </h4>
@@ -1541,10 +1757,10 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                   </span>
                 </div>
                 <div className="p-3 flex flex-wrap justify-between items-center gap-2">
-                  <span className="text-slate-500 font-medium">Class / Cohort:</span>
+                  <span className="text-slate-500 font-medium">Cohort, Level &amp; Class:</span>
                   <span className="font-bold text-slate-900 break-words text-right">
-                    {cohort.name} ({cohort.code})
-                    {cohortClass ? ` • ${cohortLevel?.name || cohortClass.levelName} → ${cohortClass.name}` : ''}
+                    {cohort.name} ({cohort.code}) • {detectedLevelDisplay}
+                    {learner.grade ? ` (${learner.grade})` : ''}
                   </span>
                 </div>
                 <div className="p-3 flex flex-wrap justify-between items-center gap-2">

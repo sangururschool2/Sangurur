@@ -53,6 +53,7 @@ interface WeeklyTimetableViewProps {
   fixedClass?: CohortClass;
   embedded?: boolean;
   registers?: DailyRegister[];
+  onTimetableUpdated?: () => void;
 }
 
 const DAYS_OF_WEEK: TimetableDayOfWeek[] = [
@@ -84,6 +85,7 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
   fixedClass,
   embedded = false,
   registers = [],
+  onTimetableUpdated,
 }) => {
   const [selectedCohortId, setSelectedCohortId] = useState<string>(
     fixedCohortId || cohorts[0]?.id || ''
@@ -230,6 +232,7 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
             cls ? `${cohort.name} — ${cls.name}` : cohort.name
           }. You can edit any week or add custom terms below.`
         );
+        onTimetableUpdated?.();
       }
       setEntries(data);
     } catch (err: any) {
@@ -338,6 +341,7 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
           activeClass ? `${selectedCohort.name} — ${activeClass.name}` : selectedCohort.name
         } (Weeks 1–6).`
       );
+      onTimetableUpdated?.();
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to seed Nov/Dec Holiday timetable.');
     } finally {
@@ -486,6 +490,7 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
       }
       setShowWeekModal(false);
       await loadTimetable(selectedCohort, activeClass, false);
+      onTimetableUpdated?.();
     } catch (err: any) {
       setErrorMsg(err?.message || 'Could not save weekly timetable.');
     } finally {
@@ -501,6 +506,7 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
       setStatusBanner(`Deleted ${entryToDelete.weekLabel}.`);
       setEntryToDelete(null);
       await loadTimetable(selectedCohort, activeClass, false);
+      onTimetableUpdated?.();
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to delete week entry.');
     } finally {

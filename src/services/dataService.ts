@@ -12,11 +12,16 @@ import {
   setDoc,
   updateDoc,
   deleteDoc,
+  writeBatch,
   query,
   where,
   orderBy,
 } from 'firebase/firestore';
 import { teacherFetch } from '../utils/authHeaders';
+import {
+  filterTimetableEntriesForLearner,
+  retrieveDayTimetableLesson,
+} from '../utils/timetableAlignUtils';
 import {
   Cohort,
   Learner,
@@ -33,11 +38,17 @@ import {
   CohortLevel,
   CohortClass,
   CourseOffered,
+  UnderstandingLevel,
 } from '../types';
 import {
   PREDEFINED_CURRICULA,
-  UPPER_JUNIOR_SENIOR_CURRICULUM_ID,
 } from './curriculumTemplates';
+import {
+  UPPER_JUNIOR_SENIOR_CURRICULUM_ID,
+  buildNovDecHolidayWeekTemplates,
+  isUpperJuniorSeniorTrack,
+  buildUpperJuniorSeniorWeekTemplates,
+} from '../utils/defaultTimetableTemplates';
 import {
   findMatchingExistingLearner,
   getConstantDigitalId,
@@ -45,11 +56,12 @@ import {
   areSchoolsSimilar,
   areGradesSimilar,
   isCohortNovDec,
+  resolveCanonicalSchoolName,
   MatchableCohort,
   MatchableLearner,
 } from '../utils/learnerMatchUtils';
 
-export { UPPER_JUNIOR_SENIOR_CURRICULUM_ID };
+export { UPPER_JUNIOR_SENIOR_CURRICULUM_ID, isUpperJuniorSeniorTrack };
 
 /**
  * Recursively removes keys with `undefined` values before passing objects to
@@ -180,11 +192,13 @@ export async function updateCohort(cohortId: string, updates: Partial<Cohort>): 
 
 export async function deleteCohort(
   cohortId: string,
-  actor?: { uid: string; fullName: string; role: string }
+  actor?: { uid: string; fullName: string; role: string },
+  options?: { deleteRegisters?: boolean }
 ): Promise<void> {
   try {
     const cohortSnap = await getDoc(doc(db, 'cohorts', cohortId));
     const cohortName = cohortSnap.exists() ? String(cohortSnap.data().name || cohortId) : cohortId;
+    const cohortCode = cohortSnap.exists() ? String(cohortSnap.data().code || '').trim() : '';
 
     // 1. Delete dependent child documents BEFORE deleting the parent cohort document
     // so Firestore security rules evaluating ownsCohort(cohortId) succeed for every child.
@@ -195,6 +209,21 @@ export async function deleteCohort(
       getDocs(query(collection(db, 'cohortMembers'), where('cohortId', '==', cohortId))),
       getDocs(query(collection(db, 'learners'), where('assignedCohortIds', 'array-contains', cohortId))),
     ]);
+
+    let deletedRegistersCount = 0;
+    if (options?.deleteRegisters) {
+      const [regByIdSnap, regByCodeSnap] = await Promise.all([
+        getDocs(query(collection(db, 'dailyRegisters'), where('cohortId', '==', cohortId))).catch(() => null),
+        cohortCode
+          ? getDocs(query(collection(db, 'dailyRegisters'), where('cohortCode', '==', cohortCode))).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      const regRefsMap = new Map<string, (typeof classesSnap.docs)[number]['ref']>();
+      regByIdSnap?.docs.forEach((d) => regRefsMap.set(d.id, d.ref));
+      regByCodeSnap?.docs.forEach((d) => regRefsMap.set(d.id, d.ref));
+      deletedRegistersCount = regRefsMap.size;
+      await Promise.all(Array.from(regRefsMap.values()).map((ref) => deleteDoc(ref)));
+    }
 
     const deletedClassIds = new Set(classesSnap.docs.map((d) => d.id));
     const deletedLevelIds = new Set(levelsSnap.docs.map((d) => d.id));
@@ -221,12 +250,16 @@ export async function deleteCohort(
       }
     }
 
+    const stripTokens = new Set(
+      [cohortId, cohortCode, cohortName].filter(Boolean).map((v) => v.trim().toLowerCase())
+    );
+
     const now = new Date().toISOString();
     await Promise.all(
       Array.from(learnerDocsById.values()).map((lDoc) => {
         const data = lDoc.data();
         const nextCohortIds = ((data.assignedCohortIds || []) as string[]).filter(
-          (cid) => cid !== cohortId
+          (cid) => !stripTokens.has(String(cid || '').trim().toLowerCase())
         );
         const nextClassIds = ((data.assignedClassIds || []) as string[]).filter(
           (clsId) => !deletedClassIds.has(clsId)
@@ -255,7 +288,9 @@ export async function deleteCohort(
       action: 'DELETE_COHORT',
       targetEntity: 'cohorts',
       targetId: cohortId,
-      details: `Deleted cohort "${cohortName}" along with ${levelsSnap.size} level(s), ${classesSnap.size} class(es), and ${timetablesSnap.size} weekly schedule(s).`,
+      details: `Deleted cohort "${cohortName}" along with ${levelsSnap.size} level(s), ${classesSnap.size} class(es), and ${timetablesSnap.size} weekly schedule(s)${
+        deletedRegistersCount > 0 ? `, plus ${deletedRegistersCount} attendance register entries` : ''
+      }.`,
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `cohorts/${cohortId}`);
@@ -1015,7 +1050,58 @@ export async function logTeacherAttendanceEntry(
     }
 
     const isStudyStatus = entry.status === 'present' || entry.status === 'late';
+    let autoMeta: Partial<DailyRegister> = {};
+    try {
+      const [learnerSnap, memSnap, cohortSnap, ttSnap, levelSnap, classSnap] = await Promise.all([
+        getDoc(doc(db, 'learners', entry.learnerDocId)).catch(() => null),
+        getDoc(doc(db, 'cohortMembers', `mem_${entry.cohortId}_${entry.learnerDocId}`)).catch(() => null),
+        getDoc(doc(db, 'cohorts', entry.cohortId)).catch(() => null),
+        isStudyStatus && !isNonStudy
+          ? getDocs(query(collection(db, 'weeklyTimetables'), where('cohortId', '==', entry.cohortId))).catch(() => null)
+          : Promise.resolve(null),
+        getDocs(query(collection(db, 'cohortLevels'), where('cohortId', '==', entry.cohortId))).catch(() => null),
+        getDocs(query(collection(db, 'cohortClasses'), where('cohortId', '==', entry.cohortId))).catch(() => null),
+      ]);
+      const learnerData = learnerSnap?.exists() ? ({ ...learnerSnap.data(), id: entry.learnerDocId } as Learner) : null;
+      const membership = memSnap?.exists() ? (memSnap.data() as any) : null;
+      if (learnerData) {
+        const cohortObj = cohortSnap?.exists() ? ({ ...cohortSnap.data(), id: entry.cohortId } as Cohort) : null;
+        const { entries: alignedEntries, resolution } = filterTimetableEntriesForLearner({
+          entries: ttSnap ? ttSnap.docs.map((d) => ({ ...d.data(), id: d.id } as WeeklyTimetableEntry)) : [],
+          learner: learnerData,
+          membership,
+          cohort: cohortObj,
+          levels: levelSnap ? levelSnap.docs.map((d) => ({ ...d.data(), id: d.id } as CohortLevel)) : [],
+          classes: classSnap ? classSnap.docs.map((d) => ({ ...d.data(), id: d.id } as CohortClass)) : [],
+        });
+        autoMeta = {
+          levelId: resolution.resolvedLevel?.id || membership?.levelId || learnerData.levelId || undefined,
+          levelName: resolution.resolvedLevel?.name || membership?.levelName || learnerData.levelName || resolution.tierLabel || undefined,
+          classId: resolution.resolvedClass?.id || membership?.classId || learnerData.classId || undefined,
+          className: resolution.resolvedClass?.name || membership?.className || learnerData.className || resolution.tierLabel || undefined,
+        };
+        if (isStudyStatus && !isNonStudy) {
+          const aligned = retrieveDayTimetableLesson({ entries: alignedEntries, dateYmd: entry.date });
+          if (aligned.primarySlot) {
+            autoMeta.topicId = aligned.primarySlot.id || undefined;
+            autoMeta.topicTitle = aligned.primarySlot.topicTitle?.slice(0, 128) || undefined;
+            autoMeta.learningAreaTitle = aligned.primarySlot.learningArea?.slice(0, 128) || undefined;
+            autoMeta.topicDescription = aligned.primarySlot.practicalActivity?.slice(0, 512) || undefined;
+            if (aligned.matchedWeek) {
+              autoMeta.moduleId = aligned.matchedWeek.id;
+              autoMeta.moduleTitle = `Week ${aligned.matchedWeek.weekNumber || 1}: ${aligned.primarySlot.dayOfWeek || aligned.weekday}${
+                aligned.primarySlot.timeSlot ? ` (${aligned.primarySlot.timeSlot})` : ''
+              }`.slice(0, 128);
+            }
+          }
+        }
+      }
+    } catch {
+      // Non-blocking auto-alignment
+    }
+
     const register = stripUndefinedDeep<DailyRegister>({
+      ...autoMeta,
       id: docId,
       cohortId: entry.cohortId,
       cohortCode: entry.cohortCode,
@@ -1253,18 +1339,34 @@ export function getNairobiTodayYmd(): string {
   }).format(new Date());
 }
 
-export async function getWeeklyTimetable(
-  cohortId?: string,
-  classId?: string
-): Promise<WeeklyTimetableEntry[]> {
+export async function getWeeklyTimetables(filters?: {
+  cohortId?: string;
+  cohortIds?: string[];
+  classId?: string;
+}): Promise<WeeklyTimetableEntry[]> {
   try {
     const colRef = collection(db, 'weeklyTimetables');
-    const q = cohortId ? query(colRef, where('cohortId', '==', cohortId)) : colRef;
-    const snap = await getDocs(q);
-    let items = snap.docs.map((d) => ({ ...d.data(), id: d.id } as WeeklyTimetableEntry));
-    if (classId) {
-      items = items.filter((item) => item.classId === classId);
+    let items: WeeklyTimetableEntry[] = [];
+
+    if (filters?.cohortIds && !filters.cohortId) {
+      if (filters.cohortIds.length === 0) return [];
+      const perCohort = await Promise.all(
+        filters.cohortIds.map(async (cid) => {
+          const snap = await getDocs(query(colRef, where('cohortId', '==', cid)));
+          return snap.docs.map((d) => ({ ...d.data(), id: d.id } as WeeklyTimetableEntry));
+        })
+      );
+      items = perCohort.flat();
+    } else {
+      const q = filters?.cohortId ? query(colRef, where('cohortId', '==', filters.cohortId)) : colRef;
+      const snap = await getDocs(q);
+      items = snap.docs.map((d) => ({ ...d.data(), id: d.id } as WeeklyTimetableEntry));
     }
+
+    if (filters?.classId) {
+      items = items.filter((item) => item.classId === filters.classId);
+    }
+
     return items.sort((a, b) => {
       if (a.startDate !== b.startDate) return a.startDate.localeCompare(b.startDate);
       return (a.weekNumber || 0) - (b.weekNumber || 0);
@@ -1273,6 +1375,13 @@ export async function getWeeklyTimetable(
     handleFirestoreError(error, OperationType.GET, 'weeklyTimetables');
     return [];
   }
+}
+
+export async function getWeeklyTimetable(
+  cohortId?: string,
+  classId?: string
+): Promise<WeeklyTimetableEntry[]> {
+  return getWeeklyTimetables({ cohortId, classId });
 }
 
 export async function createWeeklyTimetableEntry(
@@ -1329,740 +1438,7 @@ export async function deleteWeeklyTimetableEntry(entryId: string): Promise<void>
   }
 }
 
-function buildNovDecHolidayWeekTemplates(facilitatorName: string): Array<{
-  weekNumber: number;
-  weekLabel: string;
-  startDate: string;
-  endDate: string;
-  weeklyTheme: string;
-  topics: TimetableTopicSlot[];
-}> {
-  return [
-    {
-      weekNumber: 1,
-      weekLabel: 'Week 1: Digital Foundations & Computer Systems',
-      startDate: '2026-11-02',
-      endDate: '2026-11-06',
-      weeklyTheme: 'Hardware architecture, OS file management, typing fluency, and spreadsheet logic',
-      topics: [
-        {
-          id: 'tt_slot_w1_mon',
-          dayOfWeek: 'Monday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Input, Processing & Output (IPO) Architecture',
-          learningArea: 'Computer Fundamentals',
-          facilitator: facilitatorName,
-          practicalActivity: 'Inspect desktop lab ports and trace data flow from keyboard to monitor',
-        },
-        {
-          id: 'tt_slot_w1_tue',
-          dayOfWeek: 'Tuesday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Primary & Secondary Storage (RAM, ROM, SSD)',
-          learningArea: 'Computer Fundamentals',
-          facilitator: facilitatorName,
-          practicalActivity: 'Classify classroom storage devices and calculate MB/GB capacities',
-        },
-        {
-          id: 'tt_slot_w1_wed',
-          dayOfWeek: 'Wednesday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Operating Systems & Folder Hierarchy',
-          learningArea: 'Digital Productivity',
-          facilitator: facilitatorName,
-          practicalActivity: 'Create a structured Nov/Dec Holiday portfolio workspace',
-        },
-        {
-          id: 'tt_slot_w1_thu',
-          dayOfWeek: 'Thursday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Spreadsheet Formulas (SUM, AVERAGE, MIN, MAX)',
-          learningArea: 'Computer Applications',
-          facilitator: facilitatorName,
-          practicalActivity: 'Build an interactive marks calculator with column bar charts',
-        },
-        {
-          id: 'tt_slot_w1_fri',
-          dayOfWeek: 'Friday',
-          timeSlot: '08:30 - 10:30',
-          topicTitle: 'Week 1 Lab Checkpoint & Typing Challenge',
-          learningArea: 'Practical Assessment',
-          facilitator: facilitatorName,
-          practicalActivity: 'Peer-reviewed folder organization and spreadsheet mini-test',
-        },
-      ],
-    },
-    {
-      weekNumber: 2,
-      weekLabel: 'Week 2: Creative Coding & Visual Logic in Scratch',
-      startDate: '2026-11-09',
-      endDate: '2026-11-13',
-      weeklyTheme: 'Block-based sequencing, Cartesian coordinates, loops, and conditional game events',
-      topics: [
-        {
-          id: 'tt_slot_w2_mon',
-          dayOfWeek: 'Monday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Sprites, Costumes & Stage Coordinates (X, Y)',
-          learningArea: 'Scratch Programming',
-          facilitator: facilitatorName,
-          practicalActivity: 'Animate a dancing sprite across the 480x360 coordinate grid',
-        },
-        {
-          id: 'tt_slot_w2_tue',
-          dayOfWeek: 'Tuesday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Event Triggers & Broadcast Messaging',
-          learningArea: 'Scratch Programming',
-          facilitator: facilitatorName,
-          practicalActivity: 'Script two characters conversing with timed broadcast signals',
-        },
-        {
-          id: 'tt_slot_w2_wed',
-          dayOfWeek: 'Wednesday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Loops, Repeats & Conditional Decisions (If-Then)',
-          learningArea: 'Scratch Programming',
-          facilitator: facilitatorName,
-          practicalActivity: 'Build collision detection and wall-bounce logic for a maze runner',
-        },
-        {
-          id: 'tt_slot_w2_thu',
-          dayOfWeek: 'Thursday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Score Variables, Timers & Sound Effects',
-          learningArea: 'Game Design',
-          facilitator: facilitatorName,
-          practicalActivity: 'Add a live score counter and countdown timer to the maze game',
-        },
-        {
-          id: 'tt_slot_w2_fri',
-          dayOfWeek: 'Friday',
-          timeSlot: '08:30 - 10:30',
-          topicTitle: 'Week 2 Interactive Story & Quiz Playtest',
-          learningArea: 'Practical Assessment',
-          facilitator: facilitatorName,
-          practicalActivity: 'Demonstrate playable Scratch games and swap feedback',
-        },
-      ],
-    },
-    {
-      weekNumber: 3,
-      weekLabel: 'Week 3: Web Design Mastery — HTML5 & CSS Styling',
-      startDate: '2026-11-16',
-      endDate: '2026-11-20',
-      weeklyTheme: 'Semantic web structure, accessible links/media, CSS box model, and Flexbox responsive pages',
-      topics: [
-        {
-          id: 'tt_slot_w3_mon',
-          dayOfWeek: 'Monday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'HTML5 Document Structure, Headings & Paragraphs',
-          learningArea: 'Web Technology',
-          facilitator: facilitatorName,
-          practicalActivity: 'Code a personal learner profile HTML page using semantic tags',
-        },
-        {
-          id: 'tt_slot_w3_tue',
-          dayOfWeek: 'Tuesday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Images, Hyperlinks & Multi-Page Navigation Bars',
-          learningArea: 'Web Technology',
-          facilitator: facilitatorName,
-          practicalActivity: 'Connect Home, Clubs, and Timetable pages with working nav links',
-        },
-        {
-          id: 'tt_slot_w3_wed',
-          dayOfWeek: 'Wednesday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'CSS Selectors, Colors, Typography & Box Model',
-          learningArea: 'Web Technology',
-          facilitator: facilitatorName,
-          practicalActivity: 'Style Sangurur school cards with padding, borders, and brand colors',
-        },
-        {
-          id: 'tt_slot_w3_thu',
-          dayOfWeek: 'Thursday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Mobile-First Responsive Layouts with Flexbox & Grid',
-          learningArea: 'Web Technology',
-          facilitator: facilitatorName,
-          practicalActivity: 'Make club gallery cards adapt smoothly from phone to desktop',
-        },
-        {
-          id: 'tt_slot_w3_fri',
-          dayOfWeek: 'Friday',
-          timeSlot: '08:30 - 10:30',
-          topicTitle: 'Week 3 Sangurur School Club Website Mini-Exhibition',
-          learningArea: 'Practical Assessment',
-          facilitator: facilitatorName,
-          practicalActivity: 'Present styled multi-page club websites to peers',
-        },
-      ],
-    },
-    {
-      weekNumber: 4,
-      weekLabel: 'Week 4: Python Coding & Problem Solving',
-      startDate: '2026-11-23',
-      endDate: '2026-11-27',
-      weeklyTheme: 'Core Python syntax, user inputs, conditional branching, loops, and structured problem solving',
-      topics: [
-        {
-          id: 'tt_slot_w4_mon',
-          dayOfWeek: 'Monday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Print, Variables & Primitive Data Types (str, int, float)',
-          learningArea: 'Python Programming',
-          facilitator: facilitatorName,
-          practicalActivity: 'Write an interactive greeting & learner ID badge formatter script',
-        },
-        {
-          id: 'tt_slot_w4_tue',
-          dayOfWeek: 'Tuesday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Arithmetic Expressions & Type Casting',
-          learningArea: 'Python Programming',
-          facilitator: facilitatorName,
-          practicalActivity: 'Develop a school tuck-shop & fee balance calculator script',
-        },
-        {
-          id: 'tt_slot_w4_wed',
-          dayOfWeek: 'Wednesday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Conditional Branching: if, elif, else',
-          learningArea: 'Python Programming',
-          facilitator: facilitatorName,
-          practicalActivity: 'Code an automatic CBC rubric & grade categorizer tool',
-        },
-        {
-          id: 'tt_slot_w4_thu',
-          dayOfWeek: 'Thursday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'For/While Loops & Python Lists',
-          learningArea: 'Python Programming',
-          facilitator: facilitatorName,
-          practicalActivity: 'Build a class attendance tallying loop over student lists',
-        },
-        {
-          id: 'tt_slot_w4_fri',
-          dayOfWeek: 'Friday',
-          timeSlot: '08:30 - 10:30',
-          topicTitle: 'Week 4 Python Debugging & Quiz Assistant Lab',
-          learningArea: 'Practical Assessment',
-          facilitator: facilitatorName,
-          practicalActivity: 'Test and debug a 5-question console trivia game',
-        },
-      ],
-    },
-    {
-      weekNumber: 5,
-      weekLabel: 'Week 5: Artificial Intelligence & Cyber Safety',
-      startDate: '2026-11-30',
-      endDate: '2026-12-04',
-      weeklyTheme: 'Machine learning concepts, clean training datasets, algorithmic fairness, and online safety',
-      topics: [
-        {
-          id: 'tt_slot_w5_mon',
-          dayOfWeek: 'Monday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Rule-Based Programs vs. Machine Learning',
-          learningArea: 'Artificial Intelligence',
-          facilitator: facilitatorName,
-          practicalActivity: 'Compare explicit if-else rules against pattern classifiers',
-        },
-        {
-          id: 'tt_slot_w5_tue',
-          dayOfWeek: 'Tuesday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Training Data, Features & Bias Prevention',
-          learningArea: 'Artificial Intelligence',
-          facilitator: facilitatorName,
-          practicalActivity: 'Curate balanced leaf/crop sample labels and inspect errors',
-        },
-        {
-          id: 'tt_slot_w5_wed',
-          dayOfWeek: 'Wednesday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Password Hygiene & Phishing Defense',
-          learningArea: 'Digital Literacy',
-          facilitator: facilitatorName,
-          practicalActivity: 'Audit sample login prompts and design strong passphrase strategies',
-        },
-        {
-          id: 'tt_slot_w5_thu',
-          dayOfWeek: 'Thursday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Real-World AI Applications in Kenyan Agriculture & Health',
-          learningArea: 'Artificial Intelligence',
-          facilitator: facilitatorName,
-          practicalActivity: 'Design a community problem-statement poster for an AI helper',
-        },
-        {
-          id: 'tt_slot_w5_fri',
-          dayOfWeek: 'Friday',
-          timeSlot: '08:30 - 10:30',
-          topicTitle: 'Week 5 Ethical Tech Debate & Vision Demo',
-          learningArea: 'Practical Assessment',
-          facilitator: facilitatorName,
-          practicalActivity: 'Team debate on responsible student AI usage',
-        },
-      ],
-    },
-    {
-      weekNumber: 6,
-      weekLabel: 'Week 6: Holiday Capstone Project & Demo Day',
-      startDate: '2026-12-07',
-      endDate: '2026-12-11',
-      weeklyTheme: 'Team capstone creation, testing, portfolio polish, and Sangurur Holiday Bootcamp Showcase',
-      topics: [
-        {
-          id: 'tt_slot_w6_mon',
-          dayOfWeek: 'Monday',
-          timeSlot: '08:30 - 10:30',
-          topicTitle: 'Capstone Blueprint & Track Selection (Scratch, Web, or Python)',
-          learningArea: 'Capstone Studio',
-          facilitator: facilitatorName,
-          practicalActivity: 'Draft team project storyboard and milestone checklist',
-        },
-        {
-          id: 'tt_slot_w6_tue',
-          dayOfWeek: 'Tuesday',
-          timeSlot: '08:30 - 10:30',
-          topicTitle: 'Core Build Sprint & Peer Pair-Programming',
-          learningArea: 'Capstone Studio',
-          facilitator: facilitatorName,
-          practicalActivity: 'Implement core project features with teacher check-ins',
-        },
-        {
-          id: 'tt_slot_w6_wed',
-          dayOfWeek: 'Wednesday',
-          timeSlot: '08:30 - 10:30',
-          topicTitle: 'Usability Testing, Bug Fixing & Documentation',
-          learningArea: 'Capstone Studio',
-          facilitator: facilitatorName,
-          practicalActivity: 'Cross-test classmate projects and log defect fixes',
-        },
-        {
-          id: 'tt_slot_w6_thu',
-          dayOfWeek: 'Thursday',
-          timeSlot: '08:30 - 10:30',
-          topicTitle: 'Presentation Deck & Live Demo Rehearsal',
-          learningArea: 'Capstone Studio',
-          facilitator: facilitatorName,
-          practicalActivity: 'Rehearse 3-minute student showcase pitches',
-        },
-        {
-          id: 'tt_slot_w6_fri',
-          dayOfWeek: 'Friday',
-          timeSlot: '09:00 - 12:00',
-          topicTitle: 'Nov/Dec Holiday Demo Day & Certificate Awards',
-          learningArea: 'Showcase & Certification',
-          facilitator: facilitatorName,
-          practicalActivity: 'Live project demonstrations & Bootcamp Mastery Certificates',
-        },
-      ],
-    },
-  ];
-}
-
-export function isUpperJuniorSeniorTrack(
-  classContext?: Pick<CohortClass, 'name' | 'gradeBand' | 'code' | 'curriculumId'> | null,
-  cohort?: Pick<Cohort, 'learningLevel' | 'name' | 'curriculumId'> | null
-): boolean {
-  if (
-    classContext?.curriculumId === UPPER_JUNIOR_SENIOR_CURRICULUM_ID ||
-    (!classContext && cohort?.curriculumId === UPPER_JUNIOR_SENIOR_CURRICULUM_ID)
-  ) {
-    return true;
-  }
-
-  const rawText = classContext
-    ? `${classContext.name || ''} ${classContext.gradeBand || ''} ${classContext.code || ''}`
-    : `${cohort?.learningLevel || ''} ${cohort?.name || ''}`;
-  const text = rawText.toLowerCase();
-
-  const matchesTrack =
-    text.includes('upper primary') ||
-    text.includes('upper_primary') ||
-    text.includes('junior') ||
-    text.includes('senior') ||
-    text.includes('jss') ||
-    text.includes('secondary') ||
-    /\bgrade\s*(4|5|6|7|8|9|10|11|12)\b/.test(text) ||
-    /\bform\s*(1|2|3|4)\b/.test(text);
-
-  if (matchesTrack) return true;
-  if (text.includes('lower primary') || text.includes('play group') || text.includes('early years')) {
-    return false;
-  }
-  return false;
-}
-
-function buildUpperJuniorSeniorWeekTemplates(facilitatorName: string): Array<{
-  weekNumber: number;
-  weekLabel: string;
-  startDate: string;
-  endDate: string;
-  weeklyTheme: string;
-  topics: TimetableTopicSlot[];
-}> {
-  return [
-    {
-      weekNumber: 1,
-      weekLabel: 'Week 1: Office Production and MS Azure',
-      startDate: '2026-11-02',
-      endDate: '2026-11-06',
-      weeklyTheme: '2–6 November • Microsoft Office productivity (Word, Excel, PowerPoint) and MS Azure cloud basics',
-      topics: [
-        {
-          id: 'tt_ujs_w1_mon',
-          dayOfWeek: 'Monday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Introduction to Microsoft Office',
-          learningArea: 'Office Production and MS Azure',
-          facilitator: facilitatorName,
-          practicalActivity: 'Identify Word, Excel and PowerPoint',
-          curriculumTopicId: 'top-ujs-w1-mon',
-        },
-        {
-          id: 'tt_ujs_w1_tue',
-          dayOfWeek: 'Tuesday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Microsoft Word',
-          learningArea: 'Office Production and MS Azure',
-          facilitator: facilitatorName,
-          practicalActivity: 'Type and format a document',
-          curriculumTopicId: 'top-ujs-w1-tue',
-        },
-        {
-          id: 'tt_ujs_w1_wed',
-          dayOfWeek: 'Wednesday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Microsoft Excel',
-          learningArea: 'Office Production and MS Azure',
-          facilitator: facilitatorName,
-          practicalActivity: 'Create a table and use formulas',
-          curriculumTopicId: 'top-ujs-w1-wed',
-        },
-        {
-          id: 'tt_ujs_w1_thu',
-          dayOfWeek: 'Thursday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Microsoft PowerPoint',
-          learningArea: 'Office Production and MS Azure',
-          facilitator: facilitatorName,
-          practicalActivity: 'Create 5 presentation slides',
-          curriculumTopicId: 'top-ujs-w1-thu',
-        },
-        {
-          id: 'tt_ujs_w1_fri',
-          dayOfWeek: 'Friday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Introduction to MS Azure',
-          learningArea: 'Office Production and MS Azure',
-          facilitator: facilitatorName,
-          practicalActivity: 'Explore cloud computing and Azure services',
-          curriculumTopicId: 'top-ujs-w1-fri',
-        },
-      ],
-    },
-    {
-      weekNumber: 2,
-      weekLabel: 'Week 2: Artificial Intelligence and C Programming',
-      startDate: '2026-11-09',
-      endDate: '2026-11-13',
-      weeklyTheme: '9–13 November • Introduction to AI applications and C programming fundamentals',
-      topics: [
-        {
-          id: 'tt_ujs_w2_mon',
-          dayOfWeek: 'Monday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Introduction to Artificial Intelligence',
-          learningArea: 'Artificial Intelligence and C Programming',
-          facilitator: facilitatorName,
-          practicalActivity: 'Identify examples of AI',
-          curriculumTopicId: 'top-ujs-w2-mon',
-        },
-        {
-          id: 'tt_ujs_w2_tue',
-          dayOfWeek: 'Tuesday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Applications of AI',
-          learningArea: 'Artificial Intelligence and C Programming',
-          facilitator: facilitatorName,
-          practicalActivity: 'Explore AI tools and their uses',
-          curriculumTopicId: 'top-ujs-w2-tue',
-        },
-        {
-          id: 'tt_ujs_w2_wed',
-          dayOfWeek: 'Wednesday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Introduction to C programming',
-          learningArea: 'Artificial Intelligence and C Programming',
-          facilitator: facilitatorName,
-          practicalActivity: 'Write your first C program',
-          curriculumTopicId: 'top-ujs-w2-wed',
-        },
-        {
-          id: 'tt_ujs_w2_thu',
-          dayOfWeek: 'Thursday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Variables and data types in C',
-          learningArea: 'Artificial Intelligence and C Programming',
-          facilitator: facilitatorName,
-          practicalActivity: 'Create a simple calculator',
-          curriculumTopicId: 'top-ujs-w2-thu',
-        },
-        {
-          id: 'tt_ujs_w2_fri',
-          dayOfWeek: 'Friday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Conditions and loops in C',
-          learningArea: 'Artificial Intelligence and C Programming',
-          facilitator: facilitatorName,
-          practicalActivity: 'Build a number guessing game',
-          curriculumTopicId: 'top-ujs-w2-fri',
-        },
-      ],
-    },
-    {
-      weekNumber: 3,
-      weekLabel: 'Week 3: C++ and Arduino Programming',
-      startDate: '2026-11-16',
-      endDate: '2026-11-20',
-      weeklyTheme: '16–20 November • C++ programming logic and hands-on Arduino hardware control',
-      topics: [
-        {
-          id: 'tt_ujs_w3_mon',
-          dayOfWeek: 'Monday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Introduction to C++',
-          learningArea: 'C++ and Arduino Programming',
-          facilitator: facilitatorName,
-          practicalActivity: 'Print your name using C++',
-          curriculumTopicId: 'top-ujs-w3-mon',
-        },
-        {
-          id: 'tt_ujs_w3_tue',
-          dayOfWeek: 'Tuesday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Variables and operators',
-          learningArea: 'C++ and Arduino Programming',
-          facilitator: facilitatorName,
-          practicalActivity: 'Perform arithmetic operations',
-          curriculumTopicId: 'top-ujs-w3-tue',
-        },
-        {
-          id: 'tt_ujs_w3_wed',
-          dayOfWeek: 'Wednesday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Conditions and loops',
-          learningArea: 'C++ and Arduino Programming',
-          facilitator: facilitatorName,
-          practicalActivity: 'Print stars and triangles',
-          curriculumTopicId: 'top-ujs-w3-wed',
-        },
-        {
-          id: 'tt_ujs_w3_thu',
-          dayOfWeek: 'Thursday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Introduction to Arduino',
-          learningArea: 'C++ and Arduino Programming',
-          facilitator: facilitatorName,
-          practicalActivity: 'Identify Arduino board components',
-          curriculumTopicId: 'top-ujs-w3-thu',
-        },
-        {
-          id: 'tt_ujs_w3_fri',
-          dayOfWeek: 'Friday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Arduino programming',
-          learningArea: 'C++ and Arduino Programming',
-          facilitator: facilitatorName,
-          practicalActivity: 'Blink an LED',
-          curriculumTopicId: 'top-ujs-w3-fri',
-        },
-      ],
-    },
-    {
-      weekNumber: 4,
-      weekLabel: 'Week 4: DBMS and Database',
-      startDate: '2026-11-23',
-      endDate: '2026-11-27',
-      weeklyTheme: '23–27 November • Databases, DBMS exploration, and SQL table operations',
-      topics: [
-        {
-          id: 'tt_ujs_w4_mon',
-          dayOfWeek: 'Monday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Introduction to databases',
-          learningArea: 'DBMS and Database',
-          facilitator: facilitatorName,
-          practicalActivity: 'Identify database applications',
-          curriculumTopicId: 'top-ujs-w4-mon',
-        },
-        {
-          id: 'tt_ujs_w4_tue',
-          dayOfWeek: 'Tuesday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Introduction to DBMS',
-          learningArea: 'DBMS and Database',
-          facilitator: facilitatorName,
-          practicalActivity: 'Explore database management',
-          curriculumTopicId: 'top-ujs-w4-tue',
-        },
-        {
-          id: 'tt_ujs_w4_wed',
-          dayOfWeek: 'Wednesday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'SQL and CREATE TABLE',
-          learningArea: 'DBMS and Database',
-          facilitator: facilitatorName,
-          practicalActivity: 'Create a students table',
-          curriculumTopicId: 'top-ujs-w4-wed',
-        },
-        {
-          id: 'tt_ujs_w4_thu',
-          dayOfWeek: 'Thursday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'INSERT, SELECT and UPDATE',
-          learningArea: 'DBMS and Database',
-          facilitator: facilitatorName,
-          practicalActivity: 'Add and retrieve student records',
-          curriculumTopicId: 'top-ujs-w4-thu',
-        },
-        {
-          id: 'tt_ujs_w4_fri',
-          dayOfWeek: 'Friday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'DELETE and database operations',
-          learningArea: 'DBMS and Database',
-          facilitator: facilitatorName,
-          practicalActivity: 'Build a simple student database',
-          curriculumTopicId: 'top-ujs-w4-fri',
-        },
-      ],
-    },
-    {
-      weekNumber: 5,
-      weekLabel: 'Week 5: Python, Java and JavaScript',
-      startDate: '2026-11-30',
-      endDate: '2026-12-04',
-      weeklyTheme: '30 November–4 December • Multi-language coding with Python, Java, and interactive JavaScript',
-      topics: [
-        {
-          id: 'tt_ujs_w5_mon',
-          dayOfWeek: 'Monday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Introduction to Python',
-          learningArea: 'Python, Java and JavaScript',
-          facilitator: facilitatorName,
-          practicalActivity: 'Print Hello World',
-          curriculumTopicId: 'top-ujs-w5-mon',
-        },
-        {
-          id: 'tt_ujs_w5_tue',
-          dayOfWeek: 'Tuesday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Python variables and operators',
-          learningArea: 'Python, Java and JavaScript',
-          facilitator: facilitatorName,
-          practicalActivity: 'Build a calculator',
-          curriculumTopicId: 'top-ujs-w5-tue',
-        },
-        {
-          id: 'tt_ujs_w5_wed',
-          dayOfWeek: 'Wednesday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Introduction to Java',
-          learningArea: 'Python, Java and JavaScript',
-          facilitator: facilitatorName,
-          practicalActivity: 'Write a simple Java program',
-          curriculumTopicId: 'top-ujs-w5-wed',
-        },
-        {
-          id: 'tt_ujs_w5_thu',
-          dayOfWeek: 'Thursday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Introduction to JavaScript',
-          learningArea: 'Python, Java and JavaScript',
-          facilitator: facilitatorName,
-          practicalActivity: 'Display messages on a webpage',
-          curriculumTopicId: 'top-ujs-w5-thu',
-        },
-        {
-          id: 'tt_ujs_w5_fri',
-          dayOfWeek: 'Friday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'JavaScript functions and events',
-          learningArea: 'Python, Java and JavaScript',
-          facilitator: facilitatorName,
-          practicalActivity: 'Create an interactive button',
-          curriculumTopicId: 'top-ujs-w5-fri',
-        },
-      ],
-    },
-    {
-      weekNumber: 6,
-      weekLabel: 'Week 6: Libraries and Projects',
-      startDate: '2026-12-07',
-      endDate: '2026-12-11',
-      weeklyTheme: '7–11 December • Programming libraries, project planning, development, and presentation prep',
-      topics: [
-        {
-          id: 'tt_ujs_w6_mon',
-          dayOfWeek: 'Monday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Introduction to programming libraries',
-          learningArea: 'Libraries and Projects',
-          facilitator: facilitatorName,
-          practicalActivity: 'Explore useful libraries',
-          curriculumTopicId: 'top-ujs-w6-mon',
-        },
-        {
-          id: 'tt_ujs_w6_tue',
-          dayOfWeek: 'Tuesday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Using libraries',
-          learningArea: 'Libraries and Projects',
-          facilitator: facilitatorName,
-          practicalActivity: 'Import and use a library',
-          curriculumTopicId: 'top-ujs-w6-tue',
-        },
-        {
-          id: 'tt_ujs_w6_wed',
-          dayOfWeek: 'Wednesday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Project planning',
-          learningArea: 'Libraries and Projects',
-          facilitator: facilitatorName,
-          practicalActivity: 'Choose and plan your project',
-          curriculumTopicId: 'top-ujs-w6-wed',
-        },
-        {
-          id: 'tt_ujs_w6_thu',
-          dayOfWeek: 'Thursday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Project development',
-          learningArea: 'Libraries and Projects',
-          facilitator: facilitatorName,
-          practicalActivity: 'Build your project',
-          curriculumTopicId: 'top-ujs-w6-thu',
-        },
-        {
-          id: 'tt_ujs_w6_fri',
-          dayOfWeek: 'Friday',
-          timeSlot: '08:30 - 10:00',
-          topicTitle: 'Project testing and preparation',
-          learningArea: 'Libraries and Projects',
-          facilitator: facilitatorName,
-          practicalActivity: 'Test and prepare your presentation',
-          curriculumTopicId: 'top-ujs-w6-fri',
-        },
-      ],
-    },
-  ];
-}
+// Timetable templates imported from ../utils/defaultTimetableTemplates
 
 export async function seedNovDecHolidayTimetable(
   cohort: Cohort,
@@ -2428,7 +1804,7 @@ export async function createLearnerDirect(params: {
       username: digitalId,
       gender: params.gender && validGenders.has(params.gender) ? params.gender : null,
       age: validAge,
-      schoolName: params.schoolName?.trim() || 'Sangurur Comprehensive School',
+      schoolName: resolveCanonicalSchoolName(params.schoolName),
       grade: params.grade?.trim() || null,
       guardianContact: params.guardianContact?.trim() || null,
       assignedCohortIds: [params.cohortId],
@@ -2721,7 +2097,7 @@ export async function bulkImportLearnersDirect(params: {
             username: digitalId,
             gender: itemGenderClean || null,
             age: itemValidAge,
-            schoolName: itemSchoolClean || 'Sangurur Comprehensive School',
+            schoolName: resolveCanonicalSchoolName(itemSchoolClean),
             grade: itemGradeClean || null,
             guardianContact: itemGuardianClean || null,
             assignedCohortIds: [params.cohortId],
@@ -3053,7 +2429,7 @@ export async function updateLearnerDirect(params: {
       ? Array.from(new Set([...existingClasses, resolvedClassId])).slice(0, 20)
       : existingClasses;
 
-    const normalizedSchool = params.schoolName?.trim() || 'Sangurur Comprehensive School';
+    const normalizedSchool = resolveCanonicalSchoolName(params.schoolName);
     const normalizedGrade = params.grade?.trim() || null;
     const normalizedStatus = params.status || (existingLearner.status as 'ACTIVE' | 'INACTIVE' | 'ARCHIVED') || 'ACTIVE';
     const nowIso = new Date().toISOString();
@@ -3426,6 +2802,7 @@ export interface BatchRegisterEntryInput {
   status: AttendanceStatus;
   didStudy?: boolean;
   nonStudyReason?: string | null;
+  understandingLevel?: UnderstandingLevel | null;
   teacherNote?: string;
 }
 
@@ -3470,6 +2847,7 @@ export async function markBatchAttendance(
           status: e.status,
           didStudy: e.didStudy,
           nonStudyReason: e.nonStudyReason,
+          understandingLevel: e.understandingLevel ?? undefined,
           teacherNote: e.teacherNote,
         })),
       }),
@@ -3522,9 +2900,34 @@ export async function markBatchAttendance(
   let createdCount = 0;
   let updatedCount = 0;
   let skippedCount = 0;
+  const understandingCounts: Record<UnderstandingLevel, number> = {
+    excellent: 0,
+    good: 0,
+    fair: 0,
+    needs_support: 0,
+  };
   const errors: string[] = [];
 
   try {
+    const [cohortSnap, memberSnap, ttSnap, levelSnap, classSnap] = await Promise.all([
+      getDoc(doc(db, 'cohorts', params.cohortId)).catch(() => null),
+      getDocs(query(collection(db, 'cohortMembers'), where('cohortId', '==', params.cohortId))).catch(() => null),
+      getDocs(query(collection(db, 'weeklyTimetables'), where('cohortId', '==', params.cohortId))).catch(() => null),
+      getDocs(query(collection(db, 'cohortLevels'), where('cohortId', '==', params.cohortId))).catch(() => null),
+      getDocs(query(collection(db, 'cohortClasses'), where('cohortId', '==', params.cohortId))).catch(() => null),
+    ]);
+    const cohortObj = cohortSnap?.exists() ? ({ ...cohortSnap.data(), id: params.cohortId } as Cohort) : null;
+    const memberByLearnerId = new Map<string, any>();
+    memberSnap?.docs.forEach((d) => {
+      const md = d.data() || {};
+      if (md.learnerId && md.status !== 'removed') {
+        memberByLearnerId.set(String(md.learnerId), md);
+      }
+    });
+    const allTtEntries = ttSnap ? ttSnap.docs.map((d) => ({ ...d.data(), id: d.id } as WeeklyTimetableEntry)) : [];
+    const cohortLevelsList = levelSnap ? levelSnap.docs.map((d) => ({ ...d.data(), id: d.id } as CohortLevel)) : [];
+    const cohortClassesList = classSnap ? classSnap.docs.map((d) => ({ ...d.data(), id: d.id } as CohortClass)) : [];
+
     for (const item of params.entries) {
       const isStudyStatus = item.status === 'present' || item.status === 'late';
       const entryDidStudy = isStudyStatus ? item.didStudy !== false : true;
@@ -3532,11 +2935,38 @@ export async function markBatchAttendance(
         isStudyStatus && !entryDidStudy
           ? String(item.nonStudyReason || cleanDefaultReason || '').trim().slice(0, 256)
           : undefined;
+      const rawUnderstanding = String(item.understandingLevel || '').trim();
+      const validUnderstanding: UnderstandingLevel | null = ['excellent', 'good', 'fair', 'needs_support'].includes(
+        rawUnderstanding
+      )
+        ? (rawUnderstanding as UnderstandingLevel)
+        : null;
 
       if (isStudyStatus && !entryDidStudy && !entryNonStudyReason) {
         errors.push(`${item.learnerName}: Reason for not studying is required.`);
         continue;
       }
+
+      const learnerSnap = await getDoc(doc(db, 'learners', item.learnerDocId)).catch(() => null);
+      const learnerData = learnerSnap?.exists() ? ({ ...learnerSnap.data(), id: item.learnerDocId } as Learner) : null;
+      const membership = memberByLearnerId.get(item.learnerDocId) || null;
+      const { entries: learnerTtEntries, resolution } = filterTimetableEntriesForLearner({
+        entries: allTtEntries,
+        learner: learnerData,
+        membership,
+        cohort: cohortObj,
+        levels: cohortLevelsList,
+        classes: cohortClassesList,
+      });
+      const alignedDay = retrieveDayTimetableLesson({ entries: learnerTtEntries, dateYmd: params.date });
+      const autoSlot = alignedDay.primarySlot;
+      const resolvedLevelId = resolution.resolvedLevel?.id || membership?.levelId || learnerData?.levelId || undefined;
+      const resolvedLevelName =
+        resolution.resolvedLevel?.name || membership?.levelName || learnerData?.levelName || resolution.tierLabel || undefined;
+      const resolvedClassId = resolution.resolvedClass?.id || membership?.classId || learnerData?.classId || undefined;
+      const resolvedClassName =
+        resolution.resolvedClass?.name || membership?.className || learnerData?.className || resolution.tierLabel || undefined;
+      const useAutoSlot = isStudyStatus && entryDidStudy && !cleanTopic && Boolean(autoSlot);
 
       const docId = `reg_${params.cohortId}_${item.learnerDocId}_${params.date}`;
       const regRef = doc(db, 'dailyRegisters', docId);
@@ -3565,9 +2995,18 @@ export async function markBatchAttendance(
           reason: noteText,
         };
 
+        const resolvedUnderstanding =
+          isStudyStatus && entryDidStudy
+            ? validUnderstanding ?? existingData.understandingLevel ?? null
+            : null;
+
         await updateDoc(regRef, {
           cohortId: params.cohortId,
           cohortCode: params.cohortCode || 'COHORT',
+          levelId: existingData.levelId ?? resolvedLevelId ?? null,
+          levelName: existingData.levelName ?? resolvedLevelName ?? null,
+          classId: existingData.classId ?? resolvedClassId ?? null,
+          className: existingData.className ?? resolvedClassName ?? null,
           learnerDocId: item.learnerDocId,
           learnerId: item.learnerId,
           learnerName: item.learnerName,
@@ -3576,13 +3015,32 @@ export async function markBatchAttendance(
           didStudy: isStudyStatus ? entryDidStudy : null,
           nonStudyReason: isStudyStatus && !entryDidStudy ? entryNonStudyReason ?? null : null,
           verificationStatus: 'corrected',
-          topicTitle: isStudyStatus && !entryDidStudy ? null : (cleanTopic ?? existingData.topicTitle ?? null),
+          topicId:
+            isStudyStatus && !entryDidStudy
+              ? null
+              : existingData.topicId ?? (useAutoSlot ? autoSlot!.id || null : null),
+          topicTitle:
+            isStudyStatus && !entryDidStudy
+              ? null
+              : cleanTopic ?? existingData.topicTitle ?? (useAutoSlot ? autoSlot!.topicTitle?.slice(0, 128) || null : null),
+          learningAreaTitle:
+            isStudyStatus && !entryDidStudy
+              ? null
+              : existingData.learningAreaTitle ?? (useAutoSlot ? autoSlot!.learningArea?.slice(0, 128) || null : null),
+          topicDescription:
+            isStudyStatus && !entryDidStudy
+              ? null
+              : existingData.topicDescription ?? (useAutoSlot ? autoSlot!.practicalActivity?.slice(0, 512) || null : null),
+          understandingLevel: resolvedUnderstanding,
           teacherNote: noteText,
           reviewedBy: params.teacherId,
           reviewedAt: nowIso,
           correctionHistory: [...prevHistory, correctionEntry],
         });
         updatedCount++;
+        if (isStudyStatus && entryDidStudy && validUnderstanding) {
+          understandingCounts[validUnderstanding] += 1;
+        }
       } else {
         await setDoc(
           regRef,
@@ -3590,6 +3048,10 @@ export async function markBatchAttendance(
             id: docId,
             cohortId: params.cohortId,
             cohortCode: params.cohortCode || 'COHORT',
+            levelId: resolvedLevelId,
+            levelName: resolvedLevelName,
+            classId: resolvedClassId,
+            className: resolvedClassName,
             learnerDocId: item.learnerDocId,
             learnerId: item.learnerId,
             learnerName: item.learnerName,
@@ -3599,7 +3061,22 @@ export async function markBatchAttendance(
             didStudy: isStudyStatus ? entryDidStudy : undefined,
             nonStudyReason: isStudyStatus && !entryDidStudy ? entryNonStudyReason : undefined,
             verificationStatus: 'verified',
-            topicTitle: isStudyStatus && !entryDidStudy ? undefined : (cleanTopic ?? undefined),
+            topicId: useAutoSlot ? autoSlot!.id || undefined : undefined,
+            topicTitle:
+              isStudyStatus && !entryDidStudy
+                ? undefined
+                : cleanTopic ?? (useAutoSlot ? autoSlot!.topicTitle?.slice(0, 128) || undefined : undefined),
+            learningAreaTitle: useAutoSlot ? autoSlot!.learningArea?.slice(0, 128) || undefined : undefined,
+            topicDescription: useAutoSlot ? autoSlot!.practicalActivity?.slice(0, 512) || undefined : undefined,
+            understandingLevel:
+              isStudyStatus && entryDidStudy ? validUnderstanding ?? undefined : undefined,
+            moduleId: useAutoSlot && alignedDay.matchedWeek ? alignedDay.matchedWeek.id : undefined,
+            moduleTitle:
+              useAutoSlot && alignedDay.matchedWeek
+                ? `Week ${alignedDay.matchedWeek.weekNumber || 1}: ${autoSlot!.dayOfWeek || alignedDay.weekday}${
+                    autoSlot!.timeSlot ? ` (${autoSlot!.timeSlot})` : ''
+                  }`.slice(0, 128)
+                : undefined,
             teacherNote: noteText,
             reviewedBy: params.teacherId,
             reviewedAt: nowIso,
@@ -3607,8 +3084,21 @@ export async function markBatchAttendance(
           })
         );
         createdCount++;
+        if (isStudyStatus && entryDidStudy && validUnderstanding) {
+          understandingCounts[validUnderstanding] += 1;
+        }
       }
     }
+
+    const understandingTotal =
+      understandingCounts.excellent +
+      understandingCounts.good +
+      understandingCounts.fair +
+      understandingCounts.needs_support;
+    const understandingSummaryText =
+      understandingTotal > 0
+        ? ` (Understanding — Exc: ${understandingCounts.excellent}, Good: ${understandingCounts.good}, Fair: ${understandingCounts.fair}, Support: ${understandingCounts.needs_support})`
+        : '';
 
     if (createdCount > 0 || updatedCount > 0) {
       await logAuditEvent({
@@ -3618,7 +3108,7 @@ export async function markBatchAttendance(
         action: 'TEACHER_MARK_BATCH_ATTENDANCE',
         targetEntity: 'dailyRegister',
         targetId: params.cohortId,
-        details: `Teacher marked whole register for ${params.cohortName || params.cohortCode} on ${params.date}: ${createdCount} created, ${updatedCount} updated, ${skippedCount} skipped.`,
+        details: `Teacher marked whole register for ${params.cohortName || params.cohortCode} on ${params.date}: ${createdCount} created, ${updatedCount} updated, ${skippedCount} skipped${understandingSummaryText}.`,
       });
     }
 
@@ -3634,3 +3124,354 @@ export async function markBatchAttendance(
     throw error;
   }
 }
+
+export async function deleteDailyRegister(
+  params: {
+    register: DailyRegister;
+    teacherId: string;
+    teacherName: string;
+    teacherRole?: string;
+  },
+  teacherToken?: string | null
+): Promise<void> {
+  let shouldFallbackToFirestore = false;
+
+  try {
+    const res = await teacherFetch('/api/attendance/delete', teacherToken, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ registerId: params.register.id }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success) {
+      return;
+    }
+    if (isAdminSdkUnavailableResponse(res.status, data) && auth.currentUser) {
+      shouldFallbackToFirestore = true;
+    } else {
+      throw new Error(data.error || `Failed to delete register entry (HTTP ${res.status})`);
+    }
+  } catch (err: any) {
+    if (err instanceof TypeError && auth.currentUser) {
+      shouldFallbackToFirestore = true;
+    } else if (!shouldFallbackToFirestore) {
+      throw err;
+    }
+  }
+
+  if (!auth.currentUser) {
+    throw new Error('Staff authentication required. Please sign in again.');
+  }
+
+  try {
+    await deleteDoc(doc(db, 'dailyRegisters', params.register.id));
+    await logAuditEvent({
+      actorId: params.teacherId,
+      actorName: params.teacherName,
+      actorRole: params.teacherRole || 'teacher',
+      action: 'DELETE_ATTENDANCE_ENTRY',
+      targetEntity: 'dailyRegister',
+      targetId: params.register.id,
+      details: `Deleted register entry for ${params.register.learnerName || params.register.learnerId} (${params.register.cohortCode}) on ${params.register.date}.`,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `dailyRegisters/${params.register.id}`);
+    throw error;
+  }
+}
+
+export async function clearCohortAttendanceRegister(
+  params: {
+    cohortId: string;
+    cohortCode?: string;
+    cohortName?: string;
+    date?: string;
+    teacherId: string;
+    teacherName: string;
+    teacherRole?: string;
+  },
+  teacherToken?: string | null
+): Promise<{ deletedCount: number }> {
+  let shouldFallbackToFirestore = false;
+
+  try {
+    const res = await teacherFetch('/api/attendance/clear-cohort', teacherToken, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        cohortId: params.cohortId,
+        date: params.date || undefined,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success) {
+      return { deletedCount: Number(data.deletedCount || 0) };
+    }
+    if (isAdminSdkUnavailableResponse(res.status, data) && auth.currentUser) {
+      shouldFallbackToFirestore = true;
+    } else {
+      throw new Error(data.error || `Failed to clear cohort attendance register (HTTP ${res.status})`);
+    }
+  } catch (err: any) {
+    if (err instanceof TypeError && auth.currentUser) {
+      shouldFallbackToFirestore = true;
+    } else if (!shouldFallbackToFirestore) {
+      throw err;
+    }
+  }
+
+  if (!auth.currentUser) {
+    throw new Error('Staff authentication required. Please sign in again.');
+  }
+
+  try {
+    const [byIdSnap, byCodeSnap] = await Promise.all([
+      getDocs(query(collection(db, 'dailyRegisters'), where('cohortId', '==', params.cohortId))).catch(() => null),
+      params.cohortCode
+        ? getDocs(query(collection(db, 'dailyRegisters'), where('cohortCode', '==', params.cohortCode))).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    const refMap = new Map<string, ReturnType<typeof doc>>();
+    const collect = (snap: typeof byIdSnap) => {
+      snap?.docs.forEach((d) => {
+        const reg = d.data() as DailyRegister;
+        if (!params.date || reg.date === params.date) {
+          refMap.set(d.id, d.ref);
+        }
+      });
+    };
+    collect(byIdSnap);
+    collect(byCodeSnap);
+
+    await Promise.all(Array.from(refMap.values()).map((ref) => deleteDoc(ref)));
+
+    await logAuditEvent({
+      actorId: params.teacherId,
+      actorName: params.teacherName,
+      actorRole: params.teacherRole || 'teacher',
+      action: 'DELETE_COHORT_REGISTER',
+      targetEntity: 'dailyRegister',
+      targetId: params.cohortId,
+      details: `Cleared ${refMap.size} attendance register ${refMap.size === 1 ? 'entry' : 'entries'} from ${params.cohortName || params.cohortCode || params.cohortId}${
+        params.date ? ` for date ${params.date}` : ' (entire registry)'
+      }.`,
+    });
+
+    return { deletedCount: refMap.size };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, 'dailyRegisters');
+    throw error;
+  }
+}
+
+export async function removeOrDeleteLearnersInCohort(
+  params: {
+    cohortId: string;
+    cohortCode?: string;
+    cohortName?: string;
+    learnerIds: string[];
+    deletePermanently?: boolean;
+    teacherId: string;
+    teacherName: string;
+    teacherRole?: string;
+  },
+  teacherToken?: string | null
+): Promise<{ processedCount: number; mode: 'deleted' | 'removed_from_cohort' }> {
+  const uniqueIds = Array.from(new Set(params.learnerIds.filter(Boolean)));
+  if (uniqueIds.length === 0) {
+    return { processedCount: 0, mode: params.deletePermanently ? 'deleted' : 'removed_from_cohort' };
+  }
+
+  let shouldFallbackToFirestore = false;
+  try {
+    const res = await teacherFetch('/api/learners/remove-from-cohort', teacherToken, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        cohortId: params.cohortId,
+        learnerIds: uniqueIds,
+        deletePermanently: Boolean(params.deletePermanently),
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success) {
+      return {
+        processedCount: Number(data.processedCount || uniqueIds.length),
+        mode: data.mode === 'deleted' ? 'deleted' : 'removed_from_cohort',
+      };
+    }
+    if (isAdminSdkUnavailableResponse(res.status, data) && auth.currentUser) {
+      shouldFallbackToFirestore = true;
+    } else {
+      throw new Error(data.error || `Failed to remove learners (HTTP ${res.status})`);
+    }
+  } catch (err: any) {
+    if (err instanceof TypeError && auth.currentUser) {
+      shouldFallbackToFirestore = true;
+    } else if (!shouldFallbackToFirestore) {
+      throw err;
+    }
+  }
+
+  if (!auth.currentUser) {
+    throw new Error('Staff authentication required. Please sign in again.');
+  }
+
+  try {
+    let processedCount = 0;
+    if (params.deletePermanently) {
+      for (const lid of uniqueIds) {
+        await deleteLearnerDirect({
+          learnerId: lid,
+          teacherId: params.teacherId,
+          teacherName: params.teacherName,
+          teacherRole: params.teacherRole,
+        });
+        processedCount++;
+      }
+      return { processedCount, mode: 'deleted' };
+    }
+
+    const [classesSnap, levelsSnap] = await Promise.all([
+      getDocs(query(collection(db, 'cohortClasses'), where('cohortId', '==', params.cohortId))).catch(() => null),
+      getDocs(query(collection(db, 'cohortLevels'), where('cohortId', '==', params.cohortId))).catch(() => null),
+    ]);
+    const cohortClassIds = new Set(classesSnap?.docs.map((c) => c.id) || []);
+    const cohortLevelIds = new Set(levelsSnap?.docs.map((l) => l.id) || []);
+    const stripTokens = new Set(
+      [params.cohortId, params.cohortCode, params.cohortName]
+        .filter(Boolean)
+        .map((v) => String(v).trim().toLowerCase())
+    );
+    const nowIso = new Date().toISOString();
+
+    for (const lid of uniqueIds) {
+      await deleteDoc(doc(db, 'cohortMembers', `mem_${params.cohortId}_${lid}`)).catch(() => {});
+      const extraMemSnap = await getDocs(
+        query(
+          collection(db, 'cohortMembers'),
+          where('cohortId', '==', params.cohortId),
+          where('learnerId', '==', lid)
+        )
+      ).catch(() => null);
+      if (extraMemSnap) {
+        await Promise.all(extraMemSnap.docs.map((d) => deleteDoc(d.ref).catch(() => {})));
+      }
+
+      const lSnap = await getDoc(doc(db, 'learners', lid));
+      if (lSnap.exists()) {
+        const lData = lSnap.data();
+        const nextCohorts = ((lData.assignedCohortIds || []) as string[]).filter(
+          (cid) => !stripTokens.has(String(cid || '').trim().toLowerCase())
+        );
+        const nextClasses = ((lData.assignedClassIds || []) as string[]).filter(
+          (clsId) => !cohortClassIds.has(clsId)
+        );
+        const clearClass = Boolean(lData.classId && cohortClassIds.has(String(lData.classId)));
+        const clearLevel = Boolean(lData.levelId && cohortLevelIds.has(String(lData.levelId)));
+
+        await updateDoc(lSnap.ref, {
+          assignedCohortIds: nextCohorts,
+          assignedClassIds: nextClasses,
+          ...(clearClass ? { classId: null, className: null } : {}),
+          ...(clearLevel ? { levelId: null, levelName: null } : {}),
+          updatedAt: nowIso,
+        });
+        processedCount++;
+      }
+    }
+
+    await logAuditEvent({
+      actorId: params.teacherId,
+      actorName: params.teacherName,
+      actorRole: params.teacherRole || 'teacher',
+      action: 'REMOVE_LEARNERS_FROM_COHORT',
+      targetEntity: 'cohortMembers',
+      targetId: params.cohortId,
+      details: `Removed ${processedCount} learner(s) from cohort ${params.cohortName || params.cohortCode || params.cohortId} while preserving their constant Digital IDs.`,
+    });
+
+    return { processedCount, mode: 'removed_from_cohort' };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, 'cohortMembers');
+    throw error;
+  }
+}
+
+/**
+ * Permanently updates duplicate schoolName variants on learner documents in Firestore
+ * using batched writes (zero extra reads; only updates documents whose schoolName changed).
+ */
+export async function mergeDuplicateSchoolsInFirestore(params: {
+  updates: Array<{ learnerId: string; newSchoolName: string }>;
+  mergedGroupSummaries: string[];
+  teacherId: string;
+  teacherName: string;
+  teacherRole?: string;
+}): Promise<{ updatedCount: number }> {
+  if (!auth.currentUser) {
+    throw new Error(
+      'Staff Firebase authentication is required to update school names in the database. Please sign in again.'
+    );
+  }
+
+  // Deduplicate by learnerId and sanitize length to satisfy firestore.rules (<= 128 chars)
+  const deduped = new Map<string, string>();
+  for (const item of params.updates) {
+    const id = String(item.learnerId || '').trim();
+    const school = String(item.newSchoolName || '')
+      .trim()
+      .replace(/\s+/g, ' ')
+      .slice(0, 128);
+    if (id && school) {
+      deduped.set(id, school);
+    }
+  }
+
+  const entries = Array.from(deduped.entries());
+  if (entries.length === 0) {
+    return { updatedCount: 0 };
+  }
+
+  const nowIso = new Date().toISOString();
+  const BATCH_LIMIT = 400;
+  let updatedCount = 0;
+
+  try {
+    for (let i = 0; i < entries.length; i += BATCH_LIMIT) {
+      const slice = entries.slice(i, i + BATCH_LIMIT);
+      const batch = writeBatch(db);
+      for (const [learnerId, schoolName] of slice) {
+        batch.update(doc(db, 'learners', learnerId), {
+          schoolName,
+          updatedAt: nowIso,
+        });
+      }
+      await batch.commit();
+      updatedCount += slice.length;
+    }
+
+    const summaryText = params.mergedGroupSummaries.slice(0, 8).join('; ');
+    const moreText =
+      params.mergedGroupSummaries.length > 8
+        ? ` (+${params.mergedGroupSummaries.length - 8} more)`
+        : '';
+
+    await logAuditEvent({
+      actorId: params.teacherId,
+      actorName: params.teacherName,
+      actorRole: params.teacherRole || 'teacher',
+      action: 'MERGE_DUPLICATE_SCHOOLS',
+      targetEntity: 'learners',
+      targetId: 'school_deduplication',
+      details: `Merged duplicate school names across ${updatedCount} learner record(s): ${summaryText}${moreText}.`,
+    }).catch(() => {});
+
+    return { updatedCount };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, 'learners');
+    throw error;
+  }
+}
+

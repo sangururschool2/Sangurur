@@ -16,7 +16,18 @@ import {
   computeCohortComparison,
   matchesHolidayKeyword,
   isLearnerInCohort,
+  doesRegisterBelongToCohort,
+  sortCohortsChronologically,
 } from '../../utils/cohortUtils';
+import {
+  groupDuplicateSchools,
+  formatCleanSchoolName,
+} from '../../utils/learnerMatchUtils';
+import {
+  computeGenderCounts,
+  normalizeGenderCategory,
+} from '../../utils/weeklyReportSummaryUtils';
+import { mergeDuplicateSchoolsInFirestore } from '../../services/dataService';
 import { ResponsiveModal } from '../common/ResponsiveUI';
 import {
   Users,
@@ -40,6 +51,8 @@ import {
   Minus,
   BarChart3,
   CalendarRange,
+  GitMerge,
+  Loader2,
 } from 'lucide-react';
 import {
   BarChart,
@@ -59,10 +72,15 @@ interface TeacherDashboardProps {
   cohortClasses?: CohortClass[];
   learners: Learner[];
   registers: DailyRegister[];
+  currentTeacherId?: string;
+  currentTeacherName?: string;
+  currentTeacherRole?: string;
+  onRefresh?: () => Promise<void> | void;
   onNavigate: (tab: TeacherTab) => void;
   onVerifyRegister: (regId: string) => Promise<void> | void;
   onSelectGradeFilter?: (levelFilter: string) => void;
   onSelectSchoolFilter?: (schoolFilter: string) => void;
+  onSelectGenderFilter?: (genderFilter: string) => void;
   onOpenCohortRegistry?: (cohortId: string) => void;
   onOpenCohortRegister?: (cohortId: string) => void;
 }
@@ -73,10 +91,15 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   cohortClasses = [],
   learners,
   registers,
+  currentTeacherId = 'teacher_staff',
+  currentTeacherName = 'Staff Teacher',
+  currentTeacherRole = 'teacher',
+  onRefresh,
   onNavigate,
   onVerifyRegister,
   onSelectGradeFilter,
   onSelectSchoolFilter,
+  onSelectGenderFilter,
   onOpenCohortRegistry,
   onOpenCohortRegister,
 }) => {
@@ -88,30 +111,119 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     day: '2-digit',
   }).format(new Date());
 
-  const todayRegisters = registers.filter((r) => r.date === nairobiToday);
+  const todayRegisters = useMemo(
+    () => registers.filter((r) => r.date === nairobiToday),
+    [registers, nairobiToday]
+  );
+
+  const orderedCohorts = useMemo(() => sortCohortsChronologically(cohorts), [cohorts]);
+
+  const defaultCurrentCohort = useMemo(() => {
+    if (orderedCohorts.length === 0) return null;
+    const activePool = orderedCohorts.filter((c) => c.status === 'active');
+    const pool = activePool.length > 0 ? activePool : orderedCohorts;
+
+    const inDateWindow = (c: Cohort) =>
+      Boolean(c.startDate && c.endDate && c.startDate <= nairobiToday && c.endDate >= nairobiToday);
+    const hasTodayEntries = (c: Cohort) =>
+      todayRegisters.some((r) => doesRegisterBelongToCohort(r, c));
+
+    // 1. Active cohort running today with today's check-ins
+    const activeTodayWithEntries = [...pool]
+      .reverse()
+      .find((c) => inDateWindow(c) && hasTodayEntries(c));
+    if (activeTodayWithEntries) return activeTodayWithEntries;
+
+    // 2. Cohort with today's check-ins
+    const anyWithTodayEntries = [...pool].reverse().find((c) => hasTodayEntries(c));
+    if (anyWithTodayEntries) return anyWithTodayEntries;
+
+    // 3. Active cohort whose date range spans today
+    const activeInWindow = [...pool].reverse().find((c) => inDateWindow(c));
+    if (activeInWindow) return activeInWindow;
+
+    // 4. Latest active (or overall latest) cohort chronologically (e.g. Nov/Dec Bootcamp)
+    return pool[pool.length - 1];
+  }, [orderedCohorts, todayRegisters, nairobiToday]);
+
+  const [selectedTodayCohortId, setSelectedTodayCohortId] = useState<string>('');
+
+  useEffect(() => {
+    if (orderedCohorts.length === 0) {
+      setSelectedTodayCohortId('');
+      return;
+    }
+    setSelectedTodayCohortId((prev) => {
+      if (prev && orderedCohorts.some((c) => c.id === prev)) return prev;
+      return defaultCurrentCohort?.id || orderedCohorts[orderedCohorts.length - 1].id;
+    });
+  }, [orderedCohorts, defaultCurrentCohort]);
+
+  const currentTodayCohort = useMemo(
+    () => orderedCohorts.find((c) => c.id === selectedTodayCohortId) || defaultCurrentCohort || null,
+    [orderedCohorts, selectedTodayCohortId, defaultCurrentCohort]
+  );
 
   // Key stats
   const totalCohorts = cohorts.length;
   const activeCohorts = cohorts.filter((c) => c.status === 'active').length;
   const totalLearners = learners.length;
+  const genderStats = useMemo(() => computeGenderCounts(learners), [learners]);
+  const cohortGenderMap = useMemo(() => {
+    const map = new Map<string, { male: number; female: number }>();
+    for (const c of cohorts) {
+      const members = learners.filter((l) => isLearnerInCohort(l, c));
+      let male = 0;
+      let female = 0;
+      for (const m of members) {
+        const g = normalizeGenderCategory(m.gender);
+        if (g === 'male') male++;
+        else if (g === 'female') female++;
+      }
+      map.set(c.id, { male, female });
+    }
+    return map;
+  }, [cohorts, learners]);
 
-  const presentCount = todayRegisters.filter((r) => r.status === 'present').length;
-  const lateCount = todayRegisters.filter((r) => r.status === 'late').length;
-  const absentCount = todayRegisters.filter((r) => r.status === 'absent').length;
-  const excusedCount = todayRegisters.filter((r) => r.status === 'excused').length;
+  const currentCohortLearners = useMemo(
+    () =>
+      currentTodayCohort
+        ? learners.filter((l) => isLearnerInCohort(l, currentTodayCohort))
+        : learners,
+    [currentTodayCohort, learners]
+  );
+  const currentCohortTotalLearners = currentCohortLearners.length;
+
+  const todayCohortRegisters = useMemo(
+    () =>
+      currentTodayCohort
+        ? todayRegisters.filter((r) => doesRegisterBelongToCohort(r, currentTodayCohort))
+        : todayRegisters,
+    [currentTodayCohort, todayRegisters]
+  );
+
+  const presentCount = todayCohortRegisters.filter((r) => r.status === 'present').length;
+  const lateCount = todayCohortRegisters.filter((r) => r.status === 'late').length;
+  const absentCount = todayCohortRegisters.filter((r) => r.status === 'absent').length;
+  const excusedCount = todayCohortRegisters.filter((r) => r.status === 'excused').length;
 
   const uniquePresentOrLateLearners = new Set(
-    todayRegisters
+    todayCohortRegisters
       .filter((r) => r.status === 'present' || r.status === 'late')
-      .map((r) => r.learnerDocId)
+      .map((r) => r.learnerDocId || r.learnerId)
   ).size;
+
+  const todayAttendancePct =
+    currentCohortTotalLearners > 0
+      ? Math.round((uniquePresentOrLateLearners / currentCohortTotalLearners) * 100)
+      : 0;
 
   const pendingReviews = registers.filter((r) => r.verificationStatus === 'pending_verification');
   const learnersRequiringSupport = registers.filter(
     (r) => r.understandingLevel === 'needs_support'
   );
 
-  // Chart data: Attendance Today
+  // Chart data: Attendance Today (for Current Cohort)
   const attendanceChartData = [
     { name: 'Present', count: presentCount, color: '#10b981' },
     { name: 'Late', count: lateCount, color: '#f59e0b' },
@@ -191,36 +303,111 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     color: bandColors[band.key].bar,
   }));
 
-  const schoolsBreakdown = useMemo(() => {
-    const groups = new Map<string, { name: string; count: number }>();
-    learners.forEach((l) => {
-      const raw = (l.schoolName || 'Sangurur Comprehensive School').trim().replace(/\s+/g, ' ');
-      const displayName = raw || 'Sangurur Comprehensive School';
-      const key = displayName.toLowerCase();
-      const existing = groups.get(key);
-      if (existing) {
-        existing.count += 1;
-        // Prefer properly capitalized display name if the first encountered was all lowercase
-        if (existing.name === existing.name.toLowerCase() && displayName !== displayName.toLowerCase()) {
-          existing.name = displayName;
-        }
-      } else {
-        groups.set(key, { name: displayName, count: 1 });
-      }
-    });
-    const total = learners.length;
-    return Array.from(groups.values())
-      .map((item) => ({
-        ...item,
-        percentage: total > 0 ? Math.round((item.count / total) * 100) : 0,
-      }))
-      .sort((a, b) => {
-        if (b.count !== a.count) return b.count - a.count;
-        return a.name.localeCompare(b.name);
-      });
-  }, [learners]);
+  const schoolClusters = useMemo(() => groupDuplicateSchools(learners), [learners]);
+
+  const schoolsBreakdown = useMemo(
+    () =>
+      schoolClusters.map((c) => ({
+        id: c.id,
+        name: c.canonicalName,
+        count: c.totalCount,
+        percentage: c.percentage,
+        variantCount: c.variants.length,
+        hasDuplicates: c.hasDuplicates,
+        variants: c.variants,
+      })),
+    [schoolClusters]
+  );
+
+  const duplicateSchoolClusters = useMemo(
+    () => schoolClusters.filter((c) => c.hasDuplicates),
+    [schoolClusters]
+  );
+
+  const totalDuplicateVariantsToRemove = useMemo(
+    () =>
+      duplicateSchoolClusters.reduce(
+        (sum, c) => sum + Math.max(c.variants.length - 1, c.learnersNeedingUpdate.length > 0 ? 1 : 0),
+        0
+      ),
+    [duplicateSchoolClusters]
+  );
+
+  const totalLearnersWithDuplicateSchool = useMemo(
+    () => duplicateSchoolClusters.reduce((sum, c) => sum + c.learnersNeedingUpdate.length, 0),
+    [duplicateSchoolClusters]
+  );
 
   const distinctSchoolsCount = schoolsBreakdown.length;
+
+  const [showMergeSchoolsModal, setShowMergeSchoolsModal] = useState(false);
+  const [canonicalNameOverrides, setCanonicalNameOverrides] = useState<Record<string, string>>({});
+  const [mergingSchools, setMergingSchools] = useState(false);
+  const [mergeSchoolsError, setMergeSchoolsError] = useState<string | null>(null);
+  const [mergeSchoolsSuccess, setMergeSchoolsSuccess] = useState<string | null>(null);
+
+  const openMergeSchoolsModal = () => {
+    const initial: Record<string, string> = {};
+    duplicateSchoolClusters.forEach((c) => {
+      initial[c.id] = c.canonicalName;
+    });
+    setCanonicalNameOverrides(initial);
+    setMergeSchoolsError(null);
+    setMergeSchoolsSuccess(null);
+    setShowMergeSchoolsModal(true);
+  };
+
+  const handleConfirmMergeSchools = async () => {
+    setMergingSchools(true);
+    setMergeSchoolsError(null);
+    try {
+      const updates: Array<{ learnerId: string; newSchoolName: string }> = [];
+      const summaries: string[] = [];
+
+      for (const cluster of duplicateSchoolClusters) {
+        const chosenRaw = canonicalNameOverrides[cluster.id] ?? cluster.canonicalName;
+        const chosen = formatCleanSchoolName(chosenRaw);
+        const changedVariants: string[] = [];
+
+        for (const v of cluster.variants) {
+          if (v.rawName !== chosen) {
+            changedVariants.push(`"${v.rawName}"`);
+            for (const lid of v.learnerIds) {
+              updates.push({ learnerId: lid, newSchoolName: chosen });
+            }
+          }
+        }
+        if (changedVariants.length > 0) {
+          summaries.push(`${changedVariants.join(', ')} → "${chosen}"`);
+        }
+      }
+
+      if (updates.length === 0) {
+        setShowMergeSchoolsModal(false);
+        return;
+      }
+
+      const res = await mergeDuplicateSchoolsInFirestore({
+        updates,
+        mergedGroupSummaries: summaries,
+        teacherId: currentTeacherId,
+        teacherName: currentTeacherName,
+        teacherRole: currentTeacherRole,
+      });
+
+      setMergeSchoolsSuccess(
+        `Updated ${res.updatedCount} learner record${res.updatedCount === 1 ? '' : 's'} across ${summaries.length} school group${summaries.length === 1 ? '' : 's'}.`
+      );
+      if (onRefresh) {
+        await onRefresh();
+      }
+      setShowMergeSchoolsModal(false);
+    } catch (err: any) {
+      setMergeSchoolsError(err?.message || 'Failed to merge duplicate schools in Firestore.');
+    } finally {
+      setMergingSchools(false);
+    }
+  };
 
   const [topUnderstandingFilter, setTopUnderstandingFilter] = useState<'top' | 'excellent' | 'good'>('top');
   const [showAllTopTen, setShowAllTopTen] = useState(false);
@@ -526,6 +713,15 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             </div>
           </button>
 
+          <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold tabular-nums-sdlr">
+            <span className="px-2 py-0.5 rounded-md bg-sky-50 border border-sky-200 text-sky-900">
+              Male: {genderStats.male}
+            </span>
+            <span className="px-2 py-0.5 rounded-md bg-pink-50 border border-pink-200 text-pink-900">
+              Female: {genderStats.female}
+            </span>
+          </div>
+
           {cohortSummaries.length > 0 && (
             <div className="pt-1.5 border-t border-slate-100 flex flex-wrap gap-1">
               {cohortSummaries.slice(0, 3).map((s) => {
@@ -585,8 +781,19 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         </div>
 
         <div
-          onClick={() => onNavigate('attendance')}
+          onClick={() => {
+            if (currentTodayCohort && onOpenCohortRegister) {
+              onOpenCohortRegister(currentTodayCohort.id);
+            } else {
+              onNavigate('attendance');
+            }
+          }}
           className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-xs hover:border-emerald-300 transition cursor-pointer min-w-0 space-y-1"
+          title={
+            currentTodayCohort
+              ? `Present/Late today in ${currentTodayCohort.name} (${currentCohortTotalLearners} enrolled)`
+              : "Today's attendance"
+          }
         >
           <div className="flex items-center justify-between text-slate-600 gap-1">
             <span className="text-xs font-bold uppercase tracking-wider truncate">Today's Attendance</span>
@@ -594,10 +801,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           </div>
           <div className="flex items-baseline space-x-1.5 tabular-nums-sdlr">
             <p className="text-2xl font-black text-emerald-700 leading-tight">{uniquePresentOrLateLearners}</p>
-            <span className="text-sm font-semibold text-slate-600">/ {totalLearners}</span>
+            <span className="text-sm font-semibold text-slate-600">/ {currentCohortTotalLearners}</span>
           </div>
-          <p className="text-xs text-slate-600 font-medium truncate">
-            Unique checked in
+          <p className="text-xs text-emerald-800 font-semibold truncate">
+            {currentTodayCohort
+              ? `${currentTodayCohort.code} • ${todayAttendancePct}% present`
+              : 'Unique checked in'}
           </p>
         </div>
 
@@ -626,35 +835,203 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         </div>
       </div>
 
-      {/* Explicit Daily Attendance Status Strip: Present / Late / Absent / Excused */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-        <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
-          <div className="min-w-0">
-            <span className="text-xs font-bold uppercase text-emerald-800 block truncate">Present Today</span>
-            <span className="text-xl font-black text-emerald-950 tabular-nums-sdlr">{presentCount}</span>
+      {/* Explicit Daily Attendance Status Strip: Current Cohort Present / Late / Absent / Excused */}
+      <div className="space-y-2">
+        {currentTodayCohort && (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-1">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-slate-600">
+              <span className="uppercase tracking-wider">Today's Register ({nairobiToday}):</span>
+              <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-900 font-extrabold">
+                Current Cohort: {currentTodayCohort.name} ({currentCohortTotalLearners} enrolled)
+              </span>
+            </div>
+            {orderedCohorts.length > 1 && (
+              <div className="flex items-center gap-2 self-start sm:self-auto">
+                <label className="text-xs font-bold text-slate-500 whitespace-nowrap">
+                  Cohort Scope:
+                </label>
+                <select
+                  value={currentTodayCohort.id}
+                  onChange={(e) => setSelectedTodayCohortId(e.target.value)}
+                  className="px-2.5 py-1 bg-white border border-slate-300 rounded-lg text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-emerald-600"
+                >
+                  {orderedCohorts.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} ({c.code})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
-          <UserCheck className="w-5 h-5 text-emerald-600 shrink-0" />
+        )}
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <span className="text-xs font-bold uppercase text-emerald-800 block truncate">Present Today</span>
+              <span className="text-xl font-black text-emerald-950 tabular-nums-sdlr">{presentCount}</span>
+            </div>
+            <UserCheck className="w-5 h-5 text-emerald-600 shrink-0" />
+          </div>
+          <div className="bg-amber-50/70 border border-amber-200 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <span className="text-xs font-bold uppercase text-amber-800 block truncate">Late Today</span>
+              <span className="text-xl font-black text-amber-950 tabular-nums-sdlr">{lateCount}</span>
+            </div>
+            <Clock className="w-5 h-5 text-amber-600 shrink-0" />
+          </div>
+          <div className="bg-rose-50/70 border border-rose-200 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <span className="text-xs font-bold uppercase text-rose-800 block truncate">Absent Today</span>
+              <span className="text-xl font-black text-rose-950 tabular-nums-sdlr">{absentCount}</span>
+            </div>
+            <UserX className="w-5 h-5 text-rose-600 shrink-0" />
+          </div>
+          <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <span className="text-xs font-bold uppercase text-indigo-800 block truncate">Excused Today</span>
+              <span className="text-xl font-black text-indigo-950 tabular-nums-sdlr">{excusedCount}</span>
+            </div>
+            <ShieldAlert className="w-5 h-5 text-indigo-600 shrink-0" />
+          </div>
         </div>
-        <div className="bg-amber-50/70 border border-amber-200 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+      </div>
+
+      {/* Learner Gender Enrollment Summary: Male vs. Female */}
+      <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div className="min-w-0">
-            <span className="text-xs font-bold uppercase text-amber-800 block truncate">Late Today</span>
-            <span className="text-xl font-black text-amber-950 tabular-nums-sdlr">{lateCount}</span>
+            <div className="flex items-center space-x-2">
+              <Users className="w-5 h-5 text-blue-700 shrink-0" />
+              <h3 className="font-extrabold text-base text-slate-900">
+                Learner Gender Enrollment (Male &amp; Female)
+              </h3>
+            </div>
+            <p className="text-sm text-slate-500 mt-0.5">
+              Total registered learners by gender ({genderStats.total} total) — click Male or Female to view those learners.
+            </p>
           </div>
-          <Clock className="w-5 h-5 text-amber-600 shrink-0" />
+          <button
+            type="button"
+            onClick={() => onNavigate('reports')}
+            className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center space-x-1.5 self-start sm:self-auto shrink-0 cursor-pointer"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+            <span>Weekly Summary Reports</span>
+          </button>
         </div>
-        <div className="bg-rose-50/70 border border-rose-200 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
-          <div className="min-w-0">
-            <span className="text-xs font-bold uppercase text-rose-800 block truncate">Absent Today</span>
-            <span className="text-xl font-black text-rose-950 tabular-nums-sdlr">{absentCount}</span>
-          </div>
-          <UserX className="w-5 h-5 text-rose-600 shrink-0" />
-        </div>
-        <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
-          <div className="min-w-0">
-            <span className="text-xs font-bold uppercase text-indigo-800 block truncate">Excused Today</span>
-            <span className="text-xl font-black text-indigo-950 tabular-nums-sdlr">{excusedCount}</span>
-          </div>
-          <ShieldAlert className="w-5 h-5 text-indigo-600 shrink-0" />
+
+        <div className={`grid grid-cols-1 ${genderStats.otherOrUnspecified > 0 ? 'sm:grid-cols-3' : 'sm:grid-cols-2'} gap-3 tabular-nums-sdlr`}>
+          <button
+            type="button"
+            onClick={() => {
+              if (onSelectGenderFilter) onSelectGenderFilter('male');
+              else onNavigate('learners');
+            }}
+            className="text-left p-3.5 rounded-xl border border-sky-200 hover:border-sky-400 bg-sky-50/60 hover:bg-sky-50 transition cursor-pointer space-y-2"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-extrabold uppercase tracking-wider text-sky-900">
+                Male Learners
+              </span>
+              <span className="px-2 py-0.5 rounded-md bg-sky-100 text-sky-900 text-xs font-extrabold">
+                {genderStats.malePct}% of total
+              </span>
+            </div>
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="text-2xl sm:text-3xl font-black text-sky-950">{genderStats.male}</span>
+              <span className="text-xs font-bold text-sky-700 inline-flex items-center space-x-1">
+                <span>View Male Learners</span>
+                <ArrowUpRight className="w-3.5 h-3.5" />
+              </span>
+            </div>
+            <svg
+              viewBox="0 0 100 6"
+              preserveAspectRatio="none"
+              className="h-1.5 w-full rounded-full bg-sky-100 block overflow-hidden"
+              aria-label={`Male learners: ${genderStats.malePct}%`}
+            >
+              <rect x="0" y="0" width={genderStats.malePct} height="6" rx="3" className="fill-sky-600" />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (onSelectGenderFilter) onSelectGenderFilter('female');
+              else onNavigate('learners');
+            }}
+            className="text-left p-3.5 rounded-xl border border-pink-200 hover:border-pink-400 bg-pink-50/60 hover:bg-pink-50 transition cursor-pointer space-y-2"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-extrabold uppercase tracking-wider text-pink-900">
+                Female Learners
+              </span>
+              <span className="px-2 py-0.5 rounded-md bg-pink-100 text-pink-900 text-xs font-extrabold">
+                {genderStats.femalePct}% of total
+              </span>
+            </div>
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="text-2xl sm:text-3xl font-black text-pink-950">{genderStats.female}</span>
+              <span className="text-xs font-bold text-pink-700 inline-flex items-center space-x-1">
+                <span>View Female Learners</span>
+                <ArrowUpRight className="w-3.5 h-3.5" />
+              </span>
+            </div>
+            <svg
+              viewBox="0 0 100 6"
+              preserveAspectRatio="none"
+              className="h-1.5 w-full rounded-full bg-pink-100 block overflow-hidden"
+              aria-label={`Female learners: ${genderStats.femalePct}%`}
+            >
+              <rect x="0" y="0" width={genderStats.femalePct} height="6" rx="3" className="fill-pink-600" />
+            </svg>
+          </button>
+
+          {genderStats.otherOrUnspecified > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                if (onSelectGenderFilter) onSelectGenderFilter('other');
+                else onNavigate('learners');
+              }}
+              className="text-left p-3.5 rounded-xl border border-slate-200 hover:border-slate-400 bg-slate-50 hover:bg-slate-100/70 transition cursor-pointer space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-extrabold uppercase tracking-wider text-slate-700">
+                  Other / Unspecified
+                </span>
+                <span className="px-2 py-0.5 rounded-md bg-slate-200 text-slate-800 text-xs font-extrabold">
+                  {genderStats.otherOrUnspecifiedPct}% of total
+                </span>
+              </div>
+              <div className="flex items-baseline justify-between gap-2">
+                <span className="text-2xl sm:text-3xl font-black text-slate-900">
+                  {genderStats.otherOrUnspecified}
+                </span>
+                <span className="text-xs font-bold text-slate-600 inline-flex items-center space-x-1">
+                  <span>View Records</span>
+                  <ArrowUpRight className="w-3.5 h-3.5" />
+                </span>
+              </div>
+              <svg
+                viewBox="0 0 100 6"
+                preserveAspectRatio="none"
+                className="h-1.5 w-full rounded-full bg-slate-200 block overflow-hidden"
+                aria-label={`Other or unspecified gender: ${genderStats.otherOrUnspecifiedPct}%`}
+              >
+                <rect
+                  x="0"
+                  y="0"
+                  width={genderStats.otherOrUnspecifiedPct}
+                  height="6"
+                  rx="3"
+                  className="fill-slate-500"
+                />
+              </svg>
+            </button>
+          )}
         </div>
       </div>
 
@@ -1319,22 +1696,54 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               </h3>
             </div>
             <p className="text-sm text-slate-500 mt-0.5">
-              Number of schools from which enrolled learners are from — click any school to view and manage its students.
+              Similar and misspelled school names are automatically grouped into one school — click any school to view its students.
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={() => {
-              if (onSelectSchoolFilter) onSelectSchoolFilter('all');
-              else onNavigate('learners');
-            }}
-            className="min-h-[40px] text-sm font-bold text-teal-700 hover:text-teal-800 inline-flex items-center space-x-1 self-start sm:self-auto shrink-0 cursor-pointer"
-          >
-            <span>View All Schools</span>
-            <ArrowUpRight className="w-4 h-4" />
-          </button>
+          <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto shrink-0">
+            {duplicateSchoolClusters.length > 0 && (
+              <button
+                type="button"
+                onClick={openMergeSchoolsModal}
+                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 text-xs font-extrabold inline-flex items-center space-x-1.5 transition cursor-pointer"
+                title="Permanently replace duplicate school spellings in the database"
+              >
+                <GitMerge className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  Clean Up {totalDuplicateVariantsToRemove}{' '}
+                  {totalDuplicateVariantsToRemove === 1 ? 'Duplicate' : 'Duplicates'}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                if (onSelectSchoolFilter) onSelectSchoolFilter('all');
+                else onNavigate('learners');
+              }}
+              className="min-h-[40px] text-sm font-bold text-teal-700 hover:text-teal-800 inline-flex items-center space-x-1 shrink-0 cursor-pointer"
+            >
+              <span>View All Schools</span>
+              <ArrowUpRight className="w-4 h-4" />
+            </button>
+          </div>
         </div>
+
+        {mergeSchoolsSuccess && (
+          <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-semibold flex items-center justify-between gap-2">
+            <span className="inline-flex items-center space-x-1.5">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span>{mergeSchoolsSuccess}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setMergeSchoolsSuccess(null)}
+              className="text-emerald-700 hover:text-emerald-900 font-bold cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
 
         {schoolsBreakdown.length === 0 ? (
           <div className="p-4 text-center text-sm text-slate-500 bg-slate-50 rounded-xl border border-slate-200">
@@ -1344,7 +1753,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
             {schoolsBreakdown.map((school) => (
               <button
-                key={school.name.toLowerCase()}
+                key={school.id}
                 type="button"
                 onClick={() => {
                   if (onSelectSchoolFilter) onSelectSchoolFilter(school.name);
@@ -1353,9 +1762,16 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 className="text-left p-3 rounded-xl border border-slate-200 hover:border-teal-400 bg-slate-50/60 hover:bg-teal-50/40 transition cursor-pointer space-y-1.5 min-w-0"
               >
                 <div className="flex items-start justify-between gap-2">
-                  <span className="text-sm font-extrabold text-slate-900 leading-snug line-clamp-2 min-w-0">
-                    {school.name}
-                  </span>
+                  <div className="min-w-0">
+                    <span className="text-sm font-extrabold text-slate-900 leading-snug line-clamp-2 block">
+                      {school.name}
+                    </span>
+                    {school.variantCount > 1 && (
+                      <span className="text-[11px] font-semibold text-amber-700">
+                        Includes {school.variantCount} merged spellings
+                      </span>
+                    )}
+                  </div>
                   <span className="px-2 py-0.5 rounded-md bg-teal-100 text-teal-900 text-xs font-extrabold shrink-0 tabular-nums-sdlr">
                     {school.count} {school.count === 1 ? 'Learner' : 'Learners'}
                   </span>
@@ -1397,10 +1813,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 Today's Attendance Status Breakdown
               </h3>
               <p className="text-sm text-slate-500">
-                Live attendance across cohorts for {nairobiToday}
+                {currentTodayCohort
+                  ? `${currentTodayCohort.name} (${currentTodayCohort.code}) • ${nairobiToday}`
+                  : `Live attendance for ${nairobiToday}`}
               </p>
             </div>
-            <span className="text-sm font-bold text-slate-600 tabular-nums-sdlr shrink-0">Total: {todayRegisters.length}</span>
+            <span className="text-sm font-bold text-slate-600 tabular-nums-sdlr shrink-0">Total: {todayCohortRegisters.length}</span>
           </div>
 
           <div className="h-44 sm:h-48 w-full pt-1 min-w-0">
@@ -1809,21 +2227,26 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         }
       >
         <div className="p-4 sm:p-5 space-y-4">
-          <div className="grid grid-cols-1 xs:grid-cols-3 gap-3 tabular-nums-sdlr">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 tabular-nums-sdlr">
             <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-3.5">
               <span className="text-xs font-bold uppercase text-blue-800 block">Total Learners</span>
               <span className="text-2xl font-black text-slate-900">{totalLearners}</span>
-              <span className="block text-xs text-blue-700 mt-0.5">Unique registered students</span>
+              <span className="block text-xs text-blue-700 mt-0.5">Unique registered</span>
+            </div>
+            <div className="bg-sky-50/70 border border-sky-200 rounded-xl p-3.5">
+              <span className="text-xs font-bold uppercase text-sky-900 block">Male</span>
+              <span className="text-2xl font-black text-sky-950">{genderStats.male}</span>
+              <span className="block text-xs text-sky-700 mt-0.5">{genderStats.malePct}% of total</span>
+            </div>
+            <div className="bg-pink-50/70 border border-pink-200 rounded-xl p-3.5">
+              <span className="text-xs font-bold uppercase text-pink-900 block">Female</span>
+              <span className="text-2xl font-black text-pink-950">{genderStats.female}</span>
+              <span className="block text-xs text-pink-700 mt-0.5">{genderStats.femalePct}% of total</span>
             </div>
             <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-3.5">
               <span className="text-xs font-bold uppercase text-emerald-800 block">Cohorts</span>
               <span className="text-2xl font-black text-slate-900">{cohortSummaries.length}</span>
-              <span className="block text-xs text-emerald-700 mt-0.5">{activeCohorts} active cohorts</span>
-            </div>
-            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5">
-              <span className="text-xs font-bold uppercase text-slate-600 block">Unassigned</span>
-              <span className="text-2xl font-black text-slate-900">{unassignedLearnersCount}</span>
-              <span className="block text-xs text-slate-500 mt-0.5">Not linked to a cohort</span>
+              <span className="block text-xs text-emerald-700 mt-0.5">{activeCohorts} active • {unassignedLearnersCount} unassigned</span>
             </div>
           </div>
 
@@ -1848,6 +2271,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                     totalLearners > 0
                       ? Math.min(100, Math.round((s.enrolledCount / totalLearners) * 100))
                       : 0;
+                  const cGender = cohortGenderMap.get(s.cohort.id) || { male: 0, female: 0 };
                   return (
                     <div
                       key={s.cohort.id}
@@ -1867,6 +2291,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                               }`}
                             >
                               {s.cohort.status}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-md bg-sky-50 text-sky-900 text-xs font-bold tabular-nums-sdlr">
+                              M: {cGender.male}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-md bg-pink-50 text-pink-900 text-xs font-bold tabular-nums-sdlr">
+                              F: {cGender.female}
                             </span>
                           </div>
                           <p className="font-extrabold text-slate-900 text-sm mt-1 break-words">
@@ -1918,6 +2348,128 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                 })}
               </div>
             )}
+          </div>
+        </div>
+      </ResponsiveModal>
+
+      {/* Merge Duplicate Schools Modal */}
+      <ResponsiveModal
+        open={showMergeSchoolsModal}
+        onClose={() => {
+          if (!mergingSchools) setShowMergeSchoolsModal(false);
+        }}
+        title="Merge Duplicate Schools"
+        subtitle={`Permanently standardize ${totalLearnersWithDuplicateSchool} learner record${
+          totalLearnersWithDuplicateSchool === 1 ? '' : 's'
+        } across ${duplicateSchoolClusters.length} school group${
+          duplicateSchoolClusters.length === 1 ? '' : 's'
+        }`}
+        maxWidthClass="max-w-2xl"
+      >
+        <div className="space-y-4">
+          <p className="text-sm text-slate-600">
+            Each group below contains duplicate or misspelled names for the same school. Confirm or edit the single school name to keep, then save to update all matching learner records permanently.
+          </p>
+
+          {mergeSchoolsError && (
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-start space-x-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{mergeSchoolsError}</span>
+            </div>
+          )}
+
+          <div className="space-y-3 max-h-[55vh] overflow-y-auto pr-1">
+            {duplicateSchoolClusters.map((cluster) => {
+              const selectedName = canonicalNameOverrides[cluster.id] ?? cluster.canonicalName;
+              return (
+                <div
+                  key={cluster.id}
+                  className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-bold uppercase tracking-wide text-slate-500">
+                      Duplicate Spellings ({cluster.variants.length})
+                    </span>
+                    <span className="text-xs font-extrabold text-teal-800 bg-teal-100 px-2 py-0.5 rounded-md tabular-nums-sdlr">
+                      {cluster.totalCount} total {cluster.totalCount === 1 ? 'learner' : 'learners'}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {cluster.variants.map((v) => (
+                      <button
+                        key={v.rawName}
+                        type="button"
+                        onClick={() =>
+                          setCanonicalNameOverrides((prev) => ({
+                            ...prev,
+                            [cluster.id]: formatCleanSchoolName(v.rawName),
+                          }))
+                        }
+                        className={`px-2.5 py-1 rounded-lg text-xs font-semibold border transition cursor-pointer ${
+                          v.rawName === selectedName
+                            ? 'bg-teal-700 text-white border-teal-700'
+                            : 'bg-white text-slate-700 border-slate-300 hover:border-teal-400'
+                        }`}
+                        title="Click to use this spelling as the kept name"
+                      >
+                        {v.rawName}{' '}
+                        <span className={v.rawName === selectedName ? 'text-teal-100' : 'text-slate-400'}>
+                          ({v.count})
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="block text-xs font-bold text-slate-700">
+                      Keep this single school name:
+                    </label>
+                    <input
+                      type="text"
+                      value={selectedName}
+                      maxLength={128}
+                      onChange={(e) =>
+                        setCanonicalNameOverrides((prev) => ({
+                          ...prev,
+                          [cluster.id]: e.target.value,
+                        }))
+                      }
+                      className="w-full px-3 py-2 text-sm font-semibold text-slate-900 bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-teal-500"
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-2 border-t border-slate-200">
+            <button
+              type="button"
+              disabled={mergingSchools}
+              onClick={() => setShowMergeSchoolsModal(false)}
+              className="min-h-[42px] px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-sm font-bold cursor-pointer disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={mergingSchools}
+              onClick={handleConfirmMergeSchools}
+              className="min-h-[42px] px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-sm font-extrabold inline-flex items-center justify-center space-x-2 cursor-pointer disabled:opacity-60"
+            >
+              {mergingSchools ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Saving Merged Schools...</span>
+                </>
+              ) : (
+                <>
+                  <GitMerge className="w-4 h-4" />
+                  <span>Merge &amp; Save to Database</span>
+                </>
+              )}
+            </button>
           </div>
         </div>
       </ResponsiveModal>

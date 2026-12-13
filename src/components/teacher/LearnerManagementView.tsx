@@ -26,7 +26,11 @@ import {
   getLearnerCohortLabels,
   isCohortNovDec,
   normalizeDigitalIdLookup,
+  areSchoolsSimilar,
+  groupDuplicateSchools,
+  resolveCanonicalSchoolName,
 } from '../../utils/learnerMatchUtils';
+import { normalizeGenderCategory } from '../../utils/weeklyReportSummaryUtils';
 import {
   generatePrintableLoginSlipsPDF,
   generateSingleLoginSlipPDF,
@@ -40,6 +44,7 @@ import {
   resetLearnerPasswordDirect,
   updateLearnerDirect,
   deleteLearnerDirect,
+  removeOrDeleteLearnersInCohort,
   getWeeklyTimetable,
 } from '../../services/dataService';
 import { SchoolLogo } from '../common/SchoolLogo';
@@ -66,6 +71,7 @@ import {
   Pencil,
   Trash2,
   Users,
+  UserMinus,
 } from 'lucide-react';
 
 interface LearnerManagementViewProps {
@@ -78,6 +84,7 @@ interface LearnerManagementViewProps {
   initialGradeFilter?: string;
   initialSchoolFilter?: string;
   initialCohortFilter?: string;
+  initialGenderFilter?: string;
 }
 
 export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
@@ -90,12 +97,14 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
   initialGradeFilter = 'all',
   initialSchoolFilter = 'all',
   initialCohortFilter = 'all',
+  initialGenderFilter = 'all',
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [cohortFilter, setCohortFilter] = useState<string>(initialCohortFilter || 'all');
   const [classFilter, setClassFilter] = useState<string>('all');
   const [schoolFilter, setSchoolFilter] = useState<string>(initialSchoolFilter || 'all');
   const [gradeFilter, setGradeFilter] = useState<string>(initialGradeFilter || 'all');
+  const [genderFilter, setGenderFilter] = useState<string>(initialGenderFilter || 'all');
 
   const orderedCohorts = useMemo(() => sortCohortsChronologically(cohorts), [cohorts]);
 
@@ -121,6 +130,10 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
     setCohortFilter(initialCohortFilter || 'all');
     setClassFilter('all');
   }, [initialCohortFilter]);
+
+  useEffect(() => {
+    setGenderFilter(initialGenderFilter || 'all');
+  }, [initialGenderFilter]);
 
   // Single Registration Modal
   const [showSingleModal, setShowSingleModal] = useState(false);
@@ -196,6 +209,20 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
   const [confirmDeleteTarget, setConfirmDeleteTarget] = useState<Learner | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
+  // Multi-select & Cohort Learner Removal/Deletion state
+  const [selectedLearnerIds, setSelectedLearnerIds] = useState<string[]>([]);
+  const [batchCohortActionModal, setBatchCohortActionModal] = useState<{
+    cohort: Cohort | null;
+    learnerIds: string[];
+    mode: 'remove' | 'delete';
+    label: string;
+  } | null>(null);
+  const [processingBatchCohortAction, setProcessingBatchCohortAction] = useState(false);
+
+  useEffect(() => {
+    setSelectedLearnerIds([]);
+  }, [cohortFilter, classFilter]);
+
   // Newly Created Learner Slip Modal
   const [newlyCreatedSlip, setNewlyCreatedSlip] = useState<{
     learner: Learner;
@@ -215,19 +242,27 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
   // Stored password mapping for newly created learners
   const [newPasswordMap, setNewPasswordMap] = useState<Record<string, string>>({});
 
+  const schoolClusters = useMemo(() => groupDuplicateSchools(learners), [learners]);
+
   const distinctSchools = useMemo(() => {
-    const byKey = new Map<string, string>();
-    byKey.set('sangurur comprehensive school', 'Sangurur Comprehensive School');
-    learners.forEach((lr) => {
-      const cleaned = (lr.schoolName || 'Sangurur Comprehensive School').trim().replace(/\s+/g, ' ');
-      if (!cleaned) return;
-      const key = cleaned.toLowerCase();
-      if (!byKey.has(key)) {
-        byKey.set(key, cleaned);
+    const names = schoolClusters.map((c) => c.canonicalName);
+    if (!names.some((n) => areSchoolsSimilar(n, 'Sangurur Comprehensive School'))) {
+      names.push('Sangurur Comprehensive School');
+    }
+    return names.sort((a, b) => a.localeCompare(b));
+  }, [schoolClusters]);
+
+  const canonicalSchoolByLearnerId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const cluster of schoolClusters) {
+      for (const v of cluster.variants) {
+        for (const lid of v.learnerIds) {
+          map.set(lid, cluster.canonicalName);
+        }
       }
-    });
-    return Array.from(byKey.values()).sort((a, b) => a.localeCompare(b));
-  }, [learners]);
+    }
+    return map;
+  }, [schoolClusters]);
 
   const editCohortClasses = useMemo(
     () => cohortClasses.filter((c) => c.cohortId === editCohortId),
@@ -345,7 +380,10 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
 
   // Filter learners
   const filteredLearners = learners.filter((lr) => {
-    const lrSchool = (lr.schoolName || 'Sangurur Comprehensive School').trim().replace(/\s+/g, ' ');
+    const lrSchool =
+      canonicalSchoolByLearnerId.get(lr.id) ||
+      resolveCanonicalSchoolName(lr.schoolName, distinctSchools);
+    const lrRawSchool = (lr.schoolName || 'Sangurur Comprehensive School').trim().replace(/\s+/g, ' ');
     const assignedCohort = cohorts.find((c) => isLearnerInCohort(lr, c));
     const lrTier = classifyEducationLevel(lr.grade, assignedCohort?.learningLevel);
     const matchesSearch =
@@ -354,6 +392,7 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
       (lr.digitalId && lr.digitalId.toLowerCase().includes(searchTerm.toLowerCase())) ||
       lr.username.toLowerCase().includes(searchTerm.toLowerCase()) ||
       lrSchool.toLowerCase().includes(searchTerm.toLowerCase()) ||
+      lrRawSchool.toLowerCase().includes(searchTerm.toLowerCase()) ||
       (lr.grade && lr.grade.toLowerCase().includes(searchTerm.toLowerCase())) ||
       (lr.className && lr.className.toLowerCase().includes(searchTerm.toLowerCase())) ||
       (lr.levelName && lr.levelName.toLowerCase().includes(searchTerm.toLowerCase()));
@@ -368,13 +407,20 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
       (lr.assignedClassIds || []).includes(classFilter);
     const matchesSchool =
       schoolFilter === 'all' ||
-      lrSchool.toLowerCase() === schoolFilter.trim().replace(/\s+/g, ' ').toLowerCase();
+      lrSchool.toLowerCase() === schoolFilter.trim().replace(/\s+/g, ' ').toLowerCase() ||
+      areSchoolsSimilar(lrRawSchool, schoolFilter);
     const matchesGrade =
       gradeFilter === 'all' ||
       (gradeFilter.startsWith('level:')
         ? lrTier === gradeFilter.replace('level:', '')
         : (lr.grade || '').toLowerCase() === gradeFilter.toLowerCase());
-    return matchesSearch && matchesCohort && matchesClass && matchesSchool && matchesGrade;
+    const lrGenderCat = normalizeGenderCategory(lr.gender);
+    const matchesGender =
+      genderFilter === 'all' ||
+      (genderFilter === 'other'
+        ? lrGenderCat === 'other' || lrGenderCat === 'unspecified'
+        : lrGenderCat === genderFilter);
+    return matchesSearch && matchesCohort && matchesClass && matchesSchool && matchesGrade && matchesGender;
   });
 
   // Handle Single Learner Submission
@@ -1105,6 +1151,114 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
     }
   };
 
+  const toggleSelectLearner = (learnerId: string) => {
+    setSelectedLearnerIds((prev) =>
+      prev.includes(learnerId) ? prev.filter((id) => id !== learnerId) : [...prev, learnerId]
+    );
+  };
+
+  const visibleIds = filteredLearners.map((l) => l.id);
+  const allVisibleSelected =
+    visibleIds.length > 0 && visibleIds.every((id) => selectedLearnerIds.includes(id));
+
+  const toggleSelectAllVisible = () => {
+    if (allVisibleSelected) {
+      const visibleSet = new Set(visibleIds);
+      setSelectedLearnerIds((prev) => prev.filter((id) => !visibleSet.has(id)));
+    } else {
+      setSelectedLearnerIds(Array.from(new Set([...selectedLearnerIds, ...visibleIds])));
+    }
+  };
+
+  const executeBatchCohortLearnerAction = async () => {
+    if (!batchCohortActionModal || batchCohortActionModal.learnerIds.length === 0) return;
+    setProcessingBatchCohortAction(true);
+    setActionError(null);
+    setActionSuccess(null);
+
+    const { cohort, learnerIds, mode } = batchCohortActionModal;
+    try {
+      if (cohort) {
+        const res = await removeOrDeleteLearnersInCohort(
+          {
+            cohortId: cohort.id,
+            cohortCode: cohort.code,
+            cohortName: cohort.name,
+            learnerIds,
+            deletePermanently: mode === 'delete',
+            teacherId: teacherProfile?.uid || auth.currentUser?.uid || 'teacher_staff',
+            teacherName: teacherProfile?.fullName || 'Staff Teacher',
+            teacherRole: teacherProfile?.role,
+          },
+          teacherToken
+        );
+        setActionSuccess(
+          mode === 'delete'
+            ? `Permanently deleted ${res.processedCount} learner(s) and their associated register records.`
+            : `Removed ${res.processedCount} learner(s) from ${cohort.name} (${cohort.code}). Their constant Digital IDs remain intact.`
+        );
+      } else {
+        // No cohort selected -> permanent delete across selected learners
+        let deletedCount = 0;
+        for (const lid of learnerIds) {
+          const lrObj = learners.find((l) => l.id === lid);
+          if (!lrObj) continue;
+          let usedFallback = false;
+          try {
+            const res = await teacherFetch('/api/learners/delete', teacherToken, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ learnerId: lid }),
+            });
+            const json = await res.json().catch(() => ({}));
+            if (res.ok) {
+              deletedCount++;
+            } else if (
+              (res.status === 503 ||
+                json?.code === 'MISSING_ADMIN_SDK' ||
+                json?.code === 'MISSING_SERVICE_ACCOUNT_JSON' ||
+                json?.code === 'FIREBASE_ADMIN_AUTH_FAILED') &&
+              auth.currentUser
+            ) {
+              usedFallback = true;
+              await deleteLearnerDirect({
+                learnerId: lid,
+                teacherId: teacherProfile?.uid || auth.currentUser.uid,
+                teacherName: teacherProfile?.fullName || 'Staff Teacher',
+                teacherRole: teacherProfile?.role,
+              });
+              deletedCount++;
+            } else {
+              throw new Error(json.error || `Failed deleting ${lrObj.fullName}`);
+            }
+          } catch (apiErr: any) {
+            if (!usedFallback && apiErr instanceof TypeError && auth.currentUser) {
+              await deleteLearnerDirect({
+                learnerId: lid,
+                teacherId: teacherProfile?.uid || auth.currentUser.uid,
+                teacherName: teacherProfile?.fullName || 'Staff Teacher',
+                teacherRole: teacherProfile?.role,
+              });
+              deletedCount++;
+            } else {
+              throw apiErr;
+            }
+          }
+        }
+        setActionSuccess(`Permanently deleted ${deletedCount} selected learner(s).`);
+      }
+
+      setSelectedLearnerIds([]);
+      setBatchCohortActionModal(null);
+      await onRefresh();
+    } catch (err: any) {
+      setActionError(err?.message || 'Failed to process learner removal/deletion.');
+      setBatchCohortActionModal(null);
+    } finally {
+      setProcessingBatchCohortAction(false);
+    }
+  };
+
   // Generate Printable Login Slips
   const handleGenerateSlips = () => {
     const targetCohort = cohorts.find((c) => c.id === cohortFilter);
@@ -1269,16 +1423,41 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
                   {registers.length > 0 ? ` • ${activeCohortAttendedCount} Unique Attended` : ''}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setCohortFilter('all');
-                  setClassFilter('all');
-                }}
-                className="min-h-[36px] px-3 py-1 bg-white hover:bg-emerald-100 border border-emerald-300 text-emerald-900 rounded-lg font-bold shrink-0 self-start sm:self-auto cursor-pointer"
-              >
-                View All Cohorts
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {(() => {
+                  const cohortIds = learners
+                    .filter((l) => isLearnerInCohort(l, activeCohortRegistry))
+                    .map((l) => l.id);
+                  if (cohortIds.length === 0) return null;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setBatchCohortActionModal({
+                          cohort: activeCohortRegistry,
+                          learnerIds: cohortIds,
+                          mode: 'remove',
+                          label: `All ${cohortIds.length} learners in ${activeCohortRegistry.name}`,
+                        })
+                      }
+                      className="min-h-[36px] px-3 py-1 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-800 rounded-lg font-bold inline-flex items-center space-x-1.5 cursor-pointer transition"
+                    >
+                      <Trash2 className="w-3.5 h-3.5 text-rose-700 shrink-0" />
+                      <span>Clear / Delete {activeCohortRegistry.code} Learners ({cohortIds.length})</span>
+                    </button>
+                  );
+                })()}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCohortFilter('all');
+                    setClassFilter('all');
+                  }}
+                  className="min-h-[36px] px-3 py-1 bg-white hover:bg-emerald-100 border border-emerald-300 text-emerald-900 rounded-lg font-bold cursor-pointer"
+                >
+                  View All Cohorts
+                </button>
+              </div>
             </div>
           )}
         </div>
@@ -1319,7 +1498,7 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
       )}
 
       {/* Filter and Search Bar */}
-      <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-slate-200 shadow-xs grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3 items-end">
+      <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-slate-200 shadow-xs grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3 items-end">
         <div className="w-full min-w-0 sm:col-span-2 lg:col-span-1">
           <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">
             Search:
@@ -1413,16 +1592,41 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
             ))}
           </select>
         </div>
+
+        <div className="flex flex-col gap-1 min-w-0">
+          <label className="text-xs font-bold text-slate-500 uppercase tracking-wider">Gender:</label>
+          <select
+            value={genderFilter}
+            onChange={(e) => setGenderFilter(e.target.value)}
+            className="w-full min-w-0 min-h-[44px] py-2 px-3 bg-white border border-slate-200 rounded-xl text-base sm:text-sm font-semibold text-slate-700 focus:ring-2 focus:ring-emerald-600 outline-none"
+          >
+            <option value="all">All Genders</option>
+            <option value="male">Male</option>
+            <option value="female">Female</option>
+            <option value="other">Other / Unspecified</option>
+          </select>
+        </div>
       </div>
 
       {/* Learners Data Display */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
         <div className="p-4 border-b border-slate-200 flex flex-wrap justify-between items-center gap-2 bg-slate-50/60">
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-3">
+            {filteredLearners.length > 0 && (
+              <label className="inline-flex items-center space-x-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={allVisibleSelected}
+                  onChange={toggleSelectAllVisible}
+                  className="w-4 h-4 accent-emerald-700 rounded"
+                />
+                <span className="text-xs font-bold text-slate-700">Select All</span>
+              </label>
+            )}
             <span className="text-sm font-bold text-slate-700 tabular-nums-sdlr">
               Showing {filteredLearners.length} Registered Learners
             </span>
-            {(schoolFilter !== 'all' || gradeFilter !== 'all' || cohortFilter !== 'all' || classFilter !== 'all' || searchTerm) && (
+            {(schoolFilter !== 'all' || gradeFilter !== 'all' || cohortFilter !== 'all' || classFilter !== 'all' || genderFilter !== 'all' || searchTerm) && (
               <button
                 type="button"
                 onClick={() => {
@@ -1431,6 +1635,7 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
                   setGradeFilter('all');
                   setCohortFilter('all');
                   setClassFilter('all');
+                  setGenderFilter('all');
                 }}
                 className="min-h-[36px] px-2.5 inline-flex items-center rounded-lg text-xs font-bold text-emerald-700 hover:bg-emerald-50 hover:underline transition"
               >
@@ -1442,6 +1647,60 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
             Passwords protected with server PBKDF2 hashing
           </span>
         </div>
+
+        {/* Sticky/Inline Selected Learners Batch Bar */}
+        {selectedLearnerIds.length > 0 && (
+          <div className="px-4 py-3 bg-rose-50/90 border-b border-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <span className="text-xs sm:text-sm font-extrabold text-rose-950 tabular-nums-sdlr">
+              {selectedLearnerIds.length} learner{selectedLearnerIds.length === 1 ? '' : 's'} selected
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              {activeCohortRegistry && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setBatchCohortActionModal({
+                      cohort: activeCohortRegistry,
+                      learnerIds: selectedLearnerIds,
+                      mode: 'remove',
+                      label: `${selectedLearnerIds.length} selected learner${
+                        selectedLearnerIds.length === 1 ? '' : 's'
+                      } in ${activeCohortRegistry.name}`,
+                    })
+                  }
+                  className="min-h-[38px] px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold inline-flex items-center space-x-1.5 cursor-pointer transition"
+                >
+                  <UserMinus className="w-3.5 h-3.5 shrink-0" />
+                  <span>Remove from {activeCohortRegistry.code}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() =>
+                  setBatchCohortActionModal({
+                    cohort: activeCohortRegistry,
+                    learnerIds: selectedLearnerIds,
+                    mode: 'delete',
+                    label: `${selectedLearnerIds.length} selected learner${
+                      selectedLearnerIds.length === 1 ? '' : 's'
+                    }`,
+                  })
+                }
+                className="min-h-[38px] px-3 py-1.5 bg-rose-700 hover:bg-rose-800 text-white rounded-xl text-xs font-bold inline-flex items-center space-x-1.5 cursor-pointer transition"
+              >
+                <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                <span>Delete Selected Permanently</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedLearnerIds([])}
+                className="min-h-[38px] px-3 py-1.5 bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 rounded-xl text-xs font-semibold cursor-pointer transition"
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+        )}
 
         {filteredLearners.length === 0 ? (
           <div className="p-8 sm:p-10 text-center text-sm text-slate-500 space-y-2">
@@ -1460,16 +1719,32 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
                   .map((c) => c.code)
                   .join(', ');
                 const digitalId = lr.digitalId || lr.learnerId || lr.username;
-                const lrSchool = lr.schoolName || 'Sangurur Comprehensive School';
+                const lrSchool =
+                  canonicalSchoolByLearnerId.get(lr.id) ||
+                  resolveCanonicalSchoolName(lr.schoolName, distinctSchools);
                 const tierKey = classifyEducationLevel(lr.grade, assignedCohort?.learningLevel);
                 const tierMeta = EDUCATION_LEVEL_BANDS.find((b) => b.key === tierKey);
                 const isInactive = lr.status === 'INACTIVE' || lr.active === false;
 
                 return (
-                  <div key={lr.id} className="p-4 space-y-3 bg-white rounded-2xl border border-slate-200 shadow-2xs flex flex-col justify-between">
+                  <div
+                    key={lr.id}
+                    className={`p-4 space-y-3 bg-white rounded-2xl border shadow-2xs flex flex-col justify-between transition ${
+                      selectedLearnerIds.includes(lr.id)
+                        ? 'border-emerald-500 ring-1 ring-emerald-400'
+                        : 'border-slate-200'
+                    }`}
+                  >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 flex-wrap">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <input
+                            type="checkbox"
+                            checked={selectedLearnerIds.includes(lr.id)}
+                            onChange={() => toggleSelectLearner(lr.id)}
+                            aria-label={`Select ${lr.fullName}`}
+                            className="w-4 h-4 accent-emerald-700 rounded shrink-0"
+                          />
                           <span className="text-xs font-bold text-slate-400 tabular-nums-sdlr">
                             #{idx + 1}
                           </span>
@@ -1563,6 +1838,24 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
                         <span>Edit</span>
                       </button>
 
+                      {activeCohortRegistry && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setBatchCohortActionModal({
+                              cohort: activeCohortRegistry,
+                              learnerIds: [lr.id],
+                              mode: 'remove',
+                              label: `${lr.fullName} from ${activeCohortRegistry.name}`,
+                            })
+                          }
+                          className="min-h-[44px] py-2 px-3 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-xl text-xs font-bold transition inline-flex items-center justify-center space-x-1.5"
+                        >
+                          <UserMinus className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                          <span>Unenroll</span>
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         onClick={() => setConfirmDeleteTarget(lr)}
@@ -1626,6 +1919,15 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
               <table className="w-full min-w-[960px] text-left text-sm">
                 <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 text-xs uppercase tracking-wider font-bold">
                   <tr>
+                    <th className="py-3 px-4 w-10">
+                      <input
+                        type="checkbox"
+                        checked={allVisibleSelected}
+                        onChange={toggleSelectAllVisible}
+                        aria-label="Select all visible learners"
+                        className="w-4 h-4 accent-emerald-700 rounded"
+                      />
+                    </th>
                     <th className="py-3 px-4">#</th>
                     <th className="py-3 px-4">Learner Name</th>
                     <th className="py-3 px-4">School &amp; Grade</th>
@@ -1645,12 +1947,29 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
                     .join(', ');
 
                   const digitalId = lr.digitalId || lr.learnerId || lr.username;
-                  const lrSchool = lr.schoolName || 'Sangurur Comprehensive School';
+                  const lrSchool =
+                    canonicalSchoolByLearnerId.get(lr.id) ||
+                    resolveCanonicalSchoolName(lr.schoolName, distinctSchools);
                   const tierKey = classifyEducationLevel(lr.grade, assignedCohort?.learningLevel);
                   const tierMeta = EDUCATION_LEVEL_BANDS.find((b) => b.key === tierKey);
+                  const isChecked = selectedLearnerIds.includes(lr.id);
 
                   return (
-                    <tr key={lr.id} className="hover:bg-slate-50/80 transition">
+                    <tr
+                      key={lr.id}
+                      className={`transition ${
+                        isChecked ? 'bg-emerald-50/40' : 'hover:bg-slate-50/80'
+                      }`}
+                    >
+                      <td className="py-3 px-4">
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={() => toggleSelectLearner(lr.id)}
+                          aria-label={`Select ${lr.fullName}`}
+                          className="w-4 h-4 accent-emerald-700 rounded"
+                        />
+                      </td>
                       <td className="py-3 px-4 text-slate-400">{idx + 1}</td>
                       <td className="py-3 px-4">
                         <strong className="text-slate-900 block">{lr.fullName}</strong>
@@ -1739,12 +2058,31 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
                             <span>Edit</span>
                           </button>
 
+                          {activeCohortRegistry && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setBatchCohortActionModal({
+                                  cohort: activeCohortRegistry,
+                                  learnerIds: [lr.id],
+                                  mode: 'remove',
+                                  label: `${lr.fullName} from ${activeCohortRegistry.name}`,
+                                })
+                              }
+                              className="py-1.5 px-2.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-lg text-xs font-semibold transition inline-flex items-center space-x-1 shadow-2xs"
+                              title={`Remove from ${activeCohortRegistry.name} (keeps Digital ID)`}
+                            >
+                              <UserMinus className="w-3.5 h-3.5 text-amber-700" />
+                              <span>Remove</span>
+                            </button>
+                          )}
+
                           <button
                             type="button"
                             onClick={() => setConfirmDeleteTarget(lr)}
                             disabled={deletingId === lr.id}
                             className="py-1.5 px-2.5 bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 rounded-lg text-xs font-semibold transition inline-flex items-center space-x-1 shadow-2xs"
-                            title="Delete student record"
+                            title="Delete student record permanently"
                           >
                             <Trash2 className="w-3.5 h-3.5 text-rose-700" />
                             <span>{deletingId === lr.id ? 'Deleting...' : 'Delete'}</span>
@@ -2937,6 +3275,120 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
                 className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-bold rounded-xl text-sm transition shadow-xs"
               >
                 {deletingId === confirmDeleteTarget.id ? 'Deleting...' : 'Delete Student'}
+              </button>
+            </div>
+          </div>
+        )}
+      </ResponsiveModal>
+
+      {/* BATCH COHORT LEARNER REMOVAL / PERMANENT DELETION MODAL */}
+      <ResponsiveModal
+        open={Boolean(batchCohortActionModal)}
+        onClose={() => setBatchCohortActionModal(null)}
+        title={
+          batchCohortActionModal?.mode === 'delete'
+            ? 'Permanently Delete Learners?'
+            : `Manage Learners in ${batchCohortActionModal?.cohort?.name || 'Registry'}`
+        }
+        icon={<Trash2 className="w-5 h-5" />}
+        headerVariant="rose"
+        maxWidthClass="max-w-md"
+        closeDisabled={processingBatchCohortAction}
+      >
+        {batchCohortActionModal && (
+          <div className="p-5 sm:p-6 space-y-4">
+            <p className="text-sm text-slate-700">
+              Action target: <strong>{batchCohortActionModal.label}</strong> (
+              {batchCohortActionModal.learnerIds.length}{' '}
+              {batchCohortActionModal.learnerIds.length === 1 ? 'learner' : 'learners'}).
+            </p>
+
+            {batchCohortActionModal.cohort && (
+              <div className="space-y-2">
+                <label
+                  className={`flex items-start space-x-2.5 p-3 rounded-xl border cursor-pointer transition ${
+                    batchCohortActionModal.mode === 'remove'
+                      ? 'bg-amber-50 border-amber-400'
+                      : 'bg-white border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="batchCohortMode"
+                    checked={batchCohortActionModal.mode === 'remove'}
+                    onChange={() =>
+                      setBatchCohortActionModal((prev) => (prev ? { ...prev, mode: 'remove' } : null))
+                    }
+                    className="mt-0.5 accent-amber-700"
+                  />
+                  <div className="text-xs">
+                    <span className="font-bold text-slate-900 block">
+                      Remove Only from {batchCohortActionModal.cohort.name} ({batchCohortActionModal.cohort.code})
+                    </span>
+                    <span className="text-slate-600">
+                      Unenrolls these learners from this cohort while preserving their constant Digital IDs, April/August/other cohort memberships, and historical attendance logs.
+                    </span>
+                  </div>
+                </label>
+
+                <label
+                  className={`flex items-start space-x-2.5 p-3 rounded-xl border cursor-pointer transition ${
+                    batchCohortActionModal.mode === 'delete'
+                      ? 'bg-rose-50 border-rose-400'
+                      : 'bg-white border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="batchCohortMode"
+                    checked={batchCohortActionModal.mode === 'delete'}
+                    onChange={() =>
+                      setBatchCohortActionModal((prev) => (prev ? { ...prev, mode: 'delete' } : null))
+                    }
+                    className="mt-0.5 accent-rose-700"
+                  />
+                  <div className="text-xs">
+                    <span className="font-bold text-rose-950 block">
+                      Permanently Delete Learner Accounts &amp; Registers
+                    </span>
+                    <span className="text-rose-800">
+                      Deletes these learner accounts, Digital IDs, all cohort memberships, and attendance records permanently. Cannot be undone.
+                    </span>
+                  </div>
+                </label>
+              </div>
+            )}
+
+            {!batchCohortActionModal.cohort && (
+              <p className="text-xs text-rose-800 bg-rose-50 border border-rose-200 rounded-lg p-3">
+                This permanently deletes the {batchCohortActionModal.learnerIds.length} selected learner account(s), all cohort memberships, and daily attendance records.
+              </p>
+            )}
+
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setBatchCohortActionModal(null)}
+                disabled={processingBatchCohortAction}
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 text-sm text-slate-600 font-semibold hover:bg-slate-100 rounded-xl transition cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={executeBatchCohortLearnerAction}
+                disabled={processingBatchCohortAction}
+                className={`w-full sm:w-auto min-h-[44px] py-2.5 px-4 text-white font-bold rounded-xl text-sm transition cursor-pointer disabled:opacity-50 ${
+                  batchCohortActionModal.mode === 'delete'
+                    ? 'bg-rose-700 hover:bg-rose-800'
+                    : 'bg-amber-600 hover:bg-amber-700'
+                }`}
+              >
+                {processingBatchCohortAction
+                  ? 'Processing...'
+                  : batchCohortActionModal.mode === 'delete'
+                  ? `Delete ${batchCohortActionModal.learnerIds.length} Permanently`
+                  : `Remove ${batchCohortActionModal.learnerIds.length} from ${batchCohortActionModal.cohort?.code || 'Cohort'}`}
               </button>
             </div>
           </div>

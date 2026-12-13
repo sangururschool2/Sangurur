@@ -1,5 +1,12 @@
 import React, { useState } from 'react';
-import { Cohort, Learner, DailyRegister } from '../../types';
+import {
+  Cohort,
+  CohortClass,
+  CohortLevel,
+  Learner,
+  DailyRegister,
+  WeeklyTimetableEntry,
+} from '../../types';
 import { sendTeacherFeedback } from '../../services/dataService';
 import { generateSupportNeededPDF, generateLearnerUnderstandingPDF } from '../../services/pdfReportGenerator';
 import { ResponsiveModal } from '../common/ResponsiveUI';
@@ -32,6 +39,9 @@ import {
 
 interface UnderstandingAnalyticsViewProps {
   cohorts: Cohort[];
+  cohortLevels?: CohortLevel[];
+  cohortClasses?: CohortClass[];
+  weeklyTimetables?: WeeklyTimetableEntry[];
   learners: Learner[];
   registers: DailyRegister[];
   currentTeacherId: string;
@@ -41,6 +51,9 @@ interface UnderstandingAnalyticsViewProps {
 
 export const UnderstandingAnalyticsView: React.FC<UnderstandingAnalyticsViewProps> = ({
   cohorts,
+  cohortLevels = [],
+  cohortClasses = [],
+  weeklyTimetables = [],
   learners,
   registers,
   currentTeacherId,
@@ -159,7 +172,13 @@ export const UnderstandingAnalyticsView: React.FC<UnderstandingAnalyticsViewProp
       name: 'All Cohorts',
       code: 'SCS-ALL',
     } as Cohort;
-    generateSupportNeededPDF(cohortFiltered, targetCohort);
+    generateSupportNeededPDF(cohortFiltered, targetCohort, {
+      learners,
+      cohorts,
+      levels: cohortLevels,
+      classes: cohortClasses,
+      timetableEntries: weeklyTimetables,
+    });
   };
 
   const handleExportUnderstandingPDF = () => {
@@ -167,7 +186,13 @@ export const UnderstandingAnalyticsView: React.FC<UnderstandingAnalyticsViewProp
       name: 'All Cohorts',
       code: 'SCS-ALL',
     } as Cohort;
-    generateLearnerUnderstandingPDF(cohortFiltered, targetCohort);
+    generateLearnerUnderstandingPDF(cohortFiltered, targetCohort, {
+      learners,
+      cohorts,
+      levels: cohortLevels,
+      classes: cohortClasses,
+      timetableEntries: weeklyTimetables,
+    });
   };
 
   return (

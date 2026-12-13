@@ -428,15 +428,25 @@ export function classifyEducationLevel(
     if (/\b(junior\s*school|junior\s*secondary|jss)\b/.test(val)) return 'junior_school';
     if (/\b(senior\s*school|senior\s*secondary|high\s*school)\b/.test(val)) return 'senior_school';
 
-    const formMatch = val.match(/\bform\s*(\d{1,2})\b/);
+    const formMatch = val.match(/\b(?:form|fm|f)\.?\s*([1-4])\b/);
     if (formMatch) {
       const f = Number(formMatch[1]);
       if (f >= 1 && f <= 4) return 'senior_school';
     }
 
-    const gradeMatch = val.match(/\b(?:grade|std|standard|class|gr)\s*(\d{1,2})\b/);
+    const gradeMatch = val.match(/\b(?:grade|std|standard|class|gr|gd|yr|year|g)\.?\s*(\d{1,2})\b/);
     if (gradeMatch) {
       const g = Number(gradeMatch[1]);
+      if (g >= 1 && g <= 3) return 'lower_primary';
+      if (g >= 4 && g <= 6) return 'upper_primary';
+      if (g >= 7 && g <= 9) return 'junior_school';
+      if (g >= 10 && g <= 12) return 'senior_school';
+    }
+
+    // Bare grade or stream prefix like "7", "7A", "5 East", "10"
+    const bareNumberMatch = val.match(/^(\d{1,2})(?:\s*[a-z]{1,12})?$/);
+    if (bareNumberMatch) {
+      const g = Number(bareNumberMatch[1]);
       if (g >= 1 && g <= 3) return 'lower_primary';
       if (g >= 4 && g <= 6) return 'upper_primary';
       if (g >= 7 && g <= 9) return 'junior_school';

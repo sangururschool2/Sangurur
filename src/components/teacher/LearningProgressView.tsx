@@ -1,5 +1,12 @@
 import React, { useState, useEffect } from 'react';
-import { Cohort, Learner, DailyRegister } from '../../types';
+import {
+  Cohort,
+  CohortClass,
+  CohortLevel,
+  Learner,
+  DailyRegister,
+  WeeklyTimetableEntry,
+} from '../../types';
 import {
   generateIndividualProgressPDF,
   generateBootcampCertificatePDF,
@@ -28,12 +35,18 @@ import {
 
 interface LearningProgressViewProps {
   cohorts: Cohort[];
+  cohortLevels?: CohortLevel[];
+  cohortClasses?: CohortClass[];
+  weeklyTimetables?: WeeklyTimetableEntry[];
   learners: Learner[];
   registers: DailyRegister[];
 }
 
 export const LearningProgressView: React.FC<LearningProgressViewProps> = ({
   cohorts,
+  cohortLevels = [],
+  cohortClasses = [],
+  weeklyTimetables = [],
   learners,
   registers,
 }) => {
@@ -174,7 +187,14 @@ export const LearningProgressView: React.FC<LearningProgressViewProps> = ({
     generateIndividualProgressPDF(
       activeLearner,
       learnerRegisters,
-      activeCohort ? `${activeCohort.name} (${activeCohort.code})` : 'Sangurur Comprehensive'
+      activeCohort ? `${activeCohort.name} (${activeCohort.code})` : 'Sangurur Comprehensive',
+      {
+        learners,
+        cohorts,
+        levels: cohortLevels,
+        classes: cohortClasses,
+        timetableEntries: weeklyTimetables,
+      }
     );
   };
 

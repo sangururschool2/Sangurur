@@ -15,6 +15,12 @@ import { CohortSelectModal } from './CohortSelectModal';
 import { SchoolLogo } from '../common/SchoolLogo';
 import { DigitalIdCardModal } from '../common/DigitalIdCardModal';
 import {
+  CohortMembershipLike,
+  getLearnerEducationTier,
+  resolveLearnerLevelAndClass,
+  retrieveDayTimetableLesson,
+} from '../../utils/timetableAlignUtils';
+import {
   Calendar,
   CheckCircle2,
   Clock,
@@ -59,6 +65,7 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
   const [assignedCohorts, setAssignedCohorts] = useState<Cohort[]>([]);
   const [assignedLevels, setAssignedLevels] = useState<CohortLevel[]>([]);
   const [assignedClasses, setAssignedClasses] = useState<CohortClass[]>([]);
+  const [assignedMemberships, setAssignedMemberships] = useState<CohortMembershipLike[]>([]);
   const [activeClassId, setActiveClassId] = useState<string>('');
   const [showCohortModal, setShowCohortModal] = useState<boolean>(forceOpenCohortSelect);
   const [showRegisterModal, setShowRegisterModal] = useState<boolean>(false);
@@ -144,32 +151,23 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
     ? assignedClasses.filter((c) => c.cohortId === activeCohort.id)
     : [];
 
-  const activeClass: CohortClass | null = (() => {
-    if (classesInActiveCohort.length === 0) return null;
-    if (activeClassId) {
-      const explicit = classesInActiveCohort.find((c) => c.id === activeClassId);
-      if (explicit) return explicit;
-    }
-    if (learnerProfile?.classId) {
-      const assigned = classesInActiveCohort.find((c) => c.id === learnerProfile.classId);
-      if (assigned) return assigned;
-    }
-    if (learnerProfile?.assignedClassIds?.length) {
-      const fromArr = classesInActiveCohort.find((c) =>
-        learnerProfile.assignedClassIds!.includes(c.id)
-      );
-      if (fromArr) return fromArr;
-    }
-    return classesInActiveCohort[0];
-  })();
-
-  const activeLevel: CohortLevel | null = activeClass
-    ? assignedLevels.find((l) => l.id === activeClass.levelId) || null
-    : learnerProfile?.levelId
-    ? assignedLevels.find((l) => l.id === learnerProfile.levelId) || null
+  const activeMembership = activeCohort
+    ? assignedMemberships.find((m) => m.cohortId === activeCohort.id) || null
     : null;
 
-  // Load strictly assigned cohorts, levels, and classes via authenticated backend API
+  const levelResolution = resolveLearnerLevelAndClass({
+    learner: learnerProfile,
+    membership: activeMembership,
+    cohort: activeCohort,
+    levels: assignedLevels,
+    classes: assignedClasses,
+    preferredClassId: activeClassId || null,
+  });
+
+  const activeClass: CohortClass | null = levelResolution.resolvedClass;
+  const activeLevel: CohortLevel | null = levelResolution.resolvedLevel;
+
+  // Load strictly assigned cohorts, levels, classes, and cohort memberships via authenticated backend API
   useEffect(() => {
     async function initLearnerCohorts() {
       if (!learnerProfile || (!learnerToken && !auth.currentUser)) return;
@@ -185,21 +183,28 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
         const list: Cohort[] = data.cohorts || [];
         const levels: CohortLevel[] = data.levels || [];
         const classes: CohortClass[] = data.classes || [];
+        const memberships: CohortMembershipLike[] = data.memberships || [];
         setAssignedCohorts(list);
         setAssignedLevels(levels);
         setAssignedClasses(classes);
+        setAssignedMemberships(memberships);
 
         if (list.length > 0 && !forceOpenCohortSelect) {
           const preferred = list.find((c) => c.status === 'active') || list[0];
+          const preferredMem = memberships.find((m) => m.cohortId === preferred.id) || null;
           setActiveCohort(preferred);
-          const clsInPreferred = classes.filter((c) => c.cohortId === preferred.id);
-          const preferredCls =
-            (learnerProfile.classId &&
-              clsInPreferred.find((c) => c.id === learnerProfile.classId)) ||
-            (learnerProfile.assignedClassIds?.length &&
-              clsInPreferred.find((c) => learnerProfile.assignedClassIds!.includes(c.id))) ||
-            clsInPreferred[0];
-          if (preferredCls) setActiveClassId(preferredCls.id);
+          const resolved = resolveLearnerLevelAndClass({
+            learner: learnerProfile,
+            membership: preferredMem,
+            cohort: preferred,
+            levels,
+            classes,
+          });
+          if (resolved.resolvedClass && resolved.matchedBy !== 'fallback') {
+            setActiveClassId(resolved.resolvedClass.id);
+          } else {
+            setActiveClassId('');
+          }
         } else {
           setShowCohortModal(true);
           setLoading(false);
@@ -217,7 +222,10 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
     async function loadData() {
       if (!learnerProfile || (!learnerToken && !auth.currentUser) || !activeCohort) return;
       setLoading(true);
-      const classQuery = activeClass?.id ? `&classId=${encodeURIComponent(activeClass.id)}` : '';
+      const classQuery =
+        activeClass?.id && levelResolution.matchedBy !== 'fallback'
+          ? `&classId=${encodeURIComponent(activeClass.id)}`
+          : '';
       try {
         const [regRes, fbRes, ttRes] = await Promise.all([
           learnerFetch(`/api/learner/registers?cohortId=${encodeURIComponent(activeCohort.id)}`, learnerToken),
@@ -850,26 +858,39 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
 
       {/* Weekly Timetable & Scheduled Topics */}
       {timetableEntries.length > 0 && (() => {
-        const activeWeek =
-          timetableEntries.find((w) => w.startDate <= nairobiToday && nairobiToday <= w.endDate) ||
-          timetableEntries[0];
+        const todayAlignment = retrieveDayTimetableLesson({
+          entries: timetableEntries,
+          dateYmd: nairobiToday,
+        });
+        const activeWeek = todayAlignment.matchedWeek || timetableEntries[0];
         const weeksToDisplay = showAllWeeksTimetable ? timetableEntries : [activeWeek];
+        const learnerTier = getLearnerEducationTier(
+          learnerProfile,
+          activeCohort,
+          activeClass,
+          activeLevel
+        );
 
         return (
           <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-5 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-3">
               <div>
-                <h3 className="text-base font-extrabold text-slate-900 flex items-center space-x-2">
-                  <CalendarDays className="w-5 h-5 text-emerald-700" />
+                <h3 className="text-base font-extrabold text-slate-900 flex flex-wrap items-center gap-2">
+                  <CalendarDays className="w-5 h-5 text-emerald-700 shrink-0" />
                   <span>
                     Class Weekly Timetable & What Is Taught ({activeWeek.programmeTerm})
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-blue-100 text-blue-900 text-xs font-bold">
+                    {learnerTier.tierLabel}
+                    {learnerProfile?.grade ? ` • ${learnerProfile.grade}` : ''}
                   </span>
                 </h3>
                 <p className="text-sm text-slate-500">
                   Scheduled topics per week for{' '}
                   {activeClass
                     ? `${activeLevel?.name || activeClass.levelName} → ${activeClass.name}`
-                    : activeCohort?.name}.
+                    : `${learnerTier.tierLabel} (${activeCohort?.name})`}
+                  .
                 </p>
               </div>
               {timetableEntries.length > 1 && (
@@ -891,6 +912,44 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                 </button>
               )}
             </div>
+
+            {/* Today's Auto-Detected Lesson Strip */}
+            {todayAlignment.primarySlot && (
+              <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="space-y-0.5 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-700 text-white text-xs font-extrabold uppercase">
+                      {todayAlignment.weekday} Lesson
+                    </span>
+                    <span className="text-xs font-bold text-emerald-900">
+                      {todayAlignment.primarySlot.learningArea}
+                    </span>
+                    {todayAlignment.primarySlot.timeSlot && (
+                      <span className="text-xs font-mono text-emerald-700">
+                        {todayAlignment.primarySlot.timeSlot}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-sm font-extrabold text-slate-900">
+                    {todayAlignment.primarySlot.topicTitle}
+                  </p>
+                  {todayAlignment.primarySlot.practicalActivity && (
+                    <p className="text-xs text-slate-600">
+                      Activity: {todayAlignment.primarySlot.practicalActivity}
+                    </p>
+                  )}
+                </div>
+                {!todaySubmission && (
+                  <button
+                    type="button"
+                    onClick={() => openRegisterForDate(nairobiToday)}
+                    className="min-h-[40px] px-3.5 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold rounded-xl shrink-0 cursor-pointer transition"
+                  >
+                    Mark Register for This Lesson
+                  </button>
+                )}
+              </div>
+            )}
 
             <div className="space-y-4">
               {weeksToDisplay.map((week) => {
@@ -929,24 +988,36 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-2.5">
-                      {(week.topics || []).map((slot) => (
-                        <div
-                          key={slot.id}
-                          className="bg-white border border-slate-200 rounded-xl p-3 text-sm space-y-1 shadow-2xs"
-                        >
-                          <div className="flex items-center justify-between text-xs font-bold text-emerald-800 uppercase">
-                            <span>{slot.dayOfWeek}</span>
-                            <span className="font-mono text-slate-500">{slot.timeSlot}</span>
+                      {(week.topics || []).map((slot) => {
+                        const isTodaySlot =
+                          todayAlignment.primarySlot?.id === slot.id &&
+                          week.id === activeWeek.id;
+                        return (
+                          <div
+                            key={slot.id}
+                            className={`rounded-xl p-3 text-sm space-y-1 shadow-2xs border ${
+                              isTodaySlot
+                                ? 'bg-emerald-50 border-emerald-400 ring-1 ring-emerald-400'
+                                : 'bg-white border-slate-200'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between text-xs font-bold text-emerald-800 uppercase">
+                              <span>
+                                {slot.dayOfWeek}
+                                {isTodaySlot ? ' (Today)' : ''}
+                              </span>
+                              <span className="font-mono text-slate-500">{slot.timeSlot}</span>
+                            </div>
+                            <p className="font-bold text-slate-900 leading-snug">{slot.topicTitle}</p>
+                            <p className="text-xs text-blue-800 font-semibold">{slot.learningArea}</p>
+                            {slot.practicalActivity && (
+                              <p className="text-xs text-slate-500 leading-snug">
+                                {slot.practicalActivity}
+                              </p>
+                            )}
                           </div>
-                          <p className="font-bold text-slate-900 leading-snug">{slot.topicTitle}</p>
-                          <p className="text-xs text-blue-800 font-semibold">{slot.learningArea}</p>
-                          {slot.practicalActivity && (
-                            <p className="text-xs text-slate-500 leading-snug">
-                              {slot.practicalActivity}
-                            </p>
-                          )}
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 );
@@ -1240,8 +1311,19 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
             if (chosenClass) {
               setActiveClassId(chosenClass.id);
             } else {
-              const firstCls = assignedClasses.find((c) => c.cohortId === cohort.id);
-              setActiveClassId(firstCls?.id || '');
+              const chosenMem = assignedMemberships.find((m) => m.cohortId === cohort.id) || null;
+              const resolved = resolveLearnerLevelAndClass({
+                learner: learnerProfile,
+                membership: chosenMem,
+                cohort,
+                levels: assignedLevels,
+                classes: assignedClasses,
+              });
+              setActiveClassId(
+                resolved.resolvedClass && resolved.matchedBy !== 'fallback'
+                  ? resolved.resolvedClass.id
+                  : ''
+              );
             }
             setShowCohortModal(false);
             if (onCohortSelected) onCohortSelected();
@@ -1254,7 +1336,8 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
         <DailyRegisterModal
           cohort={activeCohort}
           cohortLevel={activeLevel}
-          cohortClass={activeClass}
+          cohortClass={levelResolution.matchedBy !== 'fallback' ? activeClass : null}
+          cohortMembership={activeMembership}
           learner={learnerProfile}
           existingSubmission={todaySubmission}
           allRegisters={registers}

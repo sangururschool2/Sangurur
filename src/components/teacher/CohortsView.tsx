@@ -18,6 +18,7 @@ import {
   deleteCohort,
   assignLearnerToCohort,
   removeLearnerFromCohort,
+  removeOrDeleteLearnersInCohort,
   seedNovDecHolidayTimetable,
   createCohortLevel,
   updateCohortLevel,
@@ -29,6 +30,7 @@ import {
   UPPER_JUNIOR_SENIOR_CURRICULUM_ID,
   isUpperJuniorSeniorTrack,
 } from '../../services/dataService';
+import { useAuth } from '../../context/AuthContext';
 import { generateBootcampCertificatePDF } from '../../services/pdfReportGenerator';
 import { WeeklyTimetableView } from './WeeklyTimetableView';
 import { ResponsiveModal } from '../common/ResponsiveUI';
@@ -50,6 +52,7 @@ import {
   X,
   Search,
   UserPlus,
+  UserMinus,
   Trash2,
   ChevronRight,
   AlertCircle,
@@ -104,6 +107,7 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
   onOpenCohortRegistry,
   onOpenCohortRegister,
 }) => {
+  const { teacherToken } = useAuth();
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'archived'>('active');
   const [initializingHolidays, setInitializingHolidays] = useState(false);
@@ -158,11 +162,17 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
 
   // Confirm delete cohort modal
   const [confirmDeleteCohort, setConfirmDeleteCohort] = useState<Cohort | null>(null);
+  const [deleteCohortRegisters, setDeleteCohortRegisters] = useState(false);
   const [deletingCohort, setDeletingCohort] = useState(false);
 
   // Confirm remove learner modal
   const [confirmRemoveLearner, setConfirmRemoveLearner] = useState<Learner | null>(null);
   const [removingLearner, setRemovingLearner] = useState(false);
+
+  // Clear / remove all learners inside a cohort modal
+  const [showClearCohortLearnersModal, setShowClearCohortLearnersModal] = useState(false);
+  const [clearCohortLearnersMode, setClearCohortLearnersMode] = useState<'remove' | 'delete'>('remove');
+  const [clearingCohortLearners, setClearingCohortLearners] = useState(false);
 
   // Form State (Cohort)
   const [name, setName] = useState('');
@@ -430,21 +440,32 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
     try {
       const deletedName = confirmDeleteCohort.name;
       const deletedCode = confirmDeleteCohort.code;
-      await deleteCohort(confirmDeleteCohort.id, {
-        uid: currentTeacherId,
-        fullName: currentTeacherName,
-        role: isAdmin ? 'admin' : 'teacher',
-      });
+      const alsoDeletedRegisters = deleteCohortRegisters;
+      await deleteCohort(
+        confirmDeleteCohort.id,
+        {
+          uid: currentTeacherId,
+          fullName: currentTeacherName,
+          role: isAdmin ? 'admin' : 'teacher',
+        },
+        { deleteRegisters: alsoDeletedRegisters }
+      );
       if (selectedCohort?.id === confirmDeleteCohort.id) {
         setSelectedCohort(null);
         setSelectedClassId(null);
       }
       setConfirmDeleteCohort(null);
+      setDeleteCohortRegisters(false);
       await onRefresh();
-      setBannerSuccess(`Deleted cohort "${deletedName}" (${deletedCode}).`);
+      setBannerSuccess(
+        alsoDeletedRegisters
+          ? `Deleted cohort "${deletedName}" (${deletedCode}) and all of its attendance register records.`
+          : `Deleted cohort "${deletedName}" (${deletedCode}).`
+      );
     } catch (err: any) {
       setBannerError(err?.message || 'Failed to delete cohort.');
       setConfirmDeleteCohort(null);
+      setDeleteCohortRegisters(false);
     } finally {
       setDeletingCohort(false);
     }
@@ -930,6 +951,38 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
     }
   };
 
+  const handleConfirmClearCohortLearners = async () => {
+    if (!selectedCohort || enrolledLearners.length === 0) return;
+    setClearingCohortLearners(true);
+    setBannerError(null);
+    try {
+      const result = await removeOrDeleteLearnersInCohort(
+        {
+          cohortId: selectedCohort.id,
+          cohortCode: selectedCohort.code,
+          cohortName: selectedCohort.name,
+          learnerIds: enrolledLearners.map((l) => l.id),
+          deletePermanently: clearCohortLearnersMode === 'delete',
+          teacherId: currentTeacherId,
+          teacherName: currentTeacherName,
+          teacherRole: isAdmin ? 'admin' : 'teacher',
+        },
+        teacherToken
+      );
+      await onRefresh();
+      setShowClearCohortLearnersModal(false);
+      setBannerSuccess(
+        result.mode === 'deleted'
+          ? `Permanently deleted ${result.processedCount} learner account(s) from ${selectedCohort.name} (${selectedCohort.code}).`
+          : `Removed ${result.processedCount} learner(s) from ${selectedCohort.name} (${selectedCohort.code}) while preserving their constant Digital IDs and other cohort records.`
+      );
+    } catch (err: any) {
+      setBannerError(err?.message || 'Failed to remove/clear learners from cohort.');
+    } finally {
+      setClearingCohortLearners(false);
+    }
+  };
+
   const selectedCohortLevels = useMemo(
     () => (selectedCohort ? cohortLevels.filter((l) => l.cohortId === selectedCohort.id) : []),
     [cohortLevels, selectedCohort]
@@ -953,9 +1006,9 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
     [selectedClass, selectedCohortLevels]
   );
 
-  // Find enrolled learners in currently selected cohort
+  // Find enrolled learners in currently selected cohort (matches cohort ID or cohort code)
   const enrolledLearners = selectedCohort
-    ? allLearners.filter((l) => (l.assignedCohortIds || []).includes(selectedCohort.id))
+    ? allLearners.filter((l) => isLearnerInCohort(l, selectedCohort))
     : [];
 
   const learnersEligibleForModal = selectedCohort
@@ -966,12 +1019,12 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
             !(l.assignedClassIds || []).includes(enrollTargetClassId)
           );
         }
-        return !(l.assignedCohortIds || []).includes(selectedCohort.id);
+        return !isLearnerInCohort(l, selectedCohort);
       })
     : [];
 
   const cohortRegisters = selectedCohort
-    ? registers.filter((r) => r.cohortId === selectedCohort.id)
+    ? registers.filter((r) => doesRegisterBelongToCohort(r, selectedCohort))
     : [];
 
   return (
@@ -1284,7 +1337,10 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setConfirmDeleteCohort(cohort)}
+                      onClick={() => {
+                        setDeleteCohortRegisters(false);
+                        setConfirmDeleteCohort(cohort);
+                      }}
                       title="Delete Cohort"
                       aria-label="Delete Cohort"
                       className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center text-slate-400 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition"
@@ -1333,7 +1389,10 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setConfirmDeleteCohort(selectedCohort)}
+                onClick={() => {
+                  setDeleteCohortRegisters(false);
+                  setConfirmDeleteCohort(selectedCohort);
+                }}
                 title="Delete Cohort"
                 className="min-h-[44px] py-2 px-3 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-sm font-bold flex items-center justify-center space-x-1.5 transition"
               >
@@ -1929,6 +1988,24 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                 </div>
               ) : (
                 <>
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5">
+                    <div className="text-xs sm:text-sm text-slate-700">
+                      Showing <strong>{enrolledLearners.length}</strong> learner(s) enrolled in{' '}
+                      <strong className="text-slate-900">{selectedCohort.name}</strong> ({selectedCohort.code})
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setClearCohortLearnersMode('remove');
+                        setShowClearCohortLearnersModal(true);
+                      }}
+                      className="min-h-[40px] px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 transition shrink-0"
+                    >
+                      <UserMinus className="w-3.5 h-3.5 shrink-0" />
+                      <span>Remove / Clear All Learners</span>
+                    </button>
+                  </div>
+
                   {/* Mobile Enrolled Learners Cards */}
                   <div className="md:hidden divide-y divide-slate-200 border border-slate-200 rounded-xl overflow-hidden">
                     {enrolledLearners.map((lr, idx) => (
@@ -2869,53 +2946,87 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
       {/* CONFIRM DELETE COHORT MODAL */}
       <ResponsiveModal
         open={Boolean(confirmDeleteCohort)}
-        onClose={() => setConfirmDeleteCohort(null)}
+        onClose={() => {
+          setConfirmDeleteCohort(null);
+          setDeleteCohortRegisters(false);
+        }}
         title="Delete Cohort Permanently?"
         icon={<Trash2 className="w-5 h-5" />}
         headerVariant="rose"
         maxWidthClass="max-w-md"
         closeDisabled={deletingCohort}
       >
-        {confirmDeleteCohort && (
-          <div className="p-5 sm:p-6 space-y-4">
-            <p className="text-sm text-slate-600">
-              You are about to delete <strong>{confirmDeleteCohort.name}</strong> ({confirmDeleteCohort.code}).
-            </p>
+        {confirmDeleteCohort && (() => {
+          const cohortRegisterCount = registers.filter((r) =>
+            doesRegisterBelongToCohort(r, confirmDeleteCohort)
+          ).length;
+          const cohortLearnerCount = allLearners.filter((l) =>
+            isLearnerInCohort(l, confirmDeleteCohort)
+          ).length;
 
-            <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-sm text-rose-900 space-y-1">
-              <p className="font-bold">This will also remove:</p>
-              <ul className="list-disc list-inside space-y-0.5 text-rose-800">
-                <li>
-                  {cohortLevels.filter((l) => l.cohortId === confirmDeleteCohort.id).length} level(s) &amp;{' '}
-                  {cohortClasses.filter((c) => c.cohortId === confirmDeleteCohort.id).length} class(es) inside this cohort
-                </li>
-                <li>All weekly timetables and cohort enrollments ({allLearners.filter((l) => (l.assignedCohortIds || []).includes(confirmDeleteCohort.id)).length} learner(s) unassigned cleanly)</li>
-              </ul>
-              <p className="text-xs text-rose-700 pt-1">
-                Historical attendance registers remain preserved for school records.
+          return (
+            <div className="p-5 sm:p-6 space-y-4">
+              <p className="text-sm text-slate-600">
+                You are about to delete <strong>{confirmDeleteCohort.name}</strong> ({confirmDeleteCohort.code}).
               </p>
-            </div>
 
-            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-1">
-              <button
-                type="button"
-                disabled={deletingCohort}
-                onClick={() => setConfirmDeleteCohort(null)}
-                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 text-sm text-slate-600 font-semibold hover:bg-slate-100 rounded-xl transition"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={deletingCohort}
-                onClick={handleConfirmDeleteCohort}
-                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-rose-700 hover:bg-rose-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm transition"
-              >
-                {deletingCohort ? 'Deleting...' : 'Delete Cohort'}
-              </button>
+              <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 text-sm text-rose-900 space-y-1">
+                <p className="font-bold">This will also remove:</p>
+                <ul className="list-disc list-inside space-y-0.5 text-rose-800">
+                  <li>
+                    {cohortLevels.filter((l) => l.cohortId === confirmDeleteCohort.id).length} level(s) &amp;{' '}
+                    {cohortClasses.filter((c) => c.cohortId === confirmDeleteCohort.id).length} class(es) inside this cohort
+                  </li>
+                  <li>
+                    All weekly timetables and cohort enrollments ({cohortLearnerCount} learner(s) unassigned cleanly while keeping their constant Digital IDs)
+                  </li>
+                </ul>
+                <p className="text-xs text-rose-700 pt-1">
+                  {deleteCohortRegisters
+                    ? `All ${cohortRegisterCount} attendance register entry(s) for this cohort will also be permanently deleted.`
+                    : 'Historical attendance registers remain preserved unless you choose to delete them below.'}
+                </p>
+              </div>
+
+              <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100/70 cursor-pointer transition">
+                <input
+                  type="checkbox"
+                  checked={deleteCohortRegisters}
+                  onChange={(e) => setDeleteCohortRegisters(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 rounded border-slate-300 text-rose-600 focus:ring-rose-500 shrink-0"
+                />
+                <span className="text-xs text-slate-700 leading-relaxed">
+                  <strong className="text-slate-900">
+                    Also permanently delete all {cohortRegisterCount} attendance register entries
+                  </strong>{' '}
+                  logged inside this cohort registry.
+                </span>
+              </label>
+
+              <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={deletingCohort}
+                  onClick={() => {
+                    setConfirmDeleteCohort(null);
+                    setDeleteCohortRegisters(false);
+                  }}
+                  className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 text-sm text-slate-600 font-semibold hover:bg-slate-100 rounded-xl transition"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={deletingCohort}
+                  onClick={handleConfirmDeleteCohort}
+                  className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-rose-700 hover:bg-rose-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm transition"
+                >
+                  {deletingCohort ? 'Deleting...' : 'Delete Cohort'}
+                </button>
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
       </ResponsiveModal>
 
       {/* CONFIRM REMOVE LEARNER MODAL */}
@@ -2949,6 +3060,103 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                 className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-rose-700 hover:bg-rose-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm transition"
               >
                 {removingLearner ? 'Removing...' : 'Confirm Remove'}
+              </button>
+            </div>
+          </div>
+        )}
+      </ResponsiveModal>
+
+      {/* CLEAR / REMOVE ALL LEARNERS FROM COHORT MODAL */}
+      <ResponsiveModal
+        open={Boolean(showClearCohortLearnersModal && selectedCohort)}
+        onClose={() => setShowClearCohortLearnersModal(false)}
+        title="Remove / Clear Cohort Learners"
+        icon={<UserMinus className="w-5 h-5" />}
+        headerVariant="rose"
+        maxWidthClass="max-w-md"
+        closeDisabled={clearingCohortLearners}
+      >
+        {selectedCohort && (
+          <div className="p-5 sm:p-6 space-y-4">
+            <p className="text-sm text-slate-600">
+              You are managing all <strong>{enrolledLearners.length}</strong> learner(s) enrolled inside{' '}
+              <strong>{selectedCohort.name}</strong> ({selectedCohort.code}).
+            </p>
+
+            <div className="space-y-2.5">
+              <label
+                className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition ${
+                  clearCohortLearnersMode === 'remove'
+                    ? 'bg-amber-50 border-amber-300'
+                    : 'bg-white border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="clearCohortLearnersMode"
+                  checked={clearCohortLearnersMode === 'remove'}
+                  onChange={() => setClearCohortLearnersMode('remove')}
+                  className="mt-0.5 w-4 h-4 text-amber-600 focus:ring-amber-500"
+                />
+                <div className="text-xs text-slate-700 space-y-0.5">
+                  <div className="font-bold text-slate-900">
+                    Remove from {selectedCohort.code} Only (Recommended)
+                  </div>
+                  <p>
+                    Unenrolls learners from this cohort while preserving their constant Digital IDs, attendance history, and April/August/other cohort memberships.
+                  </p>
+                </div>
+              </label>
+
+              <label
+                className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition ${
+                  clearCohortLearnersMode === 'delete'
+                    ? 'bg-rose-50 border-rose-300'
+                    : 'bg-white border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="clearCohortLearnersMode"
+                  checked={clearCohortLearnersMode === 'delete'}
+                  onChange={() => setClearCohortLearnersMode('delete')}
+                  className="mt-0.5 w-4 h-4 text-rose-600 focus:ring-rose-500"
+                />
+                <div className="text-xs text-slate-700 space-y-0.5">
+                  <div className="font-bold text-rose-900">
+                    Permanently Delete Learner Accounts &amp; Attendance Logs
+                  </div>
+                  <p className="text-rose-800">
+                    Erases all {enrolledLearners.length} learner profiles, their constant Digital IDs, and their historical attendance records across all cohorts.
+                  </p>
+                </div>
+              </label>
+            </div>
+
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={clearingCohortLearners}
+                onClick={() => setShowClearCohortLearnersModal(false)}
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 text-sm text-slate-600 font-semibold hover:bg-slate-100 rounded-xl transition"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={clearingCohortLearners || enrolledLearners.length === 0}
+                onClick={handleConfirmClearCohortLearners}
+                className={`w-full sm:w-auto min-h-[44px] py-2.5 px-4 disabled:opacity-50 text-white font-bold rounded-xl text-sm transition ${
+                  clearCohortLearnersMode === 'delete'
+                    ? 'bg-rose-700 hover:bg-rose-800'
+                    : 'bg-amber-600 hover:bg-amber-700'
+                }`}
+              >
+                {clearingCohortLearners
+                  ? 'Processing...'
+                  : clearCohortLearnersMode === 'delete'
+                  ? `Delete All ${enrolledLearners.length} Learners`
+                  : `Remove All ${enrolledLearners.length} from ${selectedCohort.code}`}
               </button>
             </div>
           </div>
