@@ -1,6 +1,15 @@
 import * as XLSX from 'xlsx';
 import ExcelJS from 'exceljs';
-import { DailyRegister, Learner, AttendanceStatus, UnderstandingLevel, WeeklyTimetableEntry, Cohort } from '../types';
+import {
+  DailyRegister,
+  Learner,
+  AttendanceStatus,
+  UnderstandingLevel,
+  WeeklyTimetableEntry,
+  Cohort,
+  StudentReaction,
+  BOOTCAMP_RATING_OPTIONS,
+} from '../types';
 import { getSchoolLogoArrayBuffer } from './logoAsset';
 import {
   ReportLookupContext,
@@ -13,6 +22,7 @@ import {
   resolveReportLearnerName,
 } from '../utils/reportFieldUtils';
 import { computeWeeklyReportSummary } from '../utils/weeklyReportSummaryUtils';
+import { formatRegisterTopicsDisplay } from '../utils/syllabusCoverageUtils';
 
 export interface ParsedLearnerRow {
   fullName: string;
@@ -752,7 +762,7 @@ export async function exportRegistersToExcel(
       areaOfStudy,
       r.didStudy === false
         ? `DID NOT STUDY (${r.nonStudyReason || 'Reason recorded'})`
-        : r.topicTitle || '—',
+        : formatRegisterTopicsDisplay(r),
       r.didStudy === false
         ? 'N/A (No Study)'
         : r.understandingLevel
@@ -813,7 +823,7 @@ export function exportRegistersToCSV(
       'Topic Covered':
         r.didStudy === false
           ? `DID NOT STUDY (${r.nonStudyReason || 'Reason recorded'})`
-          : r.topicTitle || '',
+          : formatRegisterTopicsDisplay(r),
       'Understanding':
         r.didStudy === false ? 'N/A (No Study)' : r.understandingLevel || '',
       'Reflection': r.reflectionLearned || '',
@@ -1052,7 +1062,7 @@ export async function exportWeeklySummaryToExcel(
       resolveReportAreaOfStudy(r, regCohort, context, lr),
       r.didStudy === false
         ? `DID NOT STUDY (${r.nonStudyReason || 'Reason recorded'})`
-        : r.topicTitle || '—',
+        : formatRegisterTopicsDisplay(r),
       r.didStudy === false
         ? 'N/A'
         : r.understandingLevel
@@ -1217,3 +1227,149 @@ export async function exportWeeklyTimetableToExcel(
   const safeTerm = programmeTerm.replace(/[^a-zA-Z0-9_-]/g, '_');
   triggerExcelDownload(buffer as ArrayBuffer, `SDLR_Weekly_Timetable_${cohort.code}_${safeTerm}.xlsx`);
 }
+
+export async function exportStudentReactionsToExcel(
+  reactions: StudentReaction[],
+  cohort: Cohort,
+  filename: string
+) {
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = 'Sangurur Comprehensive School - SDLR';
+  workbook.created = new Date();
+
+  const worksheet = workbook.addWorksheet('Student_Reactions');
+  worksheet.getRow(1).height = 20;
+  worksheet.getRow(2).height = 18;
+  worksheet.getRow(3).height = 18;
+  worksheet.getRow(4).height = 16;
+  worksheet.getRow(5).height = 10;
+
+  const logoBuffer = await getSchoolLogoArrayBuffer();
+  if (logoBuffer) {
+    const imageId = workbook.addImage({
+      buffer: logoBuffer,
+      extension: 'png',
+    });
+    worksheet.addImage(imageId, {
+      tl: { col: 0.1, row: 0.15 },
+      ext: { width: 70, height: 70 },
+    });
+  }
+
+  worksheet.mergeCells('B1:L1');
+  worksheet.getCell('B1').value = 'SANGURUR COMPREHENSIVE SCHOOL';
+  worksheet.getCell('B1').font = { name: 'Lato', size: 14, bold: true, color: { argb: 'FF0F172A' } };
+
+  worksheet.mergeCells('B2:L2');
+  worksheet.getCell('B2').value = 'MOTTO: THINK, CODE, CHANGE THE WORLD';
+  worksheet.getCell('B2').font = { name: 'Lato', size: 10, bold: true, color: { argb: 'FF0F766E' } };
+
+  worksheet.mergeCells('B3:L3');
+  worksheet.getCell('B3').value = `STUDENT BOOTCAMP REACTIONS & QUESTIONNAIRE — ${cohort.name} (${cohort.code})`;
+  worksheet.getCell('B3').font = { name: 'Lato', size: 10, bold: true, color: { argb: 'FF1E3A8A' } };
+
+  worksheet.mergeCells('B4:L4');
+  worksheet.getCell('B4').value = `Generated: ${new Date().toLocaleString('en-KE', { timeZone: 'Africa/Nairobi' })} (EAT) • Responses: ${reactions.length}`;
+  worksheet.getCell('B4').font = { name: 'Lato', size: 9, color: { argb: 'FF475569' } };
+
+  const headers = [
+    '#',
+    'Full Names',
+    'Grade',
+    'Age',
+    'School',
+    'Digital ID',
+    'Cohort',
+    'Overall Rating',
+    'How the Bootcamp Was',
+    'Highlight / Suggestion',
+    'Feelings Selected',
+    'How Learner Felt',
+    'Submitted Date',
+  ];
+
+  const headerRow = worksheet.getRow(6);
+  headerRow.values = headers;
+  headerRow.height = 22;
+  headerRow.eachCell((cell) => {
+    cell.font = { name: 'Lato', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+    cell.fill = {
+      type: 'pattern',
+      pattern: 'solid',
+      fgColor: { argb: 'FF0F766E' },
+    };
+    cell.alignment = { vertical: 'middle', horizontal: 'left' };
+  });
+
+  const ratingLabelMap = new Map(BOOTCAMP_RATING_OPTIONS.map((o) => [o.value, o.label]));
+
+  reactions.forEach((r, idx) => {
+    const row = worksheet.addRow([
+      idx + 1,
+      r.fullName || '',
+      r.grade || '',
+      r.age || '',
+      r.schoolName || '',
+      r.learnerId || '',
+      r.cohortName ? `${r.cohortName} (${r.cohortCode})` : r.cohortCode || '',
+      ratingLabelMap.get(r.bootcampRating) || r.bootcampRating,
+      r.howBootcampWas || '',
+      r.learnedHighlight || '',
+      (r.feelingTags || []).join(', '),
+      r.howLearnerFelt || '',
+      (r.updatedAt || r.submittedAt || '').slice(0, 10),
+    ]);
+    row.font = { name: 'Lato', size: 9.5 };
+    row.alignment = { vertical: 'top', wrapText: true };
+  });
+
+  worksheet.columns = [
+    { width: 6 },
+    { width: 26 },
+    { width: 14 },
+    { width: 8 },
+    { width: 26 },
+    { width: 18 },
+    { width: 22 },
+    { width: 15 },
+    { width: 42 },
+    { width: 32 },
+    { width: 26 },
+    { width: 42 },
+    { width: 14 },
+  ];
+
+  const buffer = await workbook.xlsx.writeBuffer();
+  triggerExcelDownload(buffer as ArrayBuffer, `${filename}.xlsx`);
+}
+
+export function exportStudentReactionsToCSV(reactions: StudentReaction[], filename: string) {
+  const ratingLabelMap = new Map(BOOTCAMP_RATING_OPTIONS.map((o) => [o.value, o.label]));
+  const exportData = reactions.map((r, idx) => ({
+    '#': idx + 1,
+    'Full Names': r.fullName || '',
+    'Grade': r.grade || '',
+    'Age': r.age || '',
+    'School': r.schoolName || '',
+    'Digital ID': r.learnerId || '',
+    'Cohort': r.cohortName ? `${r.cohortName} (${r.cohortCode})` : r.cohortCode || '',
+    'Overall Rating': ratingLabelMap.get(r.bootcampRating) || r.bootcampRating,
+    'How the Bootcamp Was': r.howBootcampWas || '',
+    'Highlight / Suggestion': r.learnedHighlight || '',
+    'Feelings Selected': (r.feelingTags || []).join(', '),
+    'How Learner Felt': r.howLearnerFelt || '',
+    'Submitted Date': (r.updatedAt || r.submittedAt || '').slice(0, 10),
+  }));
+
+  const ws = XLSX.utils.json_to_sheet(exportData);
+  const csv = XLSX.utils.sheet_to_csv(ws);
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const link = document.createElement('a');
+  const url = URL.createObjectURL(blob);
+  link.setAttribute('href', url);
+  link.setAttribute('download', `${filename}.csv`);
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
+

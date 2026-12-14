@@ -17,6 +17,9 @@
 4. **Curriculum Snapshot Immutability**:
    - Once a curriculum snapshot is bound to a cohort, historical learning logs reference immutable snapshot versions to prevent curriculum rewrite vulnerabilities.
 
+5. **Bootcamp Questionnaire Isolation (`studentReactions`)**:
+   - Learners may only read, create, and update their own questionnaire (`react_{cohortId}_{uid}`) for cohorts they belong to, with strict field/length validation. Teachers/admins may read and export reactions scoped to their cohorts.
+
 ---
 
 ## 2. The "Dirty Dozen" Adversarial Payloads

@@ -39,6 +39,7 @@ import {
   CohortClass,
   CourseOffered,
   UnderstandingLevel,
+  StudentReaction,
 } from '../types';
 import {
   PREDEFINED_CURRICULA,
@@ -60,6 +61,7 @@ import {
   MatchableCohort,
   MatchableLearner,
 } from '../utils/learnerMatchUtils';
+import { matchCohortClassForGrade } from '../utils/cohortUtils';
 
 export { UPPER_JUNIOR_SENIOR_CURRICULUM_ID, isUpperJuniorSeniorTrack };
 
@@ -1576,6 +1578,7 @@ async function getNextLearnerDigitalIdsDirect(count: number): Promise<string[]> 
 export async function createLearnerDirect(params: {
   fullName: string;
   cohortId: string;
+  assignedCohortIds?: string[];
   levelId?: string;
   levelName?: string;
   classId?: string;
@@ -1595,9 +1598,20 @@ export async function createLearnerDirect(params: {
   }
 
   try {
-    const cohortSnap = await getDoc(doc(db, 'cohorts', params.cohortId));
-    if (!cohortSnap.exists()) {
-      throw new Error('Selected cohort was not found.');
+    const extraCohortIds: string[] = Array.isArray(params.assignedCohortIds)
+      ? params.assignedCohortIds.map((v) => String(v || '').trim()).filter(Boolean)
+      : [];
+    const targetCohortIds = Array.from(
+      new Set([String(params.cohortId).trim(), ...extraCohortIds].filter(Boolean))
+    ).slice(0, 20);
+
+    const cohortSnaps = await Promise.all(
+      targetCohortIds.map((cid) => getDoc(doc(db, 'cohorts', cid)))
+    );
+    for (let i = 0; i < cohortSnaps.length; i++) {
+      if (!cohortSnaps[i].exists()) {
+        throw new Error(`Selected cohort (${targetCohortIds[i]}) was not found.`);
+      }
     }
 
     let resolvedLevelId = params.levelId || null;
@@ -1692,20 +1706,46 @@ export async function createLearnerDirect(params: {
         ? Math.round(Number(params.age))
         : null;
 
+    const extraCohortIdsToEnroll = targetCohortIds.filter((cid) => cid !== String(params.cohortId).trim());
+    let allClassesForExtraCohorts: CohortClass[] = [];
+    if (extraCohortIdsToEnroll.length > 0) {
+      const clsSnap = await getDocs(collection(db, 'cohortClasses')).catch(() => null);
+      if (clsSnap) {
+        allClassesForExtraCohorts = clsSnap.docs.map((d) => ({ ...d.data(), id: d.id } as CohortClass));
+      }
+    }
+
     if (matchResult.matchedLearner) {
       const existing = matchResult.matchedLearner;
       const constantDigitalId = getConstantDigitalId(existing);
       const existingCohorts: string[] = Array.isArray(existing.assignedCohortIds)
         ? existing.assignedCohortIds.filter(Boolean).map((c: any) => String(c))
         : [];
-      const mergedCohortIds = Array.from(new Set([...existingCohorts, params.cohortId])).slice(0, 20);
+      const mergedCohortIds = Array.from(new Set([...existingCohorts, ...targetCohortIds])).slice(0, 20);
+
+      const incomingGradeClean = params.grade?.trim().slice(0, 64) || '';
+      const mergedGrade =
+        incomingGradeClean && (!existing.grade || !areGradesSimilar(incomingGradeClean, existing.grade))
+          ? incomingGradeClean
+          : existing.grade || incomingGradeClean || null;
+
+      const extraMatchedClassesByCohort = new Map<string, CohortClass>();
+      for (const extraCid of extraCohortIdsToEnroll) {
+        const classesInCohort = allClassesForExtraCohorts.filter((c) => c.cohortId === extraCid);
+        const matched = matchCohortClassForGrade(mergedGrade, classesInCohort);
+        if (matched) extraMatchedClassesByCohort.set(extraCid, matched);
+      }
 
       const existingClasses: string[] = Array.isArray(existing.assignedClassIds)
         ? existing.assignedClassIds.filter(Boolean).map((c: any) => String(c))
         : [];
-      const mergedClassIds = resolvedClassId
-        ? Array.from(new Set([...existingClasses, resolvedClassId])).slice(0, 20)
-        : existingClasses;
+      const mergedClassIds = Array.from(
+        new Set([
+          ...existingClasses,
+          ...(resolvedClassId ? [resolvedClassId] : []),
+          ...Array.from(extraMatchedClassesByCohort.values()).map((c) => c.id),
+        ])
+      ).slice(0, 20);
 
       const incomingSchoolClean = params.schoolName?.trim().slice(0, 128) || '';
       const mergedSchool =
@@ -1716,11 +1756,6 @@ export async function createLearnerDirect(params: {
           ? incomingSchoolClean
           : existing.schoolName || 'Sangurur Comprehensive School';
 
-      const incomingGradeClean = params.grade?.trim().slice(0, 64) || '';
-      const mergedGrade =
-        incomingGradeClean && (!existing.grade || !areGradesSimilar(incomingGradeClean, existing.grade))
-          ? incomingGradeClean
-          : existing.grade || incomingGradeClean || null;
       const mergedGender =
         params.gender && validGenders.has(params.gender) ? params.gender : existing.gender || null;
       const mergedAge = validAge !== null ? validAge : existing.age ?? null;
@@ -1746,19 +1781,28 @@ export async function createLearnerDirect(params: {
 
       await updateDoc(doc(db, 'learners', existing.id), updateFields);
 
-      const memberId = `mem_${params.cohortId}_${existing.id}`;
-      const existingMem = await getDoc(doc(db, 'cohortMembers', memberId));
-      await setDoc(doc(db, 'cohortMembers', memberId), {
-        id: memberId,
-        cohortId: params.cohortId,
-        learnerId: existing.id,
-        learnerName: updateFields.fullName,
-        learnerCode: constantDigitalId,
-        ...(updateFields.levelId ? { levelId: updateFields.levelId, levelName: updateFields.levelName } : {}),
-        ...(updateFields.classId ? { classId: updateFields.classId, className: updateFields.className } : {}),
-        joinedAt: existingMem.exists() ? existingMem.data()?.joinedAt || now : now,
-        status: 'active',
-      });
+      for (const cid of targetCohortIds) {
+        const isPrimary = cid === String(params.cohortId).trim();
+        const extraCls = extraMatchedClassesByCohort.get(cid);
+        const memLevelId = isPrimary ? updateFields.levelId : extraCls?.levelId || null;
+        const memLevelName = isPrimary ? updateFields.levelName : extraCls?.levelName || null;
+        const memClassId = isPrimary ? updateFields.classId : extraCls?.id || null;
+        const memClassName = isPrimary ? updateFields.className : extraCls?.name || null;
+
+        const memberId = `mem_${cid}_${existing.id}`;
+        const existingMem = await getDoc(doc(db, 'cohortMembers', memberId));
+        await setDoc(doc(db, 'cohortMembers', memberId), {
+          id: memberId,
+          cohortId: cid,
+          learnerId: existing.id,
+          learnerName: updateFields.fullName,
+          learnerCode: constantDigitalId,
+          ...(memLevelId ? { levelId: memLevelId, levelName: memLevelName } : {}),
+          ...(memClassId ? { classId: memClassId, className: memClassName } : {}),
+          joinedAt: existingMem.exists() ? existingMem.data()?.joinedAt || now : now,
+          status: 'active',
+        });
+      }
 
       await logAuditEvent({
         actorId: params.teacherId,
@@ -1767,7 +1811,7 @@ export async function createLearnerDirect(params: {
         action: 'ENROLL_EXISTING_LEARNER',
         targetEntity: 'learner',
         targetId: existing.id,
-        details: `Auto-matched returning learner ${updateFields.fullName} with constant Digital ID ${constantDigitalId} into cohort ${params.cohortId} (${matchResult.matchReason}).`,
+        details: `Auto-matched returning learner ${updateFields.fullName} with constant Digital ID ${constantDigitalId} into cohort(s) ${targetCohortIds.join(', ')} (${matchResult.matchReason}).`,
       });
 
       const mergedPublic: Record<string, any> = {
@@ -1796,6 +1840,19 @@ export async function createLearnerDirect(params: {
     const passwordHash = await hashPasswordBrowser(DEFAULT_INITIAL_LEARNER_PASSWORD, salt);
     const docId = `learner_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
 
+    const extraMatchedClassesForNew = new Map<string, CohortClass>();
+    for (const extraCid of extraCohortIdsToEnroll) {
+      const classesInCohort = allClassesForExtraCohorts.filter((c) => c.cohortId === extraCid);
+      const matched = matchCohortClassForGrade(params.grade?.trim() || null, classesInCohort);
+      if (matched) extraMatchedClassesForNew.set(extraCid, matched);
+    }
+    const newAssignedClassIds = Array.from(
+      new Set([
+        ...(resolvedClassId ? [resolvedClassId] : []),
+        ...Array.from(extraMatchedClassesForNew.values()).map((c) => c.id),
+      ])
+    ).slice(0, 20);
+
     const newLearnerRecord = {
       id: docId,
       fullName: cleanFullName,
@@ -1807,8 +1864,8 @@ export async function createLearnerDirect(params: {
       schoolName: resolveCanonicalSchoolName(params.schoolName),
       grade: params.grade?.trim() || null,
       guardianContact: params.guardianContact?.trim() || null,
-      assignedCohortIds: [params.cohortId],
-      assignedClassIds: resolvedClassId ? [resolvedClassId] : [],
+      assignedCohortIds: targetCohortIds,
+      assignedClassIds: newAssignedClassIds,
       levelId: resolvedLevelId,
       levelName: resolvedLevelName,
       classId: resolvedClassId,
@@ -1825,18 +1882,27 @@ export async function createLearnerDirect(params: {
 
     await setDoc(doc(db, 'learners', docId), newLearnerRecord);
 
-    const memberId = `mem_${params.cohortId}_${docId}`;
-    await setDoc(doc(db, 'cohortMembers', memberId), {
-      id: memberId,
-      cohortId: params.cohortId,
-      learnerId: docId,
-      learnerName: newLearnerRecord.fullName,
-      learnerCode: digitalId,
-      ...(resolvedLevelId ? { levelId: resolvedLevelId, levelName: resolvedLevelName } : {}),
-      ...(resolvedClassId ? { classId: resolvedClassId, className: resolvedClassName } : {}),
-      joinedAt: now,
-      status: 'active',
-    });
+    for (const cid of targetCohortIds) {
+      const isPrimary = cid === String(params.cohortId).trim();
+      const extraCls = extraMatchedClassesForNew.get(cid);
+      const memLevelId = isPrimary ? resolvedLevelId : extraCls?.levelId || null;
+      const memLevelName = isPrimary ? resolvedLevelName : extraCls?.levelName || null;
+      const memClassId = isPrimary ? resolvedClassId : extraCls?.id || null;
+      const memClassName = isPrimary ? resolvedClassName : extraCls?.name || null;
+
+      const memberId = `mem_${cid}_${docId}`;
+      await setDoc(doc(db, 'cohortMembers', memberId), {
+        id: memberId,
+        cohortId: cid,
+        learnerId: docId,
+        learnerName: newLearnerRecord.fullName,
+        learnerCode: digitalId,
+        ...(memLevelId ? { levelId: memLevelId, levelName: memLevelName } : {}),
+        ...(memClassId ? { classId: memClassId, className: memClassName } : {}),
+        joinedAt: now,
+        status: 'active',
+      });
+    }
 
     await logAuditEvent({
       actorId: params.teacherId,
@@ -1845,7 +1911,7 @@ export async function createLearnerDirect(params: {
       action: 'CREATE_LEARNER',
       targetEntity: 'learner',
       targetId: docId,
-      details: `Registered learner ${newLearnerRecord.fullName} with Digital ID ${digitalId} in cohort ${params.cohortId}${resolvedClassName ? ` (${resolvedLevelName || ''} / ${resolvedClassName})` : ''}.`,
+      details: `Registered learner ${newLearnerRecord.fullName} with Digital ID ${digitalId} in cohort(s) ${targetCohortIds.join(', ')}${resolvedClassName ? ` (${resolvedLevelName || ''} / ${resolvedClassName})` : ''}.`,
     });
 
     const { passwordHash: _ph, salt: _s, ...publicLearner } = newLearnerRecord;
@@ -3474,4 +3540,306 @@ export async function mergeDuplicateSchoolsInFirestore(params: {
     throw error;
   }
 }
+
+export async function assignLearnersToCohortsDirect(params: {
+  learnerIds: string[];
+  cohortIds: string[];
+  mode?: 'add' | 'sync';
+  classId?: string;
+  teacherId: string;
+  teacherName: string;
+  teacherRole?: string;
+}): Promise<{ updatedCount: number }> {
+  if (!auth.currentUser) {
+    throw new Error('Staff authentication required. Please sign in again.');
+  }
+
+  const learnerIds = Array.from(new Set(params.learnerIds.map((v) => String(v || '').trim()).filter(Boolean)));
+  const cohortIds = Array.from(new Set(params.cohortIds.map((v) => String(v || '').trim()).filter(Boolean))).slice(0, 20);
+  const mode: 'add' | 'sync' = params.mode === 'sync' ? 'sync' : 'add';
+
+  if (learnerIds.length === 0) {
+    throw new Error('Select at least one learner.');
+  }
+  if (mode === 'add' && cohortIds.length === 0) {
+    throw new Error('Select at least one target cohort.');
+  }
+  if (mode === 'sync' && learnerIds.length > 1) {
+    throw new Error('Sync mode applies to a single learner at a time.');
+  }
+
+  try {
+    const cohortSnaps = await Promise.all(cohortIds.map((cid) => getDoc(doc(db, 'cohorts', cid))));
+    for (let i = 0; i < cohortSnaps.length; i++) {
+      if (!cohortSnaps[i].exists()) {
+        throw new Error(`Cohort ${cohortIds[i]} was not found.`);
+      }
+    }
+
+    const classesSnap = await getDocs(collection(db, 'cohortClasses')).catch(() => null);
+    const classesByCohort = new Map<string, CohortClass[]>();
+    let explicitClassObj: CohortClass | null = null;
+    if (classesSnap) {
+      for (const d of classesSnap.docs) {
+        const cls = { ...d.data(), id: d.id } as CohortClass;
+        const cid = String(cls.cohortId || '').trim();
+        if (!cid) continue;
+        if (!classesByCohort.has(cid)) classesByCohort.set(cid, []);
+        classesByCohort.get(cid)!.push(cls);
+        if (params.classId && cls.id === params.classId) {
+          explicitClassObj = cls;
+        }
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    let updatedCount = 0;
+
+    for (const lid of learnerIds) {
+      const learnerRef = doc(db, 'learners', lid);
+      const lSnap = await getDoc(learnerRef);
+      if (!lSnap.exists()) continue;
+
+      const existing = lSnap.data() as Record<string, any>;
+      const existingCohorts: string[] = Array.isArray(existing.assignedCohortIds)
+        ? existing.assignedCohortIds.filter(Boolean).map((c: any) => String(c))
+        : [];
+      const existingClasses: string[] = Array.isArray(existing.assignedClassIds)
+        ? existing.assignedClassIds.filter(Boolean).map((c: any) => String(c))
+        : [];
+
+      const nextCohortIds =
+        mode === 'sync'
+          ? cohortIds
+          : Array.from(new Set([...existingCohorts, ...cohortIds])).slice(0, 20);
+
+      const digitalId = String(existing.digitalId || existing.learnerId || existing.username || '');
+      const learnerName = String(existing.fullName || 'Learner');
+      const learnerGrade = existing.grade ? String(existing.grade) : null;
+
+      const nextClassIdSet = new Set<string>(existingClasses);
+      let primaryClassUpdate: { levelId?: string; levelName?: string; classId?: string; className?: string } | null = null;
+
+      if (mode === 'sync') {
+        const removedCohorts = existingCohorts.filter((cid) => !nextCohortIds.includes(cid));
+        for (const remCid of removedCohorts) {
+          await deleteDoc(doc(db, 'cohortMembers', `mem_${remCid}_${lid}`)).catch(() => {});
+          const clsInRemoved = (classesByCohort.get(remCid) || []).map((c) => c.id);
+          clsInRemoved.forEach((clsId) => nextClassIdSet.delete(clsId));
+        }
+      }
+
+      for (const cid of cohortIds) {
+        const classesInCohort = classesByCohort.get(cid) || [];
+        const preferredClsId = explicitClassObj && explicitClassObj.cohortId === cid ? explicitClassObj.id : null;
+        const matchedCls = matchCohortClassForGrade(learnerGrade, classesInCohort, preferredClsId);
+
+        if (matchedCls) {
+          nextClassIdSet.add(matchedCls.id);
+          if (!primaryClassUpdate || (explicitClassObj && matchedCls.id === explicitClassObj.id)) {
+            primaryClassUpdate = {
+              levelId: matchedCls.levelId || undefined,
+              levelName: matchedCls.levelName || undefined,
+              classId: matchedCls.id,
+              className: matchedCls.name,
+            };
+          }
+        }
+
+        const memberId = `mem_${cid}_${lid}`;
+        const existingMem = await getDoc(doc(db, 'cohortMembers', memberId));
+        const shouldWriteMem =
+          !existingMem.exists() ||
+          Boolean(preferredClsId) ||
+          Boolean(matchedCls && !existingMem.data()?.classId);
+        if (shouldWriteMem) {
+          await setDoc(doc(db, 'cohortMembers', memberId), {
+            id: memberId,
+            cohortId: cid,
+            learnerId: lid,
+            learnerName,
+            learnerCode: digitalId,
+            ...(matchedCls?.levelId ? { levelId: matchedCls.levelId, levelName: matchedCls.levelName } : {}),
+            ...(matchedCls?.id ? { classId: matchedCls.id, className: matchedCls.name } : {}),
+            joinedAt: existingMem.exists() ? existingMem.data()?.joinedAt || nowIso : nowIso,
+            status: 'active',
+          });
+        }
+      }
+
+      const nextClassIds = Array.from(nextClassIdSet).slice(0, 20);
+      const cohortsChanged =
+        nextCohortIds.length !== existingCohorts.length ||
+        nextCohortIds.some((c, idx) => existingCohorts[idx] !== c);
+      const classesChanged =
+        nextClassIds.length !== existingClasses.length ||
+        nextClassIds.some((c, idx) => existingClasses[idx] !== c);
+
+      const updatePayload: Record<string, any> = {
+        assignedCohortIds: nextCohortIds,
+        assignedClassIds: nextClassIds,
+        updatedAt: nowIso,
+      };
+      if (explicitClassObj && cohortIds.includes(explicitClassObj.cohortId)) {
+        updatePayload.levelId = explicitClassObj.levelId || null;
+        updatePayload.levelName = explicitClassObj.levelName || null;
+        updatePayload.classId = explicitClassObj.id;
+        updatePayload.className = explicitClassObj.name;
+      } else if (!existing.classId && primaryClassUpdate?.classId) {
+        updatePayload.levelId = primaryClassUpdate.levelId || null;
+        updatePayload.levelName = primaryClassUpdate.levelName || null;
+        updatePayload.classId = primaryClassUpdate.classId;
+        updatePayload.className = primaryClassUpdate.className || null;
+      }
+
+      if (cohortsChanged || classesChanged || explicitClassObj) {
+        await updateDoc(learnerRef, stripUndefinedDeep(updatePayload));
+      }
+
+      updatedCount++;
+    }
+
+    await logAuditEvent({
+      actorId: params.teacherId,
+      actorName: params.teacherName,
+      actorRole: params.teacherRole || 'teacher',
+      action: 'ASSIGN_LEARNER_COHORTS',
+      targetEntity: 'cohortMembers',
+      targetId: cohortIds.join(',').slice(0, 128) || 'sync',
+      details: `${mode === 'sync' ? 'Synced' : 'Added'} ${updatedCount} learner(s) across ${cohortIds.length} cohort(s): ${cohortIds.join(', ')}.`,
+    }).catch(() => {});
+
+    return { updatedCount };
+  } catch (error: any) {
+    if (error?.message?.includes('not found') || error?.message?.includes('Select at least')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.UPDATE, 'learners');
+    throw error;
+  }
+}
+
+export async function assignLearnersToCohorts(
+  params: {
+    learnerIds: string[];
+    cohortIds: string[];
+    mode?: 'add' | 'sync';
+    classId?: string;
+    teacherId: string;
+    teacherName: string;
+    teacherRole?: string;
+  },
+  teacherToken?: string | null
+): Promise<{ updatedCount: number }> {
+  let shouldFallbackToFirestore = false;
+
+  try {
+    const res = await teacherFetch('/api/learners/assign-cohorts', teacherToken, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        learnerIds: params.learnerIds,
+        cohortIds: params.cohortIds,
+        mode: params.mode || 'add',
+        ...(params.classId ? { classId: params.classId } : {}),
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success) {
+      return { updatedCount: Number(data.updatedCount || params.learnerIds.length) };
+    }
+    if (isAdminSdkUnavailableResponse(res.status, data) && auth.currentUser) {
+      shouldFallbackToFirestore = true;
+    } else {
+      throw new Error(data.error || `Failed to assign learners to cohorts (HTTP ${res.status})`);
+    }
+  } catch (err: any) {
+    if (err instanceof TypeError && auth.currentUser) {
+      shouldFallbackToFirestore = true;
+    } else if (!shouldFallbackToFirestore) {
+      throw err;
+    }
+  }
+
+  return assignLearnersToCohortsDirect(params);
+}
+
+// ----------------- STUDENT BOOTCAMP QUESTIONNAIRE REACTIONS -----------------
+export async function getStudentReactions(filters?: {
+  cohortId?: string;
+  cohortIds?: string[];
+  teacherToken?: string | null;
+}): Promise<StudentReaction[]> {
+  let shouldFallbackToFirestore = false;
+
+  try {
+    const qs = filters?.cohortId
+      ? `?cohortId=${encodeURIComponent(filters.cohortId)}`
+      : '';
+    const res = await teacherFetch(
+      `/api/teacher/student-reactions${qs}`,
+      filters?.teacherToken
+    );
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success && Array.isArray(data.reactions)) {
+      const items = data.reactions as StudentReaction[];
+      if (filters?.cohortIds && !filters.cohortId) {
+        const allowed = new Set(filters.cohortIds);
+        return items.filter((r) => allowed.has(r.cohortId));
+      }
+      return items;
+    }
+    if (isAdminSdkUnavailableResponse(res.status, data) && auth.currentUser) {
+      shouldFallbackToFirestore = true;
+    } else if (res.status === 401 || res.status === 403) {
+      return [];
+    } else if (auth.currentUser) {
+      shouldFallbackToFirestore = true;
+    } else {
+      return [];
+    }
+  } catch (err) {
+    if (auth.currentUser) {
+      shouldFallbackToFirestore = true;
+    } else {
+      return [];
+    }
+  }
+
+  if (!shouldFallbackToFirestore || !auth.currentUser) {
+    return [];
+  }
+
+  try {
+    const colRef = collection(db, 'studentReactions');
+    let items: StudentReaction[] = [];
+
+    if (filters?.cohortIds && !filters.cohortId) {
+      if (filters.cohortIds.length === 0) return [];
+      const perCohort = await Promise.all(
+        filters.cohortIds.map(async (cid) => {
+          const snap = await getDocs(query(colRef, where('cohortId', '==', cid)));
+          return snap.docs.map((d) => ({ ...d.data(), id: d.id } as StudentReaction));
+        })
+      );
+      items = perCohort.flat();
+    } else {
+      const q = filters?.cohortId
+        ? query(colRef, where('cohortId', '==', filters.cohortId))
+        : colRef;
+      const snap = await getDocs(q);
+      items = snap.docs.map((d) => ({ ...d.data(), id: d.id } as StudentReaction));
+    }
+
+    return items.sort((a, b) =>
+      String(b.updatedAt || b.submittedAt || '').localeCompare(
+        String(a.updatedAt || a.submittedAt || '')
+      )
+    );
+  } catch (error) {
+    console.warn('Unable to load student reactions from Firestore:', error);
+    return [];
+  }
+}
+
 

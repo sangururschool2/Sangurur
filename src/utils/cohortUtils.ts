@@ -1,4 +1,4 @@
-import { Cohort, DailyRegister, Learner } from '../types';
+import { Cohort, DailyRegister, Learner, WeeklyTimetableEntry, classifyEducationLevel } from '../types';
 
 export interface HolidayCohortPreset {
   key: 'april' | 'august' | 'nov_dec';
@@ -70,16 +70,107 @@ export function matchesHolidayKeyword(cohort: Cohort, keyword: 'april' | 'august
   );
 }
 
-export function isPreviousHolidayCohort(cohort: Cohort): boolean {
-  return matchesHolidayKeyword(cohort, 'april') || matchesHolidayKeyword(cohort, 'august');
+export function getNairobiTodayIso(): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Nairobi',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date());
+  const year = parts.find((p) => p.type === 'year')?.value || '2026';
+  const month = parts.find((p) => p.type === 'month')?.value || '01';
+  const day = parts.find((p) => p.type === 'day')?.value || '01';
+  return `${year}-${month}-${day}`;
+}
+
+function shiftIsoYmd(baseYmd: string, daysDelta: number): string {
+  const [y, m, d] = baseYmd.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + daysDelta)).toISOString().slice(0, 10);
+}
+
+export interface CohortTrainingWindow {
+  startDate: string | null;
+  endDate: string | null;
+  hasEnded: boolean;
+  maxAllowedRegisterDate: string;
+  defaultPreviousRegisterDate: string;
+}
+
+/**
+ * Resolves the effective training start/end window for a cohort.
+ * Ensures the 2026 holiday cohorts (including NOV/DEC/2026: 2026-11-02 to 2026-12-11)
+ * enforce their historical end dates so learners cannot mark a "today" register after training ends.
+ */
+export function getCohortTrainingWindow(
+  cohort: Pick<Cohort, 'name' | 'code' | 'description' | 'startDate' | 'endDate'>,
+  referenceDateYmd?: string
+): CohortTrainingWindow {
+  const today =
+    referenceDateYmd && /^\d{4}-\d{2}-\d{2}$/.test(referenceDateYmd)
+      ? referenceDateYmd
+      : getNairobiTodayIso();
+
+  const validIso = (val?: string | null): string | null =>
+    val && /^\d{4}-\d{2}-\d{2}$/.test(val.trim()) ? val.trim() : null;
+
+  let startDate = validIso(cohort.startDate);
+  let endDate = validIso(cohort.endDate);
+
+  const metaText = `${cohort.name || ''} ${cohort.code || ''}`;
+  const hasFutureYear = /\b202[7-9]\b|\b203\d\b/.test(metaText) || Boolean(startDate && startDate >= '2027-01-01');
+
+  if (!hasFutureYear) {
+    if (matchesHolidayKeyword(cohort as Cohort, 'april')) {
+      if (!startDate) startDate = '2026-04-06';
+      if (!endDate) endDate = '2026-04-24';
+    } else if (matchesHolidayKeyword(cohort as Cohort, 'august')) {
+      if (!startDate) startDate = '2026-08-03';
+      if (!endDate) endDate = '2026-08-28';
+    } else if (matchesHolidayKeyword(cohort as Cohort, 'nov_dec')) {
+      if (!startDate) startDate = '2026-11-02';
+      if (!endDate || endDate > '2026-12-11') endDate = '2026-12-11';
+    }
+  }
+
+  const hasEnded = Boolean(endDate && endDate < today);
+  const maxAllowedRegisterDate = endDate && endDate < today ? endDate : today;
+
+  let defaultPreviousRegisterDate: string;
+  if (hasEnded && endDate) {
+    defaultPreviousRegisterDate = endDate;
+  } else {
+    const yesterday = shiftIsoYmd(today, -1);
+    if (startDate && yesterday < startDate) {
+      defaultPreviousRegisterDate = today;
+    } else {
+      defaultPreviousRegisterDate =
+        yesterday <= maxAllowedRegisterDate ? yesterday : maxAllowedRegisterDate;
+    }
+  }
+
+  return {
+    startDate,
+    endDate,
+    hasEnded,
+    maxAllowedRegisterDate,
+    defaultPreviousRegisterDate,
+  };
+}
+
+export function isPreviousHolidayCohort(cohort: Cohort, referenceDateYmd?: string): boolean {
+  if (matchesHolidayKeyword(cohort, 'april') || matchesHolidayKeyword(cohort, 'august')) {
+    return true;
+  }
+  return getCohortTrainingWindow(cohort, referenceDateYmd).hasEnded;
 }
 
 export function resolveHistoricalCohortDate(cohort: Cohort, nairobiToday: string): string {
-  const candidates = [cohort.endDate, cohort.startDate];
-  for (const dt of candidates) {
-    if (dt && /^\d{4}-\d{2}-\d{2}$/.test(dt) && dt <= nairobiToday) {
-      return dt;
-    }
+  const window = getCohortTrainingWindow(cohort, nairobiToday);
+  if (window.endDate && window.endDate <= nairobiToday) {
+    return window.endDate;
+  }
+  if (window.startDate && window.startDate <= nairobiToday) {
+    return window.startDate;
   }
   if (matchesHolidayKeyword(cohort, 'april')) {
     const yr = nairobiToday.slice(0, 4);
@@ -144,6 +235,36 @@ export function doesRegisterBelongToCohort(reg: DailyRegister, cohort: Cohort): 
     reg.cohortId === cohort.id ||
     (Boolean(cohort.code) && Boolean(reg.cohortCode) && reg.cohortCode.toUpperCase() === cohort.code.toUpperCase())
   );
+}
+
+export interface CohortClassLike {
+  id: string;
+  cohortId: string;
+  levelId?: string;
+  levelName?: string;
+  name: string;
+  gradeBand?: string;
+}
+
+export function matchCohortClassForGrade<T extends CohortClassLike>(
+  grade: string | null | undefined,
+  cohortClassesInCohort: T[],
+  preferredClassId?: string | null
+): T | null {
+  if (preferredClassId) {
+    const exact = cohortClassesInCohort.find((c) => c.id === preferredClassId);
+    if (exact) return exact;
+  }
+  if (cohortClassesInCohort.length === 0) return null;
+  const learnerTier = classifyEducationLevel(grade);
+  if (learnerTier !== 'unspecified') {
+    const matched = cohortClassesInCohort.find((cls) => {
+      const clsTier = classifyEducationLevel(cls.gradeBand, cls.name);
+      return clsTier === learnerTier;
+    });
+    if (matched) return matched;
+  }
+  return cohortClassesInCohort.length === 1 ? cohortClassesInCohort[0] : null;
 }
 
 export interface CohortAttendanceSummary {
@@ -301,3 +422,174 @@ export function computeCohortComparison(
     trend,
   };
 }
+
+export interface CohortTrainingDayItem {
+  date: string;
+  weekday: string;
+  shortWeekday: string;
+  isToday: boolean;
+  isMarked: boolean;
+  register?: DailyRegister;
+  weekLabel?: string;
+  scheduledTopic?: string;
+  scheduledArea?: string;
+}
+
+export interface LearnerRegisterDaysSummary {
+  startDate: string | null;
+  endDate: string | null;
+  totalTrainingDays: number;
+  markedDaysCount: number;
+  unmarkedDaysCount: number;
+  markedDays: CohortTrainingDayItem[];
+  unmarkedDays: CohortTrainingDayItem[];
+}
+
+const WEEKDAY_NAMES = [
+  'Sunday',
+  'Monday',
+  'Tuesday',
+  'Wednesday',
+  'Thursday',
+  'Friday',
+  'Saturday',
+];
+
+const SHORT_WEEKDAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+export function computeLearnerRegisterDaysSummary(
+  cohort: Pick<Cohort, 'id' | 'code' | 'name' | 'description' | 'startDate' | 'endDate'>,
+  registers: DailyRegister[],
+  timetableEntries: WeeklyTimetableEntry[] = [],
+  referenceDateYmd?: string
+): LearnerRegisterDaysSummary {
+  const today =
+    referenceDateYmd && /^\d{4}-\d{2}-\d{2}$/.test(referenceDateYmd)
+      ? referenceDateYmd
+      : getNairobiTodayIso();
+
+  const win = getCohortTrainingWindow(cohort, today);
+  const rangeEnd = win.maxAllowedRegisterDate;
+
+  const regByDate = new Map<string, DailyRegister>();
+  registers.forEach((r) => {
+    const d = String(r.date || '').trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(d)) {
+      if (!regByDate.has(d)) {
+        regByDate.set(d, r);
+      }
+    }
+  });
+
+  let rangeStart = win.startDate;
+  if (!rangeStart) {
+    const ttStarts = timetableEntries
+      .map((e) => String(e.startDate || '').trim())
+      .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d) && d <= rangeEnd)
+      .sort();
+    if (ttStarts.length > 0) {
+      rangeStart = ttStarts[0];
+    }
+  }
+  if (!rangeStart) {
+    const regDates = Array.from(regByDate.keys())
+      .filter((d) => d <= rangeEnd)
+      .sort();
+    if (regDates.length > 0) {
+      rangeStart = regDates[0];
+    }
+  }
+  if (!rangeStart) {
+    rangeStart = shiftIsoYmd(rangeEnd, -13);
+  }
+
+  if (rangeStart > rangeEnd) {
+    return {
+      startDate: rangeStart,
+      endDate: rangeEnd,
+      totalTrainingDays: 0,
+      markedDaysCount: 0,
+      unmarkedDaysCount: 0,
+      markedDays: [],
+      unmarkedDays: [],
+    };
+  }
+
+  // Detect any explicitly scheduled weekend classes from timetable entries
+  const scheduledWeekdays = new Set<string>(['monday', 'tuesday', 'wednesday', 'thursday', 'friday']);
+  timetableEntries.forEach((entry) => {
+    (entry.topics || []).forEach((slot) => {
+      const wd = String(slot.dayOfWeek || '').trim().toLowerCase();
+      if (wd) scheduledWeekdays.add(wd);
+    });
+  });
+
+  // Bound iteration to max 180 calendar days to stay safe
+  const [sy, sm, sd] = rangeStart.split('-').map(Number);
+  const [ey, em, ed] = rangeEnd.split('-').map(Number);
+  const startMs = Date.UTC(sy, sm - 1, sd);
+  const endMs = Date.UTC(ey, em - 1, ed);
+  const totalCalendarDays = Math.min(180, Math.max(0, Math.floor((endMs - startMs) / 86400000) + 1));
+  const effectiveStartMs =
+    endMs - (totalCalendarDays - 1) * 86400000 > startMs
+      ? endMs - (totalCalendarDays - 1) * 86400000
+      : startMs;
+
+  const markedDays: CohortTrainingDayItem[] = [];
+  const unmarkedDays: CohortTrainingDayItem[] = [];
+
+  for (let ms = effectiveStartMs; ms <= endMs; ms += 86400000) {
+    const dt = new Date(ms);
+    const ymd = dt.toISOString().slice(0, 10);
+    const dayIdx = dt.getUTCDay();
+    const weekday = WEEKDAY_NAMES[dayIdx];
+    const shortWeekday = SHORT_WEEKDAY_NAMES[dayIdx];
+    const existingReg = regByDate.get(ymd);
+
+    const isScheduledWeekday = scheduledWeekdays.has(weekday.toLowerCase());
+    if (!isScheduledWeekday && !existingReg) {
+      continue;
+    }
+
+    const matchedWeek =
+      timetableEntries.find((w) => w.startDate <= ymd && ymd <= w.endDate) || null;
+    const matchedSlot = matchedWeek
+      ? (matchedWeek.topics || []).find(
+          (slot) => String(slot.dayOfWeek || '').trim().toLowerCase() === weekday.toLowerCase()
+        )
+      : undefined;
+
+    const item: CohortTrainingDayItem = {
+      date: ymd,
+      weekday,
+      shortWeekday,
+      isToday: ymd === today,
+      isMarked: Boolean(existingReg),
+      ...(existingReg ? { register: existingReg } : {}),
+      ...(matchedWeek?.weekLabel ? { weekLabel: matchedWeek.weekLabel } : {}),
+      ...(matchedSlot?.topicTitle ? { scheduledTopic: matchedSlot.topicTitle } : {}),
+      ...(matchedSlot?.learningArea ? { scheduledArea: matchedSlot.learningArea } : {}),
+    };
+
+    if (existingReg) {
+      markedDays.push(item);
+    } else {
+      unmarkedDays.push(item);
+    }
+  }
+
+  // Sort newest first so the most recent missed/marked days are at the top
+  markedDays.sort((a, b) => b.date.localeCompare(a.date));
+  unmarkedDays.sort((a, b) => b.date.localeCompare(a.date));
+
+  return {
+    startDate: new Date(effectiveStartMs).toISOString().slice(0, 10),
+    endDate: rangeEnd,
+    totalTrainingDays: markedDays.length + unmarkedDays.length,
+    markedDaysCount: markedDays.length,
+    unmarkedDaysCount: unmarkedDays.length,
+    markedDays,
+    unmarkedDays,
+  };
+}
+

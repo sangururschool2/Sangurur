@@ -190,6 +190,17 @@ export interface CorrectionRecord {
   reason: string;
 }
 
+export interface CoveredTopicEntry {
+  topicId: string;
+  topicTitle: string;
+  learningAreaId?: string;
+  learningAreaTitle?: string;
+  moduleId?: string;
+  moduleTitle?: string;
+  topicDescription?: string;
+  understandingLevel?: UnderstandingLevel | null;
+}
+
 export interface DailyRegister {
   id: string; // Deterministic: reg_{cohortId}_{learnerDocId}_{date}
   cohortId: string;
@@ -214,6 +225,7 @@ export interface DailyRegister {
   topicId?: string;
   topicTitle?: string;
   topicDescription?: string;
+  coveredTopics?: CoveredTopicEntry[];
   understandingLevel?: UnderstandingLevel | null;
   reflectionLearned?: string;
   reflectionActivity?: string;
@@ -455,4 +467,52 @@ export function classifyEducationLevel(
   }
   return 'unspecified';
 }
+
+export type BootcampRating = 'amazing' | 'very_good' | 'good' | 'fair' | 'challenging';
+
+export interface StudentReaction {
+  id: string;
+  learnerDocId: string;
+  learnerId: string; // Constant Digital ID
+  cohortId: string;
+  cohortCode: string;
+  cohortName: string;
+  bootcampRating: BootcampRating;
+  howBootcampWas: string;
+  learnedHighlight?: string;
+  feelingTags: string[];
+  howLearnerFelt: string;
+  // End-of-questionnaire learner-entered identification details
+  fullName: string;
+  grade: string;
+  age: number;
+  schoolName: string;
+  submittedAt: string;
+  updatedAt: string;
+}
+
+export const BOOTCAMP_RATING_OPTIONS: Array<{
+  value: BootcampRating;
+  label: string;
+  description: string;
+}> = [
+  { value: 'amazing', label: 'Amazing', description: 'Loved every session and learned a lot' },
+  { value: 'very_good', label: 'Very Good', description: 'Great activities, coding, and mentorship' },
+  { value: 'good', label: 'Good', description: 'Helpful and enjoyable overall' },
+  { value: 'fair', label: 'Fair', description: 'Okay experience, some parts were hard' },
+  { value: 'challenging', label: 'Challenging', description: 'Found the lessons quite tough' },
+];
+
+export const BOOTCAMP_FEELING_TAGS: string[] = [
+  'Excited',
+  'Proud',
+  'Inspired',
+  'Confident',
+  'Happy',
+  'Curious',
+  'Supported',
+  'Challenged',
+  'Grateful',
+];
+
 

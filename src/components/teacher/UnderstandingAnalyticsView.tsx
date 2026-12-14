@@ -11,6 +11,10 @@ import { sendTeacherFeedback } from '../../services/dataService';
 import { generateSupportNeededPDF, generateLearnerUnderstandingPDF } from '../../services/pdfReportGenerator';
 import { ResponsiveModal } from '../common/ResponsiveUI';
 import {
+  getRegisterCoveredTopics,
+  formatRegisterTopicsDisplay,
+} from '../../utils/syllabusCoverageUtils';
+import {
   BrainCircuit,
   Smile,
   Meh,
@@ -108,19 +112,25 @@ export const UnderstandingAnalyticsView: React.FC<UnderstandingAnalyticsViewProp
   >();
 
   cohortFiltered.forEach((r) => {
-    if (!r.topicTitle) return;
-    const existing = topicStatsMap.get(r.topicTitle) || {
-      title: r.topicTitle,
-      total: 0,
-      needsSupport: 0,
-      fair: 0,
-      excellent: 0,
-    };
-    existing.total += 1;
-    if (r.understandingLevel === 'needs_support') existing.needsSupport += 1;
-    if (r.understandingLevel === 'fair') existing.fair += 1;
-    if (r.understandingLevel === 'excellent') existing.excellent += 1;
-    topicStatsMap.set(r.topicTitle, existing);
+    const entries = getRegisterCoveredTopics(r);
+    if (entries.length === 0) return;
+    entries.forEach((entry) => {
+      const title = String(entry.topicTitle || '').trim();
+      if (!title) return;
+      const level = entry.understandingLevel ?? r.understandingLevel;
+      const existing = topicStatsMap.get(title) || {
+        title,
+        total: 0,
+        needsSupport: 0,
+        fair: 0,
+        excellent: 0,
+      };
+      existing.total += 1;
+      if (level === 'needs_support') existing.needsSupport += 1;
+      if (level === 'fair') existing.fair += 1;
+      if (level === 'excellent') existing.excellent += 1;
+      topicStatsMap.set(title, existing);
+    });
   });
 
   const topicBottlenecks = Array.from(topicStatsMap.values())
@@ -429,7 +439,7 @@ export const UnderstandingAnalyticsView: React.FC<UnderstandingAnalyticsViewProp
                     </span>
                   </div>
                   <div className="bg-rose-50/60 border border-rose-100 rounded-xl p-3 space-y-1 text-xs">
-                    <p className="font-bold text-slate-900">Topic: {r.topicTitle || '—'}</p>
+                    <p className="font-bold text-slate-900">Topic: {formatRegisterTopicsDisplay(r)}</p>
                     <p className="text-rose-700 font-medium">
                       Difficulty: {r.reflectionDifficult || 'Flagged topic as confusing'}
                     </p>
@@ -443,7 +453,7 @@ export const UnderstandingAnalyticsView: React.FC<UnderstandingAnalyticsViewProp
                       setFeedbackModalTarget(r);
                       setFeedbackError(null);
                       setFeedbackMessage(
-                        `Hi ${r.learnerName}, I reviewed your reflection on "${r.topicTitle}". Let us do a quick 10-minute recap during the practical session.`
+                        `Hi ${r.learnerName}, I reviewed your reflection on "${formatRegisterTopicsDisplay(r)}". Let us do a quick 10-minute recap during the practical session.`
                       );
                       setFeedbackType('intervention');
                     }}
@@ -479,7 +489,7 @@ export const UnderstandingAnalyticsView: React.FC<UnderstandingAnalyticsViewProp
                       </td>
                       <td className="py-3 px-4 font-semibold text-slate-800 whitespace-nowrap">{r.cohortCode}</td>
                       <td className="py-3 px-4 whitespace-nowrap tabular-nums-sdlr">{r.date}</td>
-                      <td className="py-3 px-4 font-bold text-slate-900">{r.topicTitle || '—'}</td>
+                      <td className="py-3 px-4 font-bold text-slate-900">{formatRegisterTopicsDisplay(r)}</td>
                       <td className="py-3 px-4 max-w-xs text-rose-700 font-medium">
                         {r.reflectionDifficult || 'Flagged topic as confusing'}
                       </td>
@@ -493,7 +503,7 @@ export const UnderstandingAnalyticsView: React.FC<UnderstandingAnalyticsViewProp
                             setFeedbackModalTarget(r);
                             setFeedbackError(null);
                             setFeedbackMessage(
-                              `Hi ${r.learnerName}, I reviewed your reflection on "${r.topicTitle}". Let us do a quick 10-minute recap during the practical session.`
+                              `Hi ${r.learnerName}, I reviewed your reflection on "${formatRegisterTopicsDisplay(r)}". Let us do a quick 10-minute recap during the practical session.`
                             );
                             setFeedbackType('intervention');
                           }}
@@ -541,7 +551,7 @@ export const UnderstandingAnalyticsView: React.FC<UnderstandingAnalyticsViewProp
                     <strong>To:</strong> {feedbackModalTarget.learnerName} ({feedbackModalTarget.learnerId})
                   </p>
                   <p className="break-words">
-                    <strong>Topic:</strong> {feedbackModalTarget.topicTitle || 'N/A'}
+                    <strong>Topic:</strong> {formatRegisterTopicsDisplay(feedbackModalTarget)}
                   </p>
                 </div>
 

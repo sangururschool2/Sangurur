@@ -6,6 +6,8 @@ import {
   Learner,
   DailyRegister,
   WeeklyTimetableEntry,
+  StudentReaction,
+  BOOTCAMP_RATING_OPTIONS,
 } from '../../types';
 import {
   generateDailyAttendancePDF,
@@ -17,12 +19,15 @@ import {
   generateLearnerUnderstandingPDF,
   generateIndividualProgressPDF,
   generateSupportNeededPDF,
+  generateStudentReactionsPDF,
 } from '../../services/pdfReportGenerator';
 import {
   exportRegistersToExcel,
   exportRegistersToCSV,
   exportWeeklySummaryToExcel,
   exportWeeklySummaryToCSV,
+  exportStudentReactionsToExcel,
+  exportStudentReactionsToCSV,
 } from '../../services/excelService';
 import {
   buildCohortLookup,
@@ -35,6 +40,10 @@ import {
 } from '../../utils/reportFieldUtils';
 import { computeWeeklyReportSummary } from '../../utils/weeklyReportSummaryUtils';
 import { doesRegisterBelongToCohort, isLearnerInCohort } from '../../utils/cohortUtils';
+import {
+  countUniqueCoveredTopicsFromRegisters,
+  formatRegisterTopicsDisplay,
+} from '../../utils/syllabusCoverageUtils';
 import { SchoolLogo } from '../common/SchoolLogo';
 import {
   FileSpreadsheet,
@@ -53,6 +62,7 @@ interface ReportsViewProps {
   weeklyTimetables?: WeeklyTimetableEntry[];
   learners: Learner[];
   registers: DailyRegister[];
+  studentReactions?: StudentReaction[];
 }
 
 type ReportType =
@@ -64,7 +74,8 @@ type ReportType =
   | 'curriculum_coverage'
   | 'learner_understanding'
   | 'individual_progress'
-  | 'support_needed';
+  | 'support_needed'
+  | 'student_reactions';
 
 function shiftIsoDate(ymd: string, deltaDays: number): string {
   const ms = Date.parse(`${ymd}T00:00:00Z`);
@@ -91,6 +102,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   weeklyTimetables = [],
   learners,
   registers,
+  studentReactions = [],
 }) => {
   const nairobiToday = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Africa/Nairobi',
@@ -202,6 +214,17 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   const learnerMap = useMemo(() => buildLearnerLookup(learners), [learners]);
   const cohortMap = useMemo(() => buildCohortLookup(cohorts), [cohorts]);
 
+  const filteredReactions = useMemo(
+    () =>
+      studentReactions.filter(
+        (r) =>
+          selectedCohortId === 'all' ||
+          r.cohortId === selectedCohortId ||
+          (activeCohort.code && r.cohortCode === activeCohort.code)
+      ),
+    [studentReactions, selectedCohortId, activeCohort.code]
+  );
+
   const weeklySummary = useMemo(
     () =>
       selectedReport === 'weekly_attendance'
@@ -251,7 +274,15 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                 (acc, la) => acc + la.modules.reduce((mAcc, mod) => mAcc + mod.topics.length, 0),
                 0
               ) || 0;
-        const coveredCount = new Set(reportData.map((r) => r.topicId).filter(Boolean)).size;
+        const scopedTimetable =
+          selectedCohortId === 'all'
+            ? weeklyTimetables
+            : weeklyTimetables.filter((w) => w.cohortId === activeCohort.id);
+        const coveredCount = countUniqueCoveredTopicsFromRegisters(
+          reportData,
+          selectedCohortId === 'all' ? null : activeCohort?.curriculumSnapshot,
+          scopedTimetable
+        );
         generateCurriculumCoveragePDF(activeCohort, coveredCount, totalTopics, reportData, reportContext);
         break;
       }
@@ -266,11 +297,22 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       case 'support_needed':
         generateSupportNeededPDF(reportData, activeCohort, reportContext);
         break;
+      case 'student_reactions':
+        generateStudentReactionsPDF(filteredReactions, activeCohort);
+        break;
     }
   };
 
   // Export Excel
   const handleExportExcel = () => {
+    if (selectedReport === 'student_reactions') {
+      exportStudentReactionsToExcel(
+        filteredReactions,
+        activeCohort,
+        `SDLR_Student_Reactions_${activeCohort.code || selectedCohortId}`
+      );
+      return;
+    }
     if (selectedReport === 'weekly_attendance') {
       const { startStr, endStr } = normalizedWeekBounds;
       exportWeeklySummaryToExcel(
@@ -290,6 +332,13 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
 
   // Export CSV
   const handleExportCSV = () => {
+    if (selectedReport === 'student_reactions') {
+      exportStudentReactionsToCSV(
+        filteredReactions,
+        `SDLR_Student_Reactions_${activeCohort.code || selectedCohortId}`
+      );
+      return;
+    }
     if (selectedReport === 'weekly_attendance') {
       const { startStr, endStr } = normalizedWeekBounds;
       exportWeeklySummaryToCSV(
@@ -351,6 +400,11 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       title: '9. Learners Requiring Support Report',
       desc: 'Flagged students needing intervention.',
     },
+    {
+      id: 'student_reactions' as ReportType,
+      title: '10. Student Bootcamp Reactions',
+      desc: 'Questionnaire responses: how the bootcamp was, how learners felt, names, grade, age & school.',
+    },
   ];
 
   const getUnderstandingPillClass = (label: string) => {
@@ -394,7 +448,11 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           >
             <Printer className="w-4 h-4 text-amber-300 shrink-0" />
             <span>
-              {selectedReport === 'weekly_attendance' ? 'Generate Weekly Summary PDF' : 'Generate PDF Report'}
+              {selectedReport === 'weekly_attendance'
+                ? 'Generate Weekly Summary PDF'
+                : selectedReport === 'student_reactions'
+                ? 'Download Student Reactions'
+                : 'Generate PDF Report'}
             </span>
           </button>
 
@@ -404,7 +462,11 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           >
             <FileSpreadsheet className="w-4 h-4 shrink-0" />
             <span>
-              {selectedReport === 'weekly_attendance' ? 'Export Weekly Excel (.xlsx)' : 'Export Excel (.xlsx)'}
+              {selectedReport === 'weekly_attendance'
+                ? 'Export Weekly Excel (.xlsx)'
+                : selectedReport === 'student_reactions'
+                ? 'Export Reactions Excel (.xlsx)'
+                : 'Export Excel (.xlsx)'}
             </span>
           </button>
 
@@ -583,6 +645,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
               <span className="text-sm font-bold text-slate-800 block tabular-nums-sdlr">
                 {selectedReport === 'weekly_attendance'
                   ? `Weekly Summary (${normalizedWeekBounds.startStr} to ${normalizedWeekBounds.endStr}) • ${reportData.length} Entries`
+                  : selectedReport === 'student_reactions'
+                  ? `Student Bootcamp Reactions: ${filteredReactions.length} Submitted Response${filteredReactions.length === 1 ? '' : 's'}`
                   : `Live Preview: ${reportData.length} Records in Selection`}
               </span>
               <p className="text-xs text-slate-500 break-words">
@@ -630,7 +694,115 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           )}
         </div>
 
-        {reportData.length === 0 ? (
+        {selectedReport === 'student_reactions' ? (
+          filteredReactions.length === 0 ? (
+            <div className="p-8 text-center text-sm text-slate-500 space-y-2">
+              <FileSpreadsheet className="w-8 h-8 text-slate-300 mx-auto" />
+              <p className="font-bold text-slate-700">No student questionnaire reactions submitted yet</p>
+              <p>Learners can submit their bootcamp reactions from their individual accounts.</p>
+            </div>
+          ) : (
+            <>
+              {/* Mobile Reaction Cards */}
+              <div className="md:hidden divide-y divide-slate-100">
+                {filteredReactions.map((r, idx) => {
+                  const ratingLabel =
+                    BOOTCAMP_RATING_OPTIONS.find((o) => o.value === r.bootcampRating)?.label ||
+                    r.bootcampRating;
+                  return (
+                    <div key={r.id} className="p-4 space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <span className="text-xs text-slate-400 font-bold mr-1.5 tabular-nums-sdlr">
+                            #{idx + 1}
+                          </span>
+                          <strong className="text-sm text-slate-900">{r.fullName}</strong>
+                          <p className="text-xs text-slate-500">
+                            {r.grade} &bull; Age {r.age} &bull; {r.schoolName}
+                          </p>
+                        </div>
+                        <span className="px-2 py-0.5 rounded-full bg-teal-100 text-teal-900 text-xs font-bold shrink-0">
+                          {ratingLabel}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-700 break-words">
+                        <strong>How bootcamp was:</strong> {r.howBootcampWas}
+                      </p>
+                      <p className="text-xs text-slate-700 break-words">
+                        <strong>How learner felt:</strong> {r.howLearnerFelt}
+                      </p>
+                      {r.feelingTags?.length > 0 && (
+                        <p className="text-xs text-blue-700 font-semibold">
+                          Feelings: {r.feelingTags.join(', ')}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Desktop Reactions Table */}
+              <div className="hidden md:block sdlr-scroll-x">
+                <table className="w-full min-w-[980px] text-left text-sm">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold">
+                    <tr>
+                      <th className="py-2.5 px-3">#</th>
+                      <th className="py-2.5 px-3">Full Names</th>
+                      <th className="py-2.5 px-3 whitespace-nowrap">Grade &amp; Age</th>
+                      <th className="py-2.5 px-3">School</th>
+                      <th className="py-2.5 px-3 whitespace-nowrap">Cohort</th>
+                      <th className="py-2.5 px-3 whitespace-nowrap">Rating</th>
+                      <th className="py-2.5 px-3">How Bootcamp Was</th>
+                      <th className="py-2.5 px-3">Feelings &amp; How Learner Felt</th>
+                      <th className="py-2.5 px-3 whitespace-nowrap">Date</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-slate-700">
+                    {filteredReactions.map((r, idx) => {
+                      const ratingLabel =
+                        BOOTCAMP_RATING_OPTIONS.find((o) => o.value === r.bootcampRating)?.label ||
+                        r.bootcampRating;
+                      return (
+                        <tr key={r.id} className="hover:bg-slate-50/80 align-top">
+                          <td className="py-2.5 px-3 text-slate-400 tabular-nums-sdlr">{idx + 1}</td>
+                          <td className="py-2.5 px-3 font-bold text-slate-900">
+                            {r.fullName}
+                            <span className="block text-xs font-mono text-slate-400">{r.learnerId}</span>
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap text-xs font-semibold">
+                            {r.grade} &bull; {r.age} yrs
+                          </td>
+                          <td className="py-2.5 px-3 text-xs font-medium">{r.schoolName}</td>
+                          <td className="py-2.5 px-3 whitespace-nowrap text-xs">{r.cohortCode || r.cohortName}</td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <span className="px-2 py-0.5 rounded-full bg-teal-100 text-teal-900 text-xs font-bold">
+                              {ratingLabel}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 max-w-xs text-xs">
+                            <p>{r.howBootcampWas}</p>
+                            {r.learnedHighlight && (
+                              <p className="text-slate-500 mt-1">Highlight: {r.learnedHighlight}</p>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 max-w-xs text-xs">
+                            {r.feelingTags?.length > 0 && (
+                              <p className="font-bold text-blue-800 mb-0.5">{r.feelingTags.join(', ')}</p>
+                            )}
+                            <p>{r.howLearnerFelt}</p>
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap text-xs tabular-nums-sdlr">
+                            {(r.updatedAt || r.submittedAt || '').slice(0, 10) || '—'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )
+        ) : reportData.length === 0 ? (
           <div className="p-8 text-center text-sm text-slate-500 space-y-2">
             <FileSpreadsheet className="w-8 h-8 text-slate-300 mx-auto" />
             <p className="font-bold text-slate-700">No records found for current parameters</p>
@@ -874,7 +1046,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                         <strong>Area of Study:</strong> {resolveReportAreaOfStudy(r, regCohort, reportContext, lr)}
                       </p>
                       <p className="break-words">
-                        <strong>Topic:</strong> {r.topicTitle || '—'}
+                        <strong>Topic:</strong> {formatRegisterTopicsDisplay(r)}
                       </p>
                       <p>
                         <strong>Understanding:</strong>{' '}
@@ -929,7 +1101,9 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                         <td className="py-2 px-3 max-w-[160px] truncate text-emerald-900 font-medium">
                           {resolveReportAreaOfStudy(r, regCohort, reportContext, lr)}
                         </td>
-                        <td className="py-2 px-3 max-w-[150px] truncate">{r.topicTitle || '—'}</td>
+                        <td className="py-2 px-3 max-w-[200px] truncate" title={formatRegisterTopicsDisplay(r)}>
+                          {formatRegisterTopicsDisplay(r)}
+                        </td>
                         <td className="py-2 px-3 font-bold text-blue-700 uppercase whitespace-nowrap">
                           {r.understandingLevel ? r.understandingLevel.replace('_', ' ') : '—'}
                         </td>

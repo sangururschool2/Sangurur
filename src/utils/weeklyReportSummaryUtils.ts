@@ -9,6 +9,7 @@ import {
   resolveReportLearnerLevel,
   resolveReportLearnerName,
 } from './reportFieldUtils';
+import { getRegisterCoveredTopics } from './syllabusCoverageUtils';
 
 export type NormalizedGender = 'male' | 'female' | 'other' | 'unspecified';
 
@@ -285,58 +286,39 @@ export function computeWeeklyReportSummary(
       else if (r.understandingLevel === 'needs_support') needsSupportCount++;
     }
 
-    const topicTaught = !didStudy
-      ? `Did Not Study (${r.nonStudyReason || 'Reason recorded'})`
-      : String(r.topicTitle || '').trim() ||
-        String(r.moduleTitle || '').trim() ||
-        (areaOfStudy !== '—' ? `${areaOfStudy} Session` : 'General Session');
+    const topicEntries = !didStudy
+      ? [
+          {
+            topicTitle: `Did Not Study (${r.nonStudyReason || 'Reason recorded'})`,
+            areaOfStudy,
+            understandingLevel: null as UnderstandingLevel | null,
+          },
+        ]
+      : (() => {
+          const rawCovered = getRegisterCoveredTopics(r);
+          if (rawCovered.length > 0) {
+            return rawCovered.map((item) => ({
+              topicTitle: String(item.topicTitle || '').trim() || 'General Session',
+              areaOfStudy:
+                String(item.learningAreaTitle || '').trim() ||
+                areaOfStudy,
+              understandingLevel: item.understandingLevel ?? r.understandingLevel ?? null,
+            }));
+          }
+          const fallbackTitle =
+            String(r.topicTitle || '').trim() ||
+            String(r.moduleTitle || '').trim() ||
+            (areaOfStudy !== '—' ? `${areaOfStudy} Session` : 'General Session');
+          return [
+            {
+              topicTitle: fallbackTitle,
+              areaOfStudy,
+              understandingLevel: r.understandingLevel ?? null,
+            },
+          ];
+        })();
 
-    if (didStudy && topicTaught !== '—') uniqueTopics.add(topicTaught);
-    if (didStudy && areaOfStudy && areaOfStudy !== '—') uniqueAreas.add(areaOfStudy);
-
-    // 1. Group by Level + Area of Study + Topic Taught + didStudy
-    const topicKey = `${levelLabel.toLowerCase()}||${areaOfStudy.toLowerCase()}||${topicTaught.toLowerCase()}||${didStudy ? '1' : '0'}`;
-    let tAcc = topicAccMap.get(topicKey);
-    if (!tAcc) {
-      tAcc = {
-        key: topicKey,
-        dates: new Set<string>(),
-        level: levelLabel,
-        areaOfStudy,
-        topicTaught,
-        didStudy,
-        learnerKeys: new Set<string>(),
-        presentOrLateCount: 0,
-        absentOrExcusedCount: 0,
-        excellentCount: 0,
-        goodCount: 0,
-        fairCount: 0,
-        needsSupportCount: 0,
-        unratedCount: 0,
-      };
-      topicAccMap.set(topicKey, tAcc);
-    }
-
-    if (r.date) tAcc.dates.add(r.date);
-    tAcc.learnerKeys.add(learnerKey);
-    if (r.status === 'present' || r.status === 'late') tAcc.presentOrLateCount++;
-    else tAcc.absentOrExcusedCount++;
-
-    if (!didStudy) {
-      tAcc.unratedCount++;
-    } else if (r.understandingLevel === 'excellent') {
-      tAcc.excellentCount++;
-    } else if (r.understandingLevel === 'good') {
-      tAcc.goodCount++;
-    } else if (r.understandingLevel === 'fair') {
-      tAcc.fairCount++;
-    } else if (r.understandingLevel === 'needs_support') {
-      tAcc.needsSupportCount++;
-    } else {
-      tAcc.unratedCount++;
-    }
-
-    // 2. Group by Learner
+    // 2. Group by Learner (once per register for attendance, all topics/areas added)
     let lAcc = learnerAccMap.get(learnerKey);
     if (!lAcc) {
       lAcc = {
@@ -361,8 +343,6 @@ export function computeWeeklyReportSummary(
     lAcc.totalEntries++;
     if (r.status === 'present' || r.status === 'late') lAcc.presentOrLateCount++;
     if (didStudy) {
-      if (areaOfStudy && areaOfStudy !== '—') lAcc.areasTaught.add(areaOfStudy);
-      if (topicTaught) lAcc.topicsTaught.add(topicTaught);
       if (r.understandingLevel === 'excellent') lAcc.excellentCount++;
       else if (r.understandingLevel === 'good') lAcc.goodCount++;
       else if (r.understandingLevel === 'fair') lAcc.fairCount++;
@@ -373,6 +353,57 @@ export function computeWeeklyReportSummary(
       String(r.teacherNote || '').trim() ||
       (!didStudy && r.nonStudyReason ? `No study: ${r.nonStudyReason}` : '');
     if (noteText) lAcc.notes.add(noteText);
+
+    // 1. Group by Level + Area of Study + Topic Taught + didStudy
+    for (const te of topicEntries) {
+      if (didStudy && te.topicTitle !== '—') uniqueTopics.add(te.topicTitle);
+      if (didStudy && te.areaOfStudy && te.areaOfStudy !== '—') uniqueAreas.add(te.areaOfStudy);
+      if (didStudy) {
+        if (te.areaOfStudy && te.areaOfStudy !== '—') lAcc.areasTaught.add(te.areaOfStudy);
+        if (te.topicTitle) lAcc.topicsTaught.add(te.topicTitle);
+      }
+
+      const topicKey = `${levelLabel.toLowerCase()}||${te.areaOfStudy.toLowerCase()}||${te.topicTitle.toLowerCase()}||${didStudy ? '1' : '0'}`;
+      let tAcc = topicAccMap.get(topicKey);
+      if (!tAcc) {
+        tAcc = {
+          key: topicKey,
+          dates: new Set<string>(),
+          level: levelLabel,
+          areaOfStudy: te.areaOfStudy,
+          topicTaught: te.topicTitle,
+          didStudy,
+          learnerKeys: new Set<string>(),
+          presentOrLateCount: 0,
+          absentOrExcusedCount: 0,
+          excellentCount: 0,
+          goodCount: 0,
+          fairCount: 0,
+          needsSupportCount: 0,
+          unratedCount: 0,
+        };
+        topicAccMap.set(topicKey, tAcc);
+      }
+
+      if (r.date) tAcc.dates.add(r.date);
+      tAcc.learnerKeys.add(learnerKey);
+      if (r.status === 'present' || r.status === 'late') tAcc.presentOrLateCount++;
+      else tAcc.absentOrExcusedCount++;
+
+      if (!didStudy) {
+        tAcc.unratedCount++;
+      } else if (te.understandingLevel === 'excellent') {
+        tAcc.excellentCount++;
+      } else if (te.understandingLevel === 'good') {
+        tAcc.goodCount++;
+      } else if (te.understandingLevel === 'fair') {
+        tAcc.fairCount++;
+      } else if (te.understandingLevel === 'needs_support') {
+        tAcc.needsSupportCount++;
+      } else {
+        tAcc.unratedCount++;
+      }
+    }
   }
 
   let maleLearnersCount = 0;

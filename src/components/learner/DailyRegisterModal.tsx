@@ -13,9 +13,20 @@ import {
   retrieveDayTimetableLesson,
 } from '../../utils/timetableAlignUtils';
 import {
+  getCohortTrainingWindow,
+  computeLearnerRegisterDaysSummary,
+} from '../../utils/cohortUtils';
+import {
+  formatCompactTopicTitle,
+  formatRegisterTopicsDisplay,
+  getRegisterCoveredTopics,
+  normalizeTopicKey,
+} from '../../utils/syllabusCoverageUtils';
+import {
   Cohort,
   CohortLevel,
   CohortClass,
+  CoveredTopicEntry,
   Learner,
   DailyRegister,
   AttendanceStatus,
@@ -54,6 +65,7 @@ interface DailyRegisterModalProps {
   initialDate?: string;
   onClose: () => void;
   onSuccess: (savedRegister: DailyRegister) => void;
+  onOpenSyllabusChecker?: () => void;
 }
 
 const NON_STUDY_REASONS = [
@@ -111,6 +123,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
   initialDate,
   onClose,
   onSuccess,
+  onOpenSyllabusChecker,
 }) => {
   const { learnerToken } = useAuth();
   const [allowReflections, setAllowReflections] = useState<boolean>(true);
@@ -127,13 +140,37 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
       .catch(() => setAllowReflections(true));
   }, [learnerToken]);
 
-  // Nairobi local date
+  // Nairobi local date & cohort training window
   const nairobiToday = useMemo(() => getNairobiTodayString(), []);
   const nairobiYesterday = useMemo(() => getPreviousNairobiDate(nairobiToday, 1), [nairobiToday]);
+  const cohortWindow = useMemo(
+    () => getCohortTrainingWindow(cohort, nairobiToday),
+    [cohort, nairobiToday]
+  );
+  const unmarkedDays = useMemo(
+    () =>
+      computeLearnerRegisterDaysSummary(
+        cohort,
+        allRegisters,
+        [],
+        nairobiToday
+      ).unmarkedDays,
+    [cohort, allRegisters, nairobiToday]
+  );
   const modalBodyRef = useRef<HTMLDivElement | null>(null);
   const userModifiedTopicRef = useRef<boolean>(false);
 
-  const [selectedDate, setSelectedDate] = useState<string>(initialDate || nairobiToday);
+  const [selectedDate, setSelectedDate] = useState<string>(() => {
+    const win = getCohortTrainingWindow(cohort, getNairobiTodayString());
+    if (
+      initialDate &&
+      initialDate <= win.maxAllowedRegisterDate &&
+      (!win.startDate || initialDate >= win.startDate)
+    ) {
+      return initialDate;
+    }
+    return win.hasEnded ? win.defaultPreviousRegisterDate : initialDate || getNairobiTodayString();
+  });
   const [step, setStep] = useState<number>(1); // 1: Date & Attendance/Study Status, 2: Area & Topic, 3: Understanding, 4: Reflection, 5: Review
   const [status, setStatus] = useState<AttendanceStatus>('present');
   const [didStudy, setDidStudy] = useState<boolean>(true);
@@ -159,6 +196,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
 
   const [selectedAreaFilter, setSelectedAreaFilter] = useState<string>('ALL');
   const [selectedTopicId, setSelectedTopicId] = useState<string>('');
+  const [extraTopicIds, setExtraTopicIds] = useState<string[]>([]);
   const [useCustomTopic, setUseCustomTopic] = useState<boolean>(false);
   const [customAreaTitle, setCustomAreaTitle] = useState<string>('');
   const [customTopicTitle, setCustomTopicTitle] = useState<string>('');
@@ -176,6 +214,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
 
   useEffect(() => {
     userModifiedTopicRef.current = false;
+    setExtraTopicIds([]);
   }, [selectedDate]);
 
   useEffect(() => {
@@ -197,15 +236,17 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
     };
   }, [onClose]);
 
-  const isToday = selectedDate === nairobiToday;
+  const isToday = !cohortWindow.hasEnded && selectedDate === nairobiToday;
 
   // Lookup existing register for the currently selectedDate
   const existingForSelectedDate = useMemo(() => {
     const match = allRegisters.find((r) => r.date === selectedDate);
     if (match) return match;
-    if (selectedDate === nairobiToday && existingSubmission) return existingSubmission;
+    if (!cohortWindow.hasEnded && selectedDate === nairobiToday && existingSubmission) {
+      return existingSubmission;
+    }
     return null;
-  }, [allRegisters, selectedDate, nairobiToday, existingSubmission]);
+  }, [allRegisters, selectedDate, nairobiToday, existingSubmission, cohortWindow.hasEnded]);
 
   const effectiveCohortClass = cohortClass || apiResolvedClass || null;
   const effectiveCohortLevel = cohortLevel || apiResolvedLevel || null;
@@ -535,6 +576,38 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
 
   const activeTopicItem = allTopics.find((t) => t.topic.id === selectedTopicId);
 
+  const coveredTopicLookup = useMemo(() => {
+    const idSet = new Set<string>();
+    const titleSet = new Set<string>();
+    for (const r of allRegisters) {
+      for (const entry of getRegisterCoveredTopics(r)) {
+        if (entry.topicId) idSet.add(entry.topicId);
+        const norm = normalizeTopicKey(entry.topicTitle);
+        if (norm) titleSet.add(norm);
+      }
+    }
+    return { idSet, titleSet };
+  }, [allRegisters]);
+
+  const isCatalogTopicCovered = (topicId: string, topicTitle: string): boolean => {
+    if (coveredTopicLookup.idSet.has(topicId)) return true;
+    const norm = normalizeTopicKey(topicTitle);
+    return Boolean(norm && coveredTopicLookup.titleSet.has(norm));
+  };
+
+  const selectedExtraItems = useMemo(
+    () =>
+      allTopics.filter(
+        (t) => t.topic.id !== selectedTopicId && extraTopicIds.includes(t.topic.id)
+      ),
+    [allTopics, selectedTopicId, extraTopicIds]
+  );
+
+  const combinedSelectedItems = useMemo(
+    () => (activeTopicItem ? [activeTopicItem, ...selectedExtraItems] : selectedExtraItems),
+    [activeTopicItem, selectedExtraItems]
+  );
+
   const effectiveNonStudyReason =
     selectedReasonChip === 'Other reason' ? customReasonText.trim() : selectedReasonChip;
 
@@ -544,7 +617,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
 
   const resolvedTopicTitle = useCustomTopic
     ? customTopicTitle.trim()
-    : activeTopicItem?.topic.title || '';
+    : combinedSelectedItems.map((i) => i.topic.title).join('; ') || '';
 
   // Strict Duplicate Lock ONLY when selectedDate is TODAY and today is already submitted
   if (isToday && existingForSelectedDate) {
@@ -593,7 +666,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                 <div className="flex flex-wrap justify-between gap-2">
                   <span className="text-slate-500">Topic Covered:</span>
                   <span className="font-bold text-slate-800 break-words text-right">
-                    {existingForSelectedDate.topicTitle || 'N/A'}
+                    {formatRegisterTopicsDisplay(existingForSelectedDate)}
                   </span>
                 </div>
                 <div className="flex flex-wrap justify-between gap-2">
@@ -607,6 +680,19 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
           </div>
 
           <div className="mt-5 space-y-2">
+            {onOpenSyllabusChecker && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenSyllabusChecker();
+                }}
+                className="w-full min-h-[44px] py-2.5 px-4 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-200 font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition cursor-pointer"
+              >
+                <BookOpen className="w-4 h-4 text-emerald-700 shrink-0" />
+                <span>Check Syllabus Coverage / Update Understanding</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -636,8 +722,18 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
     setErrorMessage(null);
 
     if (step === 1) {
-      if (!selectedDate || selectedDate > nairobiToday) {
-        setErrorMessage(`Please select a valid date on or before ${nairobiToday}.`);
+      if (!selectedDate || selectedDate > cohortWindow.maxAllowedRegisterDate) {
+        setErrorMessage(
+          cohortWindow.hasEnded
+            ? `No register is available for today (${nairobiToday}) because ${cohort.name} ended on ${cohortWindow.endDate}. Please select a previous training date on or before ${cohortWindow.endDate}.`
+            : `Please select a valid date on or before ${nairobiToday}.`
+        );
+        return;
+      }
+      if (cohortWindow.startDate && selectedDate < cohortWindow.startDate) {
+        setErrorMessage(
+          `Please select a training date on or after ${cohortWindow.startDate}, when ${cohort.name} started.`
+        );
         return;
       }
       if (
@@ -696,6 +792,20 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
   };
 
   const handleSubmit = async () => {
+    if (!selectedDate || selectedDate > cohortWindow.maxAllowedRegisterDate) {
+      setErrorMessage(
+        cohortWindow.hasEnded
+          ? `No register is available for today (${nairobiToday}) because ${cohort.name} ended on ${cohortWindow.endDate}. Please select a previous date on or before ${cohortWindow.endDate}.`
+          : `Please select a valid date on or before ${nairobiToday}.`
+      );
+      return;
+    }
+    if (cohortWindow.startDate && selectedDate < cohortWindow.startDate) {
+      setErrorMessage(
+        `Please select a training date on or after ${cohortWindow.startDate}, when ${cohort.name} started.`
+      );
+      return;
+    }
     if (didStudy && useCustomTopic && !customTopicTitle.trim()) {
       setErrorMessage('Please go back to Section B and enter the topic covered.');
       return;
@@ -711,6 +821,37 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
 
     setSubmitting(true);
     setErrorMessage(null);
+
+    const coveredTopicsPayload: CoveredTopicEntry[] | undefined = didStudy
+      ? useCustomTopic
+        ? [
+            {
+              topicId: `custom_${Date.now()}`,
+              topicTitle: customTopicTitle.trim().slice(0, 128),
+              learningAreaId: 'custom_area',
+              learningAreaTitle: resolvedAreaTitle.slice(0, 128),
+              moduleTitle: 'Self-Logged Session',
+              topicDescription: `Area: ${resolvedAreaTitle}`.slice(0, 512),
+              understandingLevel,
+            },
+          ]
+        : combinedSelectedItems.slice(0, 30).map((item) => ({
+            topicId: String(item.topic.id).slice(0, 128),
+            topicTitle: String(item.topic.title).trim().slice(0, 128),
+            learningAreaId: item.learningArea?.id ? String(item.learningArea.id).slice(0, 128) : undefined,
+            learningAreaTitle: item.learningArea?.title ? String(item.learningArea.title).slice(0, 128) : undefined,
+            moduleId: item.module?.id ? String(item.module.id).slice(0, 128) : undefined,
+            moduleTitle: item.module?.title ? String(item.module.title).slice(0, 128) : undefined,
+            topicDescription: item.topic.description ? String(item.topic.description).slice(0, 512) : undefined,
+            understandingLevel,
+          }))
+      : undefined;
+
+    const compactTitleForRegister = didStudy
+      ? useCustomTopic
+        ? customTopicTitle.trim().slice(0, 128) || null
+        : formatCompactTopicTitle(combinedSelectedItems.map((i) => i.topic.title))
+      : null;
 
     const payload = {
       cohortId: cohort.id,
@@ -731,12 +872,15 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
           ? `custom_${Date.now()}`
           : activeTopicItem?.topic.id || `topic_${Date.now()}`
         : null,
-      topicTitle: didStudy ? resolvedTopicTitle || null : null,
+      topicTitle: compactTitleForRegister,
       topicDescription: didStudy
         ? useCustomTopic
           ? `Area: ${resolvedAreaTitle}`
           : activeTopicItem?.topic.description || null
         : null,
+      ...(coveredTopicsPayload && coveredTopicsPayload.length > 0
+        ? { coveredTopics: coveredTopicsPayload }
+        : {}),
       learningAreaId: didStudy
         ? useCustomTopic
           ? 'custom_area'
@@ -796,6 +940,9 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
               topicId: payload.topicId ?? null,
               topicTitle: payload.topicTitle ?? null,
               topicDescription: payload.topicDescription ?? null,
+              ...(coveredTopicsPayload && coveredTopicsPayload.length > 0
+                ? { coveredTopics: coveredTopicsPayload }
+                : {}),
               understandingLevel: payload.understandingLevel ?? null,
               reflectionLearned: payload.reflectionLearned || existing.reflectionLearned || null,
               reflectionActivity: payload.reflectionActivity || existing.reflectionActivity || null,
@@ -948,50 +1095,95 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                 </div>
               </div>
 
-              {/* Register Date Picker (Today or Previous Day) */}
+              {/* Register Date Picker (Today or Previous Day, or Previous Training Dates Only when ended) */}
               <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-3.5 sm:p-4 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="text-xs font-bold text-blue-950 uppercase tracking-wider flex items-center space-x-1.5">
                     <Calendar className="w-4 h-4 text-blue-700 shrink-0" />
-                    <span>Select Register Date (Today or Previous Day)</span>
+                    <span>
+                      {cohortWindow.hasEnded
+                        ? `Select Previous Training Date (${cohortWindow.startDate || 'Start'} to ${cohortWindow.endDate})`
+                        : 'Select Register Date (Today or Previous Day)'}
+                    </span>
                   </label>
                   <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedDate(nairobiToday);
-                        setErrorMessage(null);
-                      }}
-                      className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer ${
-                        selectedDate === nairobiToday
-                          ? 'bg-blue-700 text-white border-blue-700'
-                          : 'bg-white text-blue-800 border-blue-200 hover:bg-blue-100'
-                      }`}
-                    >
-                      Today ({nairobiToday})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedDate(nairobiYesterday);
-                        setErrorMessage(null);
-                      }}
-                      className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer ${
-                        selectedDate === nairobiYesterday
-                          ? 'bg-blue-700 text-white border-blue-700'
-                          : 'bg-white text-blue-800 border-blue-200 hover:bg-blue-100'
-                      }`}
-                    >
-                      Yesterday ({nairobiYesterday})
-                    </button>
+                    {cohortWindow.hasEnded ? (
+                      <>
+                        {cohortWindow.endDate && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedDate(cohortWindow.endDate!);
+                              setErrorMessage(null);
+                            }}
+                            className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer ${
+                              selectedDate === cohortWindow.endDate
+                                ? 'bg-blue-700 text-white border-blue-700'
+                                : 'bg-white text-blue-800 border-blue-200 hover:bg-blue-100'
+                            }`}
+                          >
+                            Final Session ({cohortWindow.endDate})
+                          </button>
+                        )}
+                        {cohortWindow.startDate && cohortWindow.startDate !== cohortWindow.endDate && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedDate(cohortWindow.startDate!);
+                              setErrorMessage(null);
+                            }}
+                            className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer ${
+                              selectedDate === cohortWindow.startDate
+                                ? 'bg-blue-700 text-white border-blue-700'
+                                : 'bg-white text-blue-800 border-blue-200 hover:bg-blue-100'
+                            }`}
+                          >
+                            First Session ({cohortWindow.startDate})
+                          </button>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedDate(nairobiToday);
+                            setErrorMessage(null);
+                          }}
+                          className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer ${
+                            selectedDate === nairobiToday
+                              ? 'bg-blue-700 text-white border-blue-700'
+                              : 'bg-white text-blue-800 border-blue-200 hover:bg-blue-100'
+                          }`}
+                        >
+                          Today ({nairobiToday})
+                        </button>
+                        {(!cohortWindow.startDate || nairobiYesterday >= cohortWindow.startDate) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedDate(nairobiYesterday);
+                              setErrorMessage(null);
+                            }}
+                            className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer ${
+                              selectedDate === nairobiYesterday
+                                ? 'bg-blue-700 text-white border-blue-700'
+                                : 'bg-white text-blue-800 border-blue-200 hover:bg-blue-100'
+                            }`}
+                          >
+                            Yesterday ({nairobiYesterday})
+                          </button>
+                        )}
+                      </>
+                    )}
                   </div>
                 </div>
 
                 <div className="flex flex-col sm:flex-row sm:items-center gap-3">
                   <input
                     type="date"
-                    max={nairobiToday}
-                    min="2024-01-01"
+                    max={cohortWindow.maxAllowedRegisterDate}
+                    min={cohortWindow.startDate || '2024-01-01'}
                     value={selectedDate}
                     onChange={(e) => {
                       if (e.target.value) {
@@ -1002,13 +1194,45 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                     className="w-full sm:w-auto min-h-[44px] px-3 py-2 bg-white border border-blue-300 rounded-xl text-base sm:text-sm font-bold text-slate-900 outline-none focus:ring-2 focus:ring-blue-600"
                   />
                   <span className="text-xs text-blue-900 font-medium">
-                    {isToday
+                    {cohortWindow.hasEnded
+                      ? `Training for ${cohort.name} ran from ${cohortWindow.startDate || 'start'} to ${cohortWindow.endDate}. There is no today register (${nairobiToday}); you can only mark or update previous training dates.`
+                      : isToday
                       ? 'Submitting today’s attendance register (Africa/Nairobi).'
                       : existingForSelectedDate
                       ? `Updating previous day record (${selectedDate}) — you can log or update what area you learned and your understanding level.`
                       : `Marking missed previous day register (${selectedDate}).`}
                   </span>
                 </div>
+
+                {unmarkedDays.length > 0 && (
+                  <div className="pt-2 border-t border-blue-200/80 space-y-1.5">
+                    <p className="text-xs font-extrabold text-amber-900">
+                      Unmarked Register Days ({unmarkedDays.length}) — tap any day to mark it:
+                    </p>
+                    <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pr-1">
+                      {unmarkedDays.map((d) => {
+                        const isPicked = selectedDate === d.date;
+                        return (
+                          <button
+                            key={d.date}
+                            type="button"
+                            onClick={() => {
+                              setSelectedDate(d.date);
+                              setErrorMessage(null);
+                            }}
+                            className={`px-2.5 py-1 rounded-lg text-xs font-bold border transition cursor-pointer tabular-nums-sdlr ${
+                              isPicked
+                                ? 'bg-amber-400 text-slate-950 border-amber-500 shadow-2xs'
+                                : 'bg-white text-slate-800 border-blue-200 hover:bg-amber-50 hover:border-amber-300'
+                            }`}
+                          >
+                            {d.shortWeekday} {d.date}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Auto-Aligned Level & Daily Timetable Lesson Card */}
@@ -1405,7 +1629,10 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                                 {filteredTopics
                                 .filter((t) => t.source === 'timetable')
                                 .map((item) => {
-                                  const isSelected = selectedTopicId === item.topic.id;
+                                  const isPrimary = selectedTopicId === item.topic.id;
+                                  const isExtra = extraTopicIds.includes(item.topic.id);
+                                  const isSelected = isPrimary || isExtra;
+                                  const isCoveredAlready = isCatalogTopicCovered(item.topic.id, item.topic.title);
                                   const isAutoDayMatch =
                                     dayAlignment.matchingSlots.some(
                                       (s) =>
@@ -1431,11 +1658,20 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                                           : 'border-slate-200 hover:border-slate-300 bg-white'
                                       }`}
                                     >
-                                      <div className="flex items-start justify-between">
+                                      <div className="flex items-start justify-between gap-2">
                                         <div>
                                           <div className="flex flex-wrap items-center gap-1.5">
                                             <span className="text-xs font-bold uppercase tracking-wider text-blue-800 bg-blue-100/80 px-2 py-0.5 rounded-md">
                                               {item.scheduleLabel} • {item.learningArea.title}
+                                            </span>
+                                            <span
+                                              className={`text-[11px] font-bold uppercase px-2 py-0.5 rounded-md ${
+                                                isCoveredAlready
+                                                  ? 'bg-emerald-100 text-emerald-800'
+                                                  : 'bg-amber-100 text-amber-900'
+                                              }`}
+                                            >
+                                              {isCoveredAlready ? 'Covered' : 'Uncovered'}
                                             </span>
                                             {isAutoDayMatch && (
                                               <span className="text-[11px] font-extrabold uppercase tracking-wider text-white bg-emerald-700 px-2 py-0.5 rounded-md">
@@ -1449,8 +1685,29 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                                           <p className="text-sm text-slate-600 mt-1">
                                             {item.topic.description}
                                           </p>
+                                          {!isPrimary && (
+                                            <label
+                                              onClick={(e) => e.stopPropagation()}
+                                              className="mt-2 inline-flex items-center gap-1.5 text-xs font-bold text-blue-800 cursor-pointer"
+                                            >
+                                              <input
+                                                type="checkbox"
+                                                checked={isExtra}
+                                                onChange={(e) => {
+                                                  userModifiedTopicRef.current = true;
+                                                  setExtraTopicIds((prev) =>
+                                                    e.target.checked
+                                                      ? [...prev, item.topic.id]
+                                                      : prev.filter((id) => id !== item.topic.id)
+                                                  );
+                                                }}
+                                                className="w-3.5 h-3.5 rounded border-slate-300 text-blue-700"
+                                              />
+                                              <span>Also include this topic on {selectedDate}</span>
+                                            </label>
+                                          )}
                                         </div>
-                                        <div className="shrink-0 ml-3 mt-1">
+                                        <div className="shrink-0 ml-2 mt-1">
                                           {isSelected ? (
                                             <CheckCircle className="w-5 h-5 text-emerald-600" />
                                           ) : (
@@ -1474,7 +1731,10 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                             {filteredTopics
                               .filter((t) => t.source === 'curriculum')
                               .map((item) => {
-                                const isSelected = selectedTopicId === item.topic.id;
+                                const isPrimary = selectedTopicId === item.topic.id;
+                                const isExtra = extraTopicIds.includes(item.topic.id);
+                                const isSelected = isPrimary || isExtra;
+                                const isCoveredAlready = isCatalogTopicCovered(item.topic.id, item.topic.title);
                                 return (
                                   <div
                                     key={item.topic.id}
@@ -1488,19 +1748,51 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                                         : 'border-slate-200 hover:border-slate-300 bg-white'
                                     }`}
                                   >
-                                    <div className="flex items-start justify-between">
+                                    <div className="flex items-start justify-between gap-2">
                                       <div>
-                                        <span className="text-xs font-bold uppercase tracking-wider text-emerald-800 bg-emerald-100/80 px-2 py-0.5 rounded-md">
-                                          {item.learningArea.title} • {item.module.title}
-                                        </span>
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          <span className="text-xs font-bold uppercase tracking-wider text-emerald-800 bg-emerald-100/80 px-2 py-0.5 rounded-md">
+                                            {item.learningArea.title} • {item.module.title}
+                                          </span>
+                                          <span
+                                            className={`text-[11px] font-bold uppercase px-2 py-0.5 rounded-md ${
+                                              isCoveredAlready
+                                                ? 'bg-emerald-100 text-emerald-800'
+                                                : 'bg-amber-100 text-amber-900'
+                                            }`}
+                                          >
+                                            {isCoveredAlready ? 'Covered' : 'Uncovered'}
+                                          </span>
+                                        </div>
                                         <h4 className="font-bold text-slate-900 text-base mt-1">
                                           {item.topic.title}
                                         </h4>
                                         <p className="text-sm text-slate-600 mt-1">
                                           {item.topic.description}
                                         </p>
+                                        {!isPrimary && (
+                                          <label
+                                            onClick={(e) => e.stopPropagation()}
+                                            className="mt-2 inline-flex items-center gap-1.5 text-xs font-bold text-blue-800 cursor-pointer"
+                                          >
+                                            <input
+                                              type="checkbox"
+                                              checked={isExtra}
+                                              onChange={(e) => {
+                                                userModifiedTopicRef.current = true;
+                                                setExtraTopicIds((prev) =>
+                                                  e.target.checked
+                                                    ? [...prev, item.topic.id]
+                                                    : prev.filter((id) => id !== item.topic.id)
+                                                );
+                                              }}
+                                              className="w-3.5 h-3.5 rounded border-slate-300 text-blue-700"
+                                            />
+                                            <span>Also include this topic on {selectedDate}</span>
+                                          </label>
+                                        )}
                                       </div>
-                                      <div className="shrink-0 ml-3 mt-1">
+                                      <div className="shrink-0 ml-2 mt-1">
                                         {isSelected ? (
                                           <CheckCircle className="w-5 h-5 text-emerald-600" />
                                         ) : (

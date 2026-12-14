@@ -1,6 +1,13 @@
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { DailyRegister, Cohort, Learner, WeeklyTimetableEntry } from '../types';
+import {
+  DailyRegister,
+  Cohort,
+  Learner,
+  WeeklyTimetableEntry,
+  StudentReaction,
+  BOOTCAMP_RATING_OPTIONS,
+} from '../types';
 import { getSchoolLogoDataUrl } from './logoAsset';
 import {
   ReportLookupContext,
@@ -13,6 +20,8 @@ import {
   resolveReportLearnerName,
 } from '../utils/reportFieldUtils';
 import { computeWeeklyReportSummary } from '../utils/weeklyReportSummaryUtils';
+import { formatRegisterTopicsDisplay } from '../utils/syllabusCoverageUtils';
+import { buildPersonalizedCertificatePdfBytes } from './certificatePdfService';
 
 export type PdfReportContext = ReportLookupContext;
 
@@ -150,7 +159,7 @@ export async function generateDailyAttendancePDF(
       resolveReportAreaOfStudy(r, regCohort, context, lr),
       r.didStudy === false
         ? `DID NOT STUDY (${r.nonStudyReason || 'No study'})`
-        : r.topicTitle || '—',
+        : formatRegisterTopicsDisplay(r),
       r.didStudy === false
         ? 'N/A'
         : r.understandingLevel
@@ -352,7 +361,7 @@ export async function generateWeeklyAttendancePDF(
       resolveReportAreaOfStudy(r, regCohort, context, lr),
       r.didStudy === false
         ? `DID NOT STUDY (${r.nonStudyReason || 'No study'})`
-        : r.topicTitle || '—',
+        : formatRegisterTopicsDisplay(r),
       r.didStudy === false ? 'N/A' : r.understandingLevel?.toUpperCase().replace('_', ' ') || '—',
     ];
   });
@@ -402,7 +411,7 @@ export async function generateMonthlyAttendancePDF(
       resolveReportAreaOfStudy(r, regCohort, context, lr),
       r.didStudy === false
         ? `DID NOT STUDY (${r.nonStudyReason || 'No study'})`
-        : r.topicTitle || '—',
+        : formatRegisterTopicsDisplay(r),
       r.didStudy === false
         ? 'N/A'
         : r.understandingLevel
@@ -471,7 +480,7 @@ export async function generateIndividualAttendancePDF(
       resolveReportAreaOfStudy(r, regCohort, context, learner),
       r.didStudy === false
         ? `DID NOT STUDY (${r.nonStudyReason || 'No study'})`
-        : r.topicTitle || '—',
+        : formatRegisterTopicsDisplay(r),
       r.didStudy === false
         ? 'N/A'
         : r.understandingLevel
@@ -525,7 +534,7 @@ export async function generateCohortAttendancePDF(
       resolveReportAreaOfStudy(r, regCohort, context, lr),
       r.didStudy === false
         ? `DID NOT STUDY (${r.nonStudyReason || 'No study'})`
-        : r.topicTitle || '—',
+        : formatRegisterTopicsDisplay(r),
       r.verificationStatus === 'verified' ? 'Verified' : r.verificationStatus === 'corrected' ? 'Corrected' : 'Pending',
     ];
   });
@@ -572,7 +581,7 @@ export async function generateCurriculumCoveragePDF(
   const tableData = registers
     .filter((r) => {
       if (r.didStudy === false) return false;
-      if (r.topicTitle || r.learningAreaTitle) return true;
+      if (r.topicTitle || r.learningAreaTitle || (r.coveredTopics && r.coveredTopics.length > 0)) return true;
       const lr = findLearnerForRegister(r, learnerMap);
       const regCohort = findCohortForRegister(r, cohortMap, cohort);
       return resolveReportAreaOfStudy(r, regCohort, context, lr) !== '—';
@@ -587,7 +596,7 @@ export async function generateCurriculumCoveragePDF(
         r.learnerId,
         resolveReportLearnerLevel(r, lr, regCohort, context),
         resolveReportAreaOfStudy(r, regCohort, context, lr),
-        r.topicTitle || '—',
+        formatRegisterTopicsDisplay(r),
         r.understandingLevel ? r.understandingLevel.toUpperCase().replace('_', ' ') : '—',
       ];
     });
@@ -647,7 +656,7 @@ export async function generateLearnerUnderstandingPDF(
       r.learnerId,
       resolveReportLearnerLevel(r, lr, regCohort, context),
       resolveReportAreaOfStudy(r, regCohort, context, lr),
-      r.topicTitle || '—',
+      formatRegisterTopicsDisplay(r),
       r.understandingLevel ? r.understandingLevel.toUpperCase().replace('_', ' ') : '—',
       r.reflectionDifficult || 'None logged',
     ];
@@ -704,7 +713,7 @@ export async function generateIndividualProgressPDF(
       resolveReportAreaOfStudy(r, regCohort, context, learner),
       r.didStudy === false
         ? `DID NOT STUDY (${r.nonStudyReason || 'No study'})`
-        : r.topicTitle || '—',
+        : formatRegisterTopicsDisplay(r),
       r.status.toUpperCase(),
       r.didStudy === false
         ? 'N/A'
@@ -765,7 +774,7 @@ export async function generateSupportNeededPDF(
       r.learnerId,
       resolveReportLearnerLevel(r, lr, regCohort, context),
       resolveReportAreaOfStudy(r, regCohort, context, lr),
-      r.topicTitle || '—',
+      formatRegisterTopicsDisplay(r),
       r.understandingLevel === 'needs_support' ? 'CRITICAL - NEEDS HELP' : 'FAIR - PRACTICE NEEDED',
       r.reflectionDifficult || r.reflectionTeacherExplain || 'Student flagged topic for teacher review.',
     ];
@@ -1071,146 +1080,28 @@ export async function generateDigitalIdCardPDF(learner: Learner, cohortName: str
   doc.save(`SDLR_ID_Card_${digitalId}.pdf`);
 }
 
-// 13. Bootcamp / Programme Completion Certificate PDF
+// 13. Bootcamp / Programme Certificate of Participation PDF
 export async function generateBootcampCertificatePDF(
   learner: Learner,
   cohort: Cohort,
-  issueDate?: string
-) {
-  const logoDataUrl = await getSchoolLogoDataUrl();
-  const doc = new jsPDF({
-    orientation: 'landscape',
-    unit: 'mm',
-    format: 'a4', // 297 x 210 mm
-  });
-
-  const digitalId = learner.digitalId || learner.learnerId || learner.username;
-  const formattedDate =
-    issueDate ||
-    new Date().toLocaleDateString('en-KE', {
-      timeZone: 'Africa/Nairobi',
-      day: 'numeric',
-      month: 'long',
-      year: 'numeric',
-    });
-
-  // Clean White Background
-  doc.setFillColor(255, 255, 255);
-  doc.rect(0, 0, 297, 210, 'F');
-
-  // Formal Double Frame Border
-  doc.setDrawColor(15, 118, 110); // Forest Green
-  doc.setLineWidth(2.2);
-  doc.rect(10, 10, 277, 190, 'S');
-
-  doc.setDrawColor(30, 58, 138); // Navy Blue
-  doc.setLineWidth(0.7);
-  doc.rect(14, 14, 269, 182, 'S');
-
-  // Official Centered School Logo (1:1 aspect ratio, uncropped, clean white background)
-  if (logoDataUrl) {
-    doc.addImage(logoDataUrl, 'PNG', 134.5, 19, 28, 28);
+  _issueDate?: string,
+  options?: {
+    schoolName?: string;
+    institutionName?: string;
+    institutionMotto?: string;
   }
-
-  const headerTopY = logoDataUrl ? 54 : 34;
-
-  doc.setTextColor(15, 23, 42);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(18);
-  doc.text('SANGURUR COMPREHENSIVE SCHOOL', 148.5, headerTopY, { align: 'center' });
-
-  doc.setTextColor(15, 118, 110);
-  doc.setFontSize(10.5);
-  doc.text('MOTTO: THINK, CODE, CHANGE THE WORLD', 148.5, headerTopY + 6.5, { align: 'center' });
-
-  doc.setDrawColor(203, 213, 225);
-  doc.setLineWidth(0.4);
-  doc.line(70, headerTopY + 11, 227, headerTopY + 11);
-
-  // Certificate Title
-  doc.setTextColor(30, 58, 138);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(24);
-  doc.text('CERTIFICATE OF COMPLETION', 148.5, headerTopY + 23, { align: 'center' });
-
-  doc.setTextColor(71, 85, 105);
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(11);
-  doc.text('This official certificate is proudly awarded to', 148.5, headerTopY + 34, { align: 'center' });
-
-  // Recipient Name
-  doc.setTextColor(15, 23, 42);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(22);
-  doc.text(learner.fullName.toUpperCase(), 148.5, headerTopY + 46, { align: 'center' });
-
-  doc.setDrawColor(15, 118, 110);
-  doc.setLineWidth(0.6);
-  doc.line(82, headerTopY + 49, 215, headerTopY + 49);
-
-  doc.setTextColor(30, 58, 138);
-  doc.setFont('courier', 'bold');
-  doc.setFontSize(10);
-  doc.text(`Digital ID: ${digitalId}`, 148.5, headerTopY + 55.5, { align: 'center' });
-
-  // Programme / Cohort Details
-  doc.setTextColor(51, 65, 85);
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(11);
-  doc.text(
-    'for successfully participating in and completing the academic & practical training under',
-    148.5,
-    headerTopY + 65,
-    { align: 'center' }
-  );
-
-  doc.setTextColor(15, 118, 110);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(14);
-  doc.text(`${cohort.name} (${cohort.code})`, 148.5, headerTopY + 73, { align: 'center' });
-
-  doc.setTextColor(71, 85, 105);
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(10);
-  const programmeLine = [
-    `Programme: ${cohort.programme}`,
-    cohort.learningLevel ? `Level: ${cohort.learningLevel}` : null,
-    cohort.curriculumSnapshot?.curriculumTitle ? `Curriculum: ${cohort.curriculumSnapshot.curriculumTitle}` : null,
-  ]
-    .filter(Boolean)
-    .join('  •  ');
-  doc.text(programmeLine, 148.5, headerTopY + 80, { align: 'center' });
-
-  // Signatures & Date Footer
-  const sigY = 175;
-  doc.setDrawColor(100, 116, 139);
-  doc.setLineWidth(0.4);
-
-  doc.line(35, sigY, 95, sigY);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(9);
-  doc.setTextColor(15, 23, 42);
-  doc.text('Head of Institution / Principal', 65, sigY + 5, { align: 'center' });
-
-  doc.line(120, sigY, 177, sigY);
-  doc.text(formattedDate, 148.5, sigY - 2, { align: 'center' });
-  doc.text('Date Issued (Africa/Nairobi)', 148.5, sigY + 5, { align: 'center' });
-
-  doc.line(202, sigY, 262, sigY);
-  doc.text(cohort.teacherName || 'Cohort Facilitator', 232, sigY - 2, { align: 'center' });
-  doc.text('Programme Instructor / Teacher', 232, sigY + 5, { align: 'center' });
-
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(7.5);
-  doc.setTextColor(100, 116, 139);
-  doc.text(
-    'Sangurur Digital Learner Register (SDLR) • Verified Academic Completion Credential',
-    148.5,
-    191,
-    { align: 'center' }
-  );
-
-  doc.save(`SDLR_Certificate_${digitalId}_${cohort.code}.pdf`);
+) {
+  const digitalId = learner.digitalId || learner.learnerId || learner.username || learner.id;
+  const pdfBytes = await buildPersonalizedCertificatePdfBytes(learner, cohort, options);
+  const blob = new Blob([pdfBytes.buffer as ArrayBuffer], { type: 'application/pdf' });
+  const blobUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = blobUrl;
+  anchor.download = `SDLR_Certificate_${digitalId}_${cohort.code}.pdf`;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
 }
 
 // 14. Weekly Holiday / Term Timetable PDF
@@ -1275,3 +1166,129 @@ export async function generateWeeklyTimetablePDF(
   const safeTerm = programmeTerm.replace(/[^a-zA-Z0-9_-]/g, '_');
   doc.save(`SDLR_Weekly_Timetable_${cohort.code}_${safeTerm}.pdf`);
 }
+
+// 15. Student Bootcamp Reactions / Questionnaire Report PDF
+export async function generateStudentReactionsPDF(
+  reactions: StudentReaction[],
+  cohort: Cohort
+) {
+  const logoDataUrl = await getSchoolLogoDataUrl();
+  const doc = new jsPDF({ orientation: 'landscape' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+
+  const startY = drawSchoolHeader({
+    doc,
+    title: 'Student Bootcamp Reactions & Questionnaire Report',
+    cohortName: `${cohort.name} (${cohort.code})`,
+    period: `${reactions.length} Student Reaction${reactions.length === 1 ? '' : 's'}`,
+    logoDataUrl,
+  });
+
+  const ratingLabelMap = new Map(
+    BOOTCAMP_RATING_OPTIONS.map((opt) => [opt.value, opt.label])
+  );
+  const ratingCounts = {
+    amazing: reactions.filter((r) => r.bootcampRating === 'amazing').length,
+    very_good: reactions.filter((r) => r.bootcampRating === 'very_good').length,
+    good: reactions.filter((r) => r.bootcampRating === 'good').length,
+    fair: reactions.filter((r) => r.bootcampRating === 'fair').length,
+    challenging: reactions.filter((r) => r.bootcampRating === 'challenging').length,
+  };
+
+  const feelingCounter = new Map<string, number>();
+  reactions.forEach((r) => {
+    (r.feelingTags || []).forEach((tag) => {
+      feelingCounter.set(tag, (feelingCounter.get(tag) || 0) + 1);
+    });
+  });
+  const topFeelings = Array.from(feelingCounter.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5)
+    .map(([tag, count]) => `${tag} (${count})`)
+    .join(', ');
+
+  const boxWidth = pageWidth - 28;
+  doc.setFillColor(240, 253, 250);
+  doc.setDrawColor(153, 246, 228);
+  doc.roundedRect(14, startY, boxWidth, 16, 2, 2, 'FD');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text(
+    `REACTIONS SUMMARY: Total Responses: ${reactions.length}  |  Amazing: ${ratingCounts.amazing}  |  Very Good: ${ratingCounts.very_good}  |  Good: ${ratingCounts.good}  |  Fair: ${ratingCounts.fair}  |  Challenging: ${ratingCounts.challenging}`,
+    17,
+    startY + 6
+  );
+  doc.setTextColor(30, 58, 138);
+  doc.text(
+    `TOP STUDENT FEELINGS: ${topFeelings || 'No responses recorded yet'}`,
+    17,
+    startY + 12.5
+  );
+  doc.setTextColor(15, 23, 42);
+
+  const tableRows = reactions.map((r, idx) => {
+    const ratingLabel = ratingLabelMap.get(r.bootcampRating) || r.bootcampRating;
+    const howBootcampText = r.learnedHighlight
+      ? `${r.howBootcampWas}\nHighlight: ${r.learnedHighlight}`
+      : r.howBootcampWas;
+    const feelingsText = `${
+      r.feelingTags?.length ? `[${r.feelingTags.join(', ')}]\n` : ''
+    }${r.howLearnerFelt}`;
+    const submittedDate = (r.updatedAt || r.submittedAt || '').slice(0, 10) || '—';
+    return [
+      idx + 1,
+      r.fullName || '—',
+      r.grade || '—',
+      r.age ? String(r.age) : '—',
+      r.schoolName || '—',
+      r.cohortCode || r.cohortName || '—',
+      ratingLabel,
+      howBootcampText,
+      feelingsText,
+      submittedDate,
+    ];
+  });
+
+  autoTable(doc, {
+    startY: startY + 21,
+    head: [
+      [
+        '#',
+        'Full Names',
+        'Grade',
+        'Age',
+        'School',
+        'Cohort',
+        'Rating',
+        'How the Bootcamp Was',
+        'How Learner Felt',
+        'Date',
+      ],
+    ],
+    body:
+      tableRows.length > 0
+        ? tableRows
+        : [['—', 'No student reactions submitted yet', '—', '—', '—', '—', '—', '—', '—', '—']],
+    theme: 'grid',
+    headStyles: { fillColor: [15, 118, 110], textColor: [255, 255, 255], fontStyle: 'bold' },
+    styles: { fontSize: 7.4, cellPadding: 2.2, overflow: 'linebreak' },
+    columnStyles: {
+      0: { cellWidth: 8 },
+      1: { cellWidth: 30 },
+      2: { cellWidth: 16 },
+      3: { cellWidth: 10 },
+      4: { cellWidth: 28 },
+      5: { cellWidth: 20 },
+      6: { cellWidth: 18 },
+      7: { cellWidth: 62 },
+      8: { cellWidth: 60 },
+      9: { cellWidth: 17 },
+    },
+  });
+
+  drawSchoolFooter(doc);
+  doc.save(`SDLR_Student_Reactions_${cohort.code || 'ALL'}.pdf`);
+}
+

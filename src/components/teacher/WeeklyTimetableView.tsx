@@ -21,6 +21,7 @@ import {
 import { generateWeeklyTimetablePDF } from '../../services/pdfReportGenerator';
 import { exportWeeklyTimetableToExcel } from '../../services/excelService';
 import { ResponsiveModal } from '../common/ResponsiveUI';
+import { getRegisterCoveredTopics } from '../../utils/syllabusCoverageUtils';
 import {
   CalendarDays,
   Plus,
@@ -282,7 +283,10 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
     );
 
     const cohortRegs = registers.filter((r) => {
-      if (r.cohortId !== selectedCohort.id || r.didStudy === false || !r.topicTitle?.trim()) {
+      if (r.cohortId !== selectedCohort.id || r.didStudy === false) {
+        return false;
+      }
+      if (getRegisterCoveredTopics(r).length === 0) {
         return false;
       }
       if (activeClass) {
@@ -298,18 +302,23 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
       >();
       cohortRegs.forEach((r) => {
         if (r.date >= entry.startDate && r.date <= entry.endDate) {
-          const title = (r.topicTitle || '').trim();
-          const area = (r.learningAreaTitle || '').trim() || 'Class Session';
-          const key = `${area}::${title}`.toLowerCase();
-          const cur = grouped.get(key) || {
-            topicTitle: title,
-            learningArea: area,
-            learnerIds: new Set<string>(),
-            lastDate: r.date,
-          };
-          cur.learnerIds.add(r.learnerDocId);
-          if (r.date > cur.lastDate) cur.lastDate = r.date;
-          grouped.set(key, cur);
+          const coveredEntries = getRegisterCoveredTopics(r);
+          coveredEntries.forEach((entryTopic) => {
+            const title = (entryTopic.topicTitle || '').trim();
+            if (!title) return;
+            const area =
+              (entryTopic.learningAreaTitle || r.learningAreaTitle || '').trim() || 'Class Session';
+            const key = `${area}::${title}`.toLowerCase();
+            const cur = grouped.get(key) || {
+              topicTitle: title,
+              learningArea: area,
+              learnerIds: new Set<string>(),
+              lastDate: r.date,
+            };
+            cur.learnerIds.add(r.learnerDocId);
+            if (r.date > cur.lastDate) cur.lastDate = r.date;
+            grouped.set(key, cur);
+          });
         }
       });
       map[entry.id] = Array.from(grouped.values()).map((g) => ({

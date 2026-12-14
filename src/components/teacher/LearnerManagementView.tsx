@@ -45,6 +45,7 @@ import {
   updateLearnerDirect,
   deleteLearnerDirect,
   removeOrDeleteLearnersInCohort,
+  assignLearnersToCohorts,
   getWeeklyTimetable,
 } from '../../services/dataService';
 import { SchoolLogo } from '../common/SchoolLogo';
@@ -141,6 +142,7 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
   const [singleSchoolName, setSingleSchoolName] = useState('Sangurur Comprehensive School');
   const [singleGrade, setSingleGrade] = useState('Grade 7');
   const [singleCohortId, setSingleCohortId] = useState(novDecCohort?.id || orderedCohorts[0]?.id || '');
+  const [singleAdditionalCohortIds, setSingleAdditionalCohortIds] = useState<string[]>([]);
   const [singleClassId, setSingleClassId] = useState('');
   const [singleClassTimetable, setSingleClassTimetable] = useState<WeeklyTimetableEntry[]>([]);
   const [singleGender, setSingleGender] = useState<'male' | 'female' | 'other'>('male');
@@ -218,6 +220,16 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
     label: string;
   } | null>(null);
   const [processingBatchCohortAction, setProcessingBatchCohortAction] = useState(false);
+
+  // Assign Learner(s) to Various Cohorts Modal state
+  const [cohortAssignModal, setCohortAssignModal] = useState<{
+    learners: Learner[];
+    mode: 'add' | 'sync';
+  } | null>(null);
+  const [assignModalCohortIds, setAssignModalCohortIds] = useState<string[]>([]);
+  const [assignModalClassId, setAssignModalClassId] = useState<string>('');
+  const [assigningCohorts, setAssigningCohorts] = useState(false);
+  const [assignCohortsError, setAssignCohortsError] = useState<string | null>(null);
 
   useEffect(() => {
     setSelectedLearnerIds([]);
@@ -434,6 +446,10 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
       ? cohortLevels.find((l) => l.id === chosenClass.levelId)
       : undefined;
 
+    const targetCohortIds = Array.from(
+      new Set([singleCohortId, ...singleAdditionalCohortIds.filter((id) => id && id !== singleCohortId)])
+    ).slice(0, 20);
+
     try {
       let createdLearner: Learner;
       let usedFallback = false;
@@ -446,6 +462,7 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
             schoolName: singleSchoolName.trim() || 'Sangurur Comprehensive School',
             grade: singleGrade,
             cohortId: singleCohortId,
+            assignedCohortIds: targetCohortIds,
             levelId: chosenClass?.levelId || chosenLevel?.id,
             levelName: chosenClass?.levelName || chosenLevel?.name,
             classId: chosenClass?.id,
@@ -475,6 +492,7 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
             schoolName: singleSchoolName.trim() || 'Sangurur Comprehensive School',
             grade: singleGrade,
             cohortId: singleCohortId,
+            assignedCohortIds: targetCohortIds,
             levelId: chosenClass?.levelId || chosenLevel?.id,
             levelName: chosenClass?.levelName || chosenLevel?.name,
             classId: chosenClass?.id,
@@ -497,6 +515,7 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
             schoolName: singleSchoolName.trim() || 'Sangurur Comprehensive School',
             grade: singleGrade,
             cohortId: singleCohortId,
+            assignedCohortIds: targetCohortIds,
             levelId: chosenClass?.levelId || chosenLevel?.id,
             levelName: chosenClass?.levelName || chosenLevel?.name,
             classId: chosenClass?.id,
@@ -514,8 +533,12 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
         }
       }
 
-      const assignedCohort = cohorts.find((c) => c.id === singleCohortId);
-      const cohortName = assignedCohort ? `${assignedCohort.name} (${assignedCohort.code})` : 'Class Cohort';
+      const enrolledCohortLabels = targetCohortIds
+        .map((cid) => cohorts.find((c) => c.id === cid))
+        .filter((c): c is Cohort => Boolean(c))
+        .map((c) => `${c.name} (${c.code})`);
+      const cohortName =
+        enrolledCohortLabels.length > 0 ? enrolledCohortLabels.join(', ') : 'Class Cohort';
       const isReusedExisting = Boolean(createdLearner.reusedExisting);
       const effectiveInitialPassword = isReusedExisting
         ? 'Existing password retained'
@@ -542,6 +565,7 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
       setSingleName('');
       setSingleGuardian('');
       setSingleCustomId('');
+      setSingleAdditionalCohortIds([]);
     } catch (err: any) {
       setSingleError(err.message || 'Error registering learner');
     } finally {
@@ -1259,6 +1283,77 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
     }
   };
 
+  const openCohortAssignModal = (targets: Learner[], mode: 'add' | 'sync') => {
+    setAssignCohortsError(null);
+    if (mode === 'sync' && targets.length === 1) {
+      const target = targets[0];
+      const currentIds = orderedCohorts
+        .filter((c) => isLearnerInCohort(target, c))
+        .map((c) => c.id);
+      setAssignModalCohortIds(currentIds);
+      setAssignModalClassId(currentIds.length === 1 ? target.classId || '' : '');
+    } else {
+      setAssignModalCohortIds([]);
+      setAssignModalClassId('');
+    }
+    setCohortAssignModal({ learners: targets, mode });
+  };
+
+  const executeCohortAssignSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cohortAssignModal) return;
+    if (cohortAssignModal.mode === 'add' && assignModalCohortIds.length === 0) {
+      setAssignCohortsError('Select at least one cohort to add the selected learner(s) into.');
+      return;
+    }
+
+    setAssigningCohorts(true);
+    setAssignCohortsError(null);
+    setActionError(null);
+    setActionSuccess(null);
+
+    try {
+      const targetClassId = assignModalCohortIds.length === 1 ? assignModalClassId || undefined : undefined;
+      const result = await assignLearnersToCohorts(
+        {
+          learnerIds: cohortAssignModal.learners.map((l) => l.id),
+          cohortIds: assignModalCohortIds,
+          mode: cohortAssignModal.mode,
+          classId: targetClassId,
+          teacherId: teacherProfile?.uid || auth.currentUser?.uid || 'teacher_staff',
+          teacherName: teacherProfile?.fullName || 'Staff Teacher',
+          teacherRole: teacherProfile?.role,
+        },
+        teacherToken
+      );
+
+      const cohortCodes = orderedCohorts
+        .filter((c) => assignModalCohortIds.includes(c.id))
+        .map((c) => c.code);
+      const summaryCohorts = cohortCodes.length > 0 ? cohortCodes.join(', ') : `${assignModalCohortIds.length} cohort(s)`;
+
+      if (cohortAssignModal.mode === 'sync' && cohortAssignModal.learners.length === 1) {
+        setActionSuccess(
+          `Updated cohort memberships for ${cohortAssignModal.learners[0].fullName}${
+            cohortCodes.length > 0 ? ` (${summaryCohorts})` : ' (removed from selected cohorts)'
+          }.`
+        );
+      } else {
+        setActionSuccess(
+          `Enrolled ${result.updatedCount} learner(s) into ${summaryCohorts} while keeping their constant Digital IDs.`
+        );
+        setSelectedLearnerIds([]);
+      }
+
+      setCohortAssignModal(null);
+      await onRefresh();
+    } catch (err: any) {
+      setAssignCohortsError(err?.message || 'Could not update cohort memberships.');
+    } finally {
+      setAssigningCohorts(false);
+    }
+  };
+
   // Generate Printable Login Slips
   const handleGenerateSlips = () => {
     const targetCohort = cohorts.find((c) => c.id === cohortFilter);
@@ -1291,8 +1386,10 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
               const targetCohortId =
                 cohortFilter !== 'all' ? cohortFilter : orderedCohorts[0]?.id || '';
               setSingleCohortId(targetCohortId);
+              setSingleAdditionalCohortIds([]);
               const firstCls = cohortClasses.find((c) => c.cohortId === targetCohortId);
               setSingleClassId(firstCls?.id || '');
+              setSingleError(null);
               setShowSingleModal(true);
             }}
             className="w-full lg:w-auto min-h-[44px] py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition shadow-xs cursor-pointer"
@@ -1650,11 +1747,27 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
 
         {/* Sticky/Inline Selected Learners Batch Bar */}
         {selectedLearnerIds.length > 0 && (
-          <div className="px-4 py-3 bg-rose-50/90 border-b border-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-            <span className="text-xs sm:text-sm font-extrabold text-rose-950 tabular-nums-sdlr">
+          <div className="px-4 py-3 bg-emerald-50/90 border-b border-emerald-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <span className="text-xs sm:text-sm font-extrabold text-emerald-950 tabular-nums-sdlr">
               {selectedLearnerIds.length} learner{selectedLearnerIds.length === 1 ? '' : 's'} selected
             </span>
             <div className="flex flex-wrap items-center gap-2">
+              {orderedCohorts.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const selectedObjs = learners.filter((l) => selectedLearnerIds.includes(l.id));
+                    openCohortAssignModal(
+                      selectedObjs,
+                      selectedObjs.length === 1 ? 'sync' : 'add'
+                    );
+                  }}
+                  className="min-h-[38px] px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-xs font-bold inline-flex items-center space-x-1.5 cursor-pointer transition"
+                >
+                  <Layers className="w-3.5 h-3.5 shrink-0" />
+                  <span>Add to Cohorts</span>
+                </button>
+              )}
               {activeCohortRegistry && (
                 <button
                   type="button"
@@ -1713,11 +1826,8 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
             {/* Mobile & Tablet Learner Cards (< lg) */}
             <div className="lg:hidden grid grid-cols-1 md:grid-cols-2 gap-3 p-3 sm:p-4 bg-slate-50/40">
               {filteredLearners.map((lr, idx) => {
-                const assignedCohort = cohorts.find((c) => (lr.assignedCohortIds || []).includes(c.id));
-                const assignedCohortNames = cohorts
-                  .filter((c) => (lr.assignedCohortIds || []).includes(c.id))
-                  .map((c) => c.code)
-                  .join(', ');
+                const assignedCohortsList = orderedCohorts.filter((c) => isLearnerInCohort(lr, c));
+                const assignedCohort = assignedCohortsList[0];
                 const digitalId = lr.digitalId || lr.learnerId || lr.username;
                 const lrSchool =
                   canonicalSchoolByLearnerId.get(lr.id) ||
@@ -1811,9 +1921,21 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
                           Cohort &amp; Class
                         </span>
                         <div className="flex flex-wrap items-center gap-1 mt-1">
-                          <span className="px-2 py-0.5 rounded-md bg-slate-200/70 text-slate-700 font-bold text-xs">
-                            {assignedCohortNames || 'No Cohort'}
-                          </span>
+                          {assignedCohortsList.length > 0 ? (
+                            assignedCohortsList.map((c) => (
+                              <span
+                                key={c.id}
+                                className="px-2 py-0.5 rounded-md bg-slate-200/70 text-slate-800 font-bold text-xs"
+                                title={c.name}
+                              >
+                                {c.code}
+                              </span>
+                            ))
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-500 font-bold text-xs">
+                              No Cohort
+                            </span>
+                          )}
                           {lr.levelName && (
                             <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200 text-xs font-semibold">
                               {lr.levelName}
@@ -1837,6 +1959,17 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
                         <Pencil className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
                         <span>Edit</span>
                       </button>
+
+                      {orderedCohorts.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => openCohortAssignModal([lr], 'sync')}
+                          className="min-h-[44px] py-2 px-3 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border border-indigo-200 rounded-xl text-xs font-bold transition inline-flex items-center justify-center space-x-1.5"
+                        >
+                          <Layers className="w-3.5 h-3.5 text-indigo-700 shrink-0" />
+                          <span>Cohorts</span>
+                        </button>
+                      )}
 
                       {activeCohortRegistry && (
                         <button
@@ -1940,11 +2073,8 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-slate-700">
                 {filteredLearners.map((lr, idx) => {
-                  const assignedCohort = cohorts.find((c) => (lr.assignedCohortIds || []).includes(c.id));
-                  const assignedCohortNames = cohorts
-                    .filter((c) => (lr.assignedCohortIds || []).includes(c.id))
-                    .map((c) => c.code)
-                    .join(', ');
+                  const assignedCohortsList = orderedCohorts.filter((c) => isLearnerInCohort(lr, c));
+                  const assignedCohort = assignedCohortsList[0];
 
                   const digitalId = lr.digitalId || lr.learnerId || lr.username;
                   const lrSchool =
@@ -1997,9 +2127,23 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
                       </td>
                       <td className="py-3 px-4">
                         <div className="space-y-1">
-                          <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 font-bold text-xs inline-block">
-                            {assignedCohortNames || 'No Cohort'}
-                          </span>
+                          <div className="flex flex-wrap items-center gap-1">
+                            {assignedCohortsList.length > 0 ? (
+                              assignedCohortsList.map((c) => (
+                                <span
+                                  key={c.id}
+                                  className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-800 font-bold text-xs inline-block"
+                                  title={c.name}
+                                >
+                                  {c.code}
+                                </span>
+                              ))
+                            ) : (
+                              <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-500 font-bold text-xs inline-block">
+                                No Cohort
+                              </span>
+                            )}
+                          </div>
                           {(lr.levelName || lr.className) && (
                             <div className="flex flex-wrap items-center gap-1">
                               {lr.levelName && (
@@ -2057,6 +2201,18 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
                             <Pencil className="w-3.5 h-3.5 text-emerald-700" />
                             <span>Edit</span>
                           </button>
+
+                          {orderedCohorts.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => openCohortAssignModal([lr], 'sync')}
+                              className="py-1.5 px-2.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border border-indigo-200 rounded-lg text-xs font-semibold transition inline-flex items-center space-x-1 shadow-2xs"
+                              title="Add or manage multiple cohorts for this learner"
+                            >
+                              <Layers className="w-3.5 h-3.5 text-indigo-700" />
+                              <span>Cohorts</span>
+                            </button>
+                          )}
 
                           {activeCohortRegistry && (
                             <button
@@ -2255,7 +2411,7 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
 
           <div>
             <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
-              Cohort Assignment *
+              Primary Cohort Assignment *
             </label>
             <select
               required
@@ -2263,6 +2419,7 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
               onChange={(e) => {
                 const nextCohortId = e.target.value;
                 setSingleCohortId(nextCohortId);
+                setSingleAdditionalCohortIds((prev) => prev.filter((id) => id !== nextCohortId));
                 const nextClasses = cohortClasses.filter((c) => c.cohortId === nextCohortId);
                 const nextCls = nextClasses[0];
                 setSingleClassId(nextCls?.id || '');
@@ -2275,13 +2432,58 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
               }}
               className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-600 outline-none"
             >
-              {cohorts.map((c) => (
+              {orderedCohorts.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name} ({c.code})
                 </option>
               ))}
             </select>
           </div>
+
+          {orderedCohorts.length > 1 && (
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2">
+              <span className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                Also Enroll in Additional Cohorts (Optional)
+              </span>
+              <p className="text-xs text-slate-500">
+                Select extra cohorts to enroll this learner across multiple programmes using one constant Digital ID.
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-40 overflow-y-auto pr-1">
+                {orderedCohorts
+                  .filter((c) => c.id !== singleCohortId)
+                  .map((c) => {
+                    const checked = singleAdditionalCohortIds.includes(c.id);
+                    return (
+                      <label
+                        key={c.id}
+                        className={`flex items-center space-x-2 p-2 rounded-lg border text-xs cursor-pointer transition ${
+                          checked
+                            ? 'bg-emerald-50 border-emerald-300 text-emerald-950 font-semibold'
+                            : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100/70'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            const nextChecked = e.target.checked;
+                            setSingleAdditionalCohortIds((prev) =>
+                              nextChecked
+                                ? Array.from(new Set([...prev, c.id]))
+                                : prev.filter((id) => id !== c.id)
+                            );
+                          }}
+                          className="rounded border-slate-300 text-emerald-700 focus:ring-emerald-600 shrink-0"
+                        />
+                        <span className="truncate">
+                          {c.name} ({c.code})
+                        </span>
+                      </label>
+                    );
+                  })}
+              </div>
+            </div>
+          )}
 
           {singleCohortClasses.length > 0 && (
             <div className="space-y-2.5">
@@ -3392,6 +3594,185 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
               </button>
             </div>
           </div>
+        )}
+      </ResponsiveModal>
+
+      {/* ASSIGN LEARNER(S) TO VARIOUS COHORTS MODAL */}
+      <ResponsiveModal
+        open={Boolean(cohortAssignModal)}
+        onClose={() => {
+          if (!assigningCohorts) setCohortAssignModal(null);
+        }}
+        title={
+          cohortAssignModal?.mode === 'sync' && cohortAssignModal.learners.length === 1
+            ? `Manage Cohorts: ${cohortAssignModal.learners[0].fullName}`
+            : `Add ${cohortAssignModal?.learners.length || 0} Learner${
+                (cohortAssignModal?.learners.length || 0) === 1 ? '' : 's'
+              } to Cohorts`
+        }
+        subtitle={
+          cohortAssignModal?.learners.length === 1
+            ? `Constant Digital ID: ${
+                cohortAssignModal.learners[0].digitalId ||
+                cohortAssignModal.learners[0].learnerId
+              }`
+            : 'Constant Digital IDs are preserved across every cohort'
+        }
+        icon={<Layers className="w-5 h-5" />}
+        headerVariant="emerald"
+        maxWidthClass="max-w-lg"
+        closeDisabled={assigningCohorts}
+      >
+        {cohortAssignModal && (
+          <form onSubmit={executeCohortAssignSubmit} className="p-4 sm:p-6 space-y-4">
+            {assignCohortsError && (
+              <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-sm text-rose-800">
+                {assignCohortsError}
+              </div>
+            )}
+
+            <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-3 text-xs text-blue-950 space-y-1">
+              <p className="font-bold">
+                {cohortAssignModal.mode === 'sync'
+                  ? 'Check all cohorts where this learner should be enrolled:'
+                  : `Adding ${cohortAssignModal.learners.length} selected learner${
+                      cohortAssignModal.learners.length === 1 ? '' : 's'
+                    } to the checked cohorts:`}
+              </p>
+              <p className="text-blue-800">
+                Each learner keeps one permanent Digital ID and password while their class/level is automatically matched by grade per cohort.
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                  Select Cohorts ({assignModalCohortIds.length} selected)
+                </label>
+                {orderedCohorts.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (assignModalCohortIds.length === orderedCohorts.length) {
+                        setAssignModalCohortIds([]);
+                        setAssignModalClassId('');
+                      } else {
+                        setAssignModalCohortIds(orderedCohorts.map((c) => c.id).slice(0, 20));
+                        setAssignModalClassId('');
+                      }
+                    }}
+                    className="text-xs font-bold text-emerald-700 hover:underline cursor-pointer"
+                  >
+                    {assignModalCohortIds.length === orderedCohorts.length ? 'Clear All' : 'Select All'}
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 gap-2 max-h-64 overflow-y-auto pr-1">
+                {orderedCohorts.map((c) => {
+                  const checked = assignModalCohortIds.includes(c.id);
+                  const singleTarget =
+                    cohortAssignModal.learners.length === 1 ? cohortAssignModal.learners[0] : null;
+                  const alreadyEnrolledCount = cohortAssignModal.learners.filter((l) =>
+                    isLearnerInCohort(l, c)
+                  ).length;
+
+                  return (
+                    <label
+                      key={c.id}
+                      className={`flex items-start space-x-2.5 p-3 rounded-xl border text-xs cursor-pointer transition ${
+                        checked
+                          ? 'bg-emerald-50 border-emerald-400 text-emerald-950'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) => {
+                          const nextChecked = e.target.checked;
+                          setAssignModalCohortIds((prev) => {
+                            const next = nextChecked
+                              ? Array.from(new Set([...prev, c.id])).slice(0, 20)
+                              : prev.filter((id) => id !== c.id);
+                            if (next.length !== 1) setAssignModalClassId('');
+                            return next;
+                          });
+                        }}
+                        className="mt-0.5 rounded border-slate-300 text-emerald-700 focus:ring-emerald-600 shrink-0"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <span className="font-extrabold text-sm text-slate-900">
+                            {c.name}
+                          </span>
+                          <span className="font-mono text-xs px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-bold">
+                            {c.code}
+                          </span>
+                        </div>
+                        <p className="text-slate-500 mt-0.5">
+                          {c.programme}
+                          {c.startDate && c.endDate ? ` • ${c.startDate} to ${c.endDate}` : ''}
+                        </p>
+                        {!singleTarget && alreadyEnrolledCount > 0 && (
+                          <span className="inline-block mt-1 px-2 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200 font-semibold">
+                            {alreadyEnrolledCount} of {cohortAssignModal.learners.length} already enrolled
+                          </span>
+                        )}
+                      </div>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
+            {assignModalCohortIds.length === 1 && (() => {
+              const singleTargetCohortId = assignModalCohortIds[0];
+              const classesInTarget = cohortClasses.filter((cls) => cls.cohortId === singleTargetCohortId);
+              if (classesInTarget.length === 0) return null;
+              return (
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                    Class / Level inside Selected Cohort
+                  </label>
+                  <select
+                    value={assignModalClassId}
+                    onChange={(e) => setAssignModalClassId(e.target.value)}
+                    className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-semibold focus:ring-2 focus:ring-emerald-600 outline-none"
+                  >
+                    <option value="">Auto-match class by learner&apos;s grade</option>
+                    {classesInTarget.map((cls) => (
+                      <option key={cls.id} value={cls.id}>
+                        {cls.levelName ? `${cls.levelName} → ` : ''}{cls.name} ({cls.code})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              );
+            })()}
+
+            <div className="flex flex-col-reverse sm:flex-row justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setCohortAssignModal(null)}
+                disabled={assigningCohorts}
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 text-sm text-slate-600 font-semibold hover:bg-slate-100 rounded-xl transition cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={assigningCohorts || (cohortAssignModal.mode === 'add' && assignModalCohortIds.length === 0)}
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm shadow-md transition cursor-pointer"
+              >
+                {assigningCohorts
+                  ? 'Saving Enrollments...'
+                  : cohortAssignModal.mode === 'sync'
+                  ? 'Save Cohort Enrollments'
+                  : `Enroll in ${assignModalCohortIds.length} Cohort${assignModalCohortIds.length === 1 ? '' : 's'}`}
+              </button>
+            </div>
+          </form>
         )}
       </ResponsiveModal>
 

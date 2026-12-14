@@ -32,7 +32,9 @@ import {
   isLearnerInCohort,
   isPreviousHolidayCohort,
   resolveHistoricalCohortDate,
+  getCohortTrainingWindow,
 } from '../../utils/cohortUtils';
+import { formatRegisterTopicsDisplay } from '../../utils/syllabusCoverageUtils';
 import { SchoolLogo } from '../common/SchoolLogo';
 import { useAuth } from '../../context/AuthContext';
 import { auth } from '../../services/firebase';
@@ -204,7 +206,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
 
   const previousHolidayActions = useMemo(() => {
     return cohortSummaries
-      .filter((s) => isPreviousHolidayCohort(s.cohort))
+      .filter((s) => isPreviousHolidayCohort(s.cohort, nairobiToday))
       .map((s) => {
         const cohortLearners = learners.filter((l) => isLearnerInCohort(l, s.cohort));
         const cohortRegs = registers.filter((r) => doesRegisterBelongToCohort(r, s.cohort));
@@ -769,7 +771,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
     const defaultId = selectedCohortId !== 'all' ? selectedCohortId : orderedCohorts[0]?.id || '';
     const targetCohortObj = orderedCohorts.find((c) => c.id === defaultId);
     const defaultDate =
-      targetCohortObj && isPreviousHolidayCohort(targetCohortObj)
+      targetCohortObj && isPreviousHolidayCohort(targetCohortObj, nairobiToday)
         ? resolveHistoricalCohortDate(targetCohortObj, nairobiToday)
         : selectedDate && selectedDate <= nairobiToday
         ? selectedDate
@@ -1698,7 +1700,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                             {reg.learningAreaTitle}
                           </span>
                         )}
-                        <p className="font-semibold text-slate-900">{reg.topicTitle || '—'}</p>
+                        <p className="font-semibold text-slate-900">{formatRegisterTopicsDisplay(reg)}</p>
                         <p className="text-blue-700 font-bold uppercase">
                           Understanding: {reg.understandingLevel ? reg.understandingLevel.replace('_', ' ') : '—'}
                         </p>
@@ -1805,7 +1807,9 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                                 {reg.learningAreaTitle}
                               </span>
                             )}
-                            <span className="truncate block">{reg.topicTitle || '—'}</span>
+                            <span className="truncate block" title={formatRegisterTopicsDisplay(reg)}>
+                              {formatRegisterTopicsDisplay(reg)}
+                            </span>
                           </div>
                         )}
                       </td>
@@ -2540,7 +2544,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                   const nextId = e.target.value;
                   setBatchCohortId(nextId);
                   const nextCohort = orderedCohorts.find((c) => c.id === nextId);
-                  if (nextCohort && isPreviousHolidayCohort(nextCohort)) {
+                  if (nextCohort && isPreviousHolidayCohort(nextCohort, nairobiToday)) {
                     setBatchDate(resolveHistoricalCohortDate(nextCohort, nairobiToday));
                   }
                   setBatchStatuses({});
@@ -2565,7 +2569,16 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
               </label>
               <input
                 type="date"
-                max={nairobiToday}
+                min={
+                  batchTargetCohort
+                    ? getCohortTrainingWindow(batchTargetCohort, nairobiToday).startDate || undefined
+                    : undefined
+                }
+                max={
+                  batchTargetCohort
+                    ? getCohortTrainingWindow(batchTargetCohort, nairobiToday).maxAllowedRegisterDate
+                    : nairobiToday
+                }
                 value={batchDate}
                 onChange={(e) => {
                   setBatchDate(e.target.value);

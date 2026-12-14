@@ -271,7 +271,7 @@ service cloud.firestore {
                'learnerDocId', 'learnerId', 'learnerName', 'date', 'timestamp', 'status',
                'didStudy', 'nonStudyReason', 'verificationStatus', 'learningAreaId',
                'learningAreaTitle', 'moduleId', 'moduleTitle', 'topicId', 'topicTitle',
-               'topicDescription', 'understandingLevel', 'reflectionLearned',
+               'topicDescription', 'coveredTopics', 'understandingLevel', 'reflectionLearned',
                'reflectionActivity', 'reflectionDifficult', 'reflectionTeacherExplain',
                'teacherNote', 'reviewedBy', 'reviewedAt', 'correctionHistory'
              ]) &&
@@ -298,6 +298,16 @@ service cloud.firestore {
              (!data.keys().hasAny(['topicId']) || data.topicId == null || (data.topicId is string && data.topicId.size() <= 128)) &&
              (!data.keys().hasAny(['topicTitle']) || data.topicTitle == null || (data.topicTitle is string && data.topicTitle.size() <= 128)) &&
              (!data.keys().hasAny(['topicDescription']) || data.topicDescription == null || (data.topicDescription is string && data.topicDescription.size() <= 512)) &&
+             (!data.keys().hasAny(['coveredTopics']) || data.coveredTopics == null || (
+               data.coveredTopics is list &&
+               data.coveredTopics.size() <= 30 &&
+               (data.coveredTopics.size() == 0 || (
+                 data.coveredTopics[0] is map &&
+                 data.coveredTopics[0].keys().hasAll(['topicId', 'topicTitle']) &&
+                 data.coveredTopics[0].topicId is string && data.coveredTopics[0].topicId.size() > 0 && data.coveredTopics[0].topicId.size() <= 128 &&
+                 data.coveredTopics[0].topicTitle is string && data.coveredTopics[0].topicTitle.size() > 0 && data.coveredTopics[0].topicTitle.size() <= 128
+               ))
+             )) &&
              (!data.keys().hasAny(['understandingLevel']) || data.understandingLevel == null || data.understandingLevel in ['excellent', 'good', 'fair', 'needs_support']) &&
              (!data.keys().hasAny(['reflectionLearned']) || data.reflectionLearned == null || (data.reflectionLearned is string && data.reflectionLearned.size() <= 1024)) &&
              (!data.keys().hasAny(['reflectionActivity']) || data.reflectionActivity == null || (data.reflectionActivity is string && data.reflectionActivity.size() <= 1024)) &&
@@ -385,7 +395,7 @@ service cloud.firestore {
                              'status', 'didStudy', 'nonStudyReason',
                              'learningAreaId', 'learningAreaTitle',
                              'moduleId', 'moduleTitle',
-                             'topicId', 'topicTitle', 'topicDescription',
+                             'topicId', 'topicTitle', 'topicDescription', 'coveredTopics',
                              'understandingLevel', 'reflectionLearned',
                              'reflectionActivity', 'reflectionDifficult',
                              'reflectionTeacherExplain', 'timestamp'
@@ -564,6 +574,79 @@ service cloud.firestore {
       allow delete: if isValidId(classId) &&
                        isSignedIn() &&
                        ownsCohort(existing().cohortId);
+    }
+
+    // Student Bootcamp Questionnaire Reactions Collection
+    function isValidStudentReaction(data) {
+      return data.keys().hasAll([
+               'learnerDocId', 'learnerId', 'cohortId', 'bootcampRating',
+               'howBootcampWas', 'feelingTags', 'howLearnerFelt',
+               'fullName', 'grade', 'age', 'schoolName', 'submittedAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'id', 'learnerDocId', 'learnerId', 'cohortId', 'cohortCode', 'cohortName',
+               'bootcampRating', 'howBootcampWas', 'learnedHighlight', 'feelingTags',
+               'howLearnerFelt', 'fullName', 'grade', 'age', 'schoolName',
+               'submittedAt', 'updatedAt'
+             ]) &&
+             (!data.keys().hasAny(['id']) || (data.id is string && data.id.size() > 0 && data.id.size() <= 128)) &&
+             data.learnerDocId is string && data.learnerDocId.size() > 0 && data.learnerDocId.size() <= 128 &&
+             data.learnerId is string && data.learnerId.size() > 0 && data.learnerId.size() <= 64 &&
+             data.cohortId is string && data.cohortId.size() > 0 && data.cohortId.size() <= 128 &&
+             (!data.keys().hasAny(['cohortCode']) || data.cohortCode == null || (data.cohortCode is string && data.cohortCode.size() <= 64)) &&
+             (!data.keys().hasAny(['cohortName']) || data.cohortName == null || (data.cohortName is string && data.cohortName.size() <= 128)) &&
+             data.bootcampRating in ['amazing', 'very_good', 'good', 'fair', 'challenging'] &&
+             data.howBootcampWas is string && data.howBootcampWas.size() > 0 && data.howBootcampWas.size() <= 2000 &&
+             (!data.keys().hasAny(['learnedHighlight']) || data.learnedHighlight == null || (data.learnedHighlight is string && data.learnedHighlight.size() <= 1000)) &&
+             data.feelingTags is list && data.feelingTags.size() <= 10 &&
+             data.howLearnerFelt is string && data.howLearnerFelt.size() > 0 && data.howLearnerFelt.size() <= 2000 &&
+             data.fullName is string && data.fullName.size() > 0 && data.fullName.size() <= 128 &&
+             data.grade is string && data.grade.size() > 0 && data.grade.size() <= 64 &&
+             data.age is number && data.age >= 3 && data.age <= 25 &&
+             data.schoolName is string && data.schoolName.size() > 0 && data.schoolName.size() <= 128 &&
+             data.submittedAt is string && data.submittedAt.size() > 0 && data.submittedAt.size() <= 64 &&
+             data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64;
+    }
+
+    match /studentReactions/{reactionId} {
+      allow get, list: if isSignedIn() && (
+        isStaffWideAccess() ||
+        ownsCohort(resource.data.cohortId) ||
+        (isLearnerUser() && resource.data.learnerDocId == request.auth.uid)
+      );
+      allow create: if isValidId(reactionId) &&
+                       isSignedIn() &&
+                       isValidStudentReaction(incoming()) &&
+                       (
+                         ownsCohort(incoming().cohortId) ||
+                         (
+                           reactionId == ('react_' + incoming().cohortId + '_' + request.auth.uid) &&
+                           incoming().learnerDocId == request.auth.uid &&
+                           isLearnerEligibleForCohort(incoming().cohortId)
+                         )
+                       );
+      allow update: if isValidId(reactionId) &&
+                       isSignedIn() &&
+                       isValidStudentReaction(incoming()) &&
+                       incoming().learnerDocId == existing().learnerDocId &&
+                       incoming().cohortId == existing().cohortId &&
+                       incoming().submittedAt == existing().submittedAt &&
+                       (
+                         ownsCohort(existing().cohortId) ||
+                         (
+                           reactionId == ('react_' + existing().cohortId + '_' + request.auth.uid) &&
+                           existing().learnerDocId == request.auth.uid &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'bootcampRating', 'howBootcampWas', 'learnedHighlight',
+                             'feelingTags', 'howLearnerFelt', 'fullName', 'grade',
+                             'age', 'schoolName', 'cohortCode', 'cohortName', 'updatedAt'
+                           ]) &&
+                           isLearnerEligibleForCohort(existing().cohortId)
+                         )
+                       );
+      allow delete: if isValidId(reactionId) &&
+                       isSignedIn() &&
+                       (isStaffWideAccess() || ownsCohort(existing().cohortId));
     }
   }
 }

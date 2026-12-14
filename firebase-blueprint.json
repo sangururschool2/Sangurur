@@ -203,6 +203,7 @@
         "topicId": { "type": "string", "maxLength": 128 },
         "topicTitle": { "type": "string", "maxLength": 128 },
         "topicDescription": { "type": "string", "maxLength": 512 },
+        "coveredTopics": { "type": "array" },
         "understandingLevel": { "type": "string", "enum": ["excellent", "good", "fair", "needs_support"] },
         "reflectionLearned": { "type": "string", "maxLength": 1024 },
         "reflectionActivity": { "type": "string", "maxLength": 1024 },
@@ -316,6 +317,48 @@
         "updatedAt": { "type": "string" }
       },
       "required": ["cohortId", "programmeTerm", "weekNumber", "weekLabel", "startDate", "endDate", "topics"]
+    },
+    "StudentReaction": {
+      "title": "StudentReaction",
+      "description": "End-of-bootcamp learner questionnaire reaction capturing how the bootcamp was, how the learner felt, and learner details",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "learnerDocId": { "type": "string", "maxLength": 128 },
+        "learnerId": { "type": "string", "maxLength": 64 },
+        "cohortId": { "type": "string", "maxLength": 128 },
+        "cohortCode": { "type": "string", "maxLength": 64 },
+        "cohortName": { "type": "string", "maxLength": 128 },
+        "bootcampRating": {
+          "type": "string",
+          "enum": ["amazing", "very_good", "good", "fair", "challenging"]
+        },
+        "howBootcampWas": { "type": "string", "maxLength": 2000 },
+        "learnedHighlight": { "type": "string", "maxLength": 1000 },
+        "feelingTags": { "type": "array" },
+        "howLearnerFelt": { "type": "string", "maxLength": 2000 },
+        "fullName": { "type": "string", "maxLength": 128 },
+        "grade": { "type": "string", "maxLength": 64 },
+        "age": { "type": "number" },
+        "schoolName": { "type": "string", "maxLength": 128 },
+        "submittedAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": [
+        "learnerDocId",
+        "learnerId",
+        "cohortId",
+        "bootcampRating",
+        "howBootcampWas",
+        "feelingTags",
+        "howLearnerFelt",
+        "fullName",
+        "grade",
+        "age",
+        "schoolName",
+        "submittedAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -378,6 +421,10 @@
     "/cohortClasses/{classId}": {
       "schema": "CohortClass",
       "description": "Classes inside cohort levels (e.g. Lower Primary, Upper Primary, Junior School, Senior School) with courses offered"
+    },
+    "/studentReactions/{reactionId}": {
+      "schema": "StudentReaction",
+      "description": "Learner bootcamp questionnaire reactions on how the bootcamp was, how they felt, and confirmed student details"
     }
   }
 }

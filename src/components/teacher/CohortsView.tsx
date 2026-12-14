@@ -16,7 +16,7 @@ import {
   createCohort,
   updateCohort,
   deleteCohort,
-  assignLearnerToCohort,
+  assignLearnersToCohorts,
   removeLearnerFromCohort,
   removeOrDeleteLearnersInCohort,
   seedNovDecHolidayTimetable,
@@ -188,10 +188,13 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
 
-  // Add Learner to selected cohort/class modal
+  // Add Learner(s) to selected cohort/class modal
   const [showAddLearnerModal, setShowAddLearnerModal] = useState(false);
-  const [selectedLearnerToAdd, setSelectedLearnerToAdd] = useState('');
+  const [selectedLearnersToAdd, setSelectedLearnersToAdd] = useState<string[]>([]);
+  const [enrollLearnerSearch, setEnrollLearnerSearch] = useState('');
   const [enrollTargetClassId, setEnrollTargetClassId] = useState('');
+  const [enrollingLearners, setEnrollingLearners] = useState(false);
+  const [enrollError, setEnrollError] = useState<string | null>(null);
 
   const filteredCohorts = useMemo(
     () =>
@@ -894,45 +897,46 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
     if (!selectedCohort) return;
     const cohortClassesList = cohortClasses.filter((c) => c.cohortId === selectedCohort.id);
     setEnrollTargetClassId(preselectedClass?.id || selectedClassId || cohortClassesList[0]?.id || '');
-    setSelectedLearnerToAdd('');
+    setSelectedLearnersToAdd([]);
+    setEnrollLearnerSearch('');
+    setEnrollError(null);
     setShowAddLearnerModal(true);
   };
 
   const handleAddLearner = async () => {
-    if (!selectedCohort || !selectedLearnerToAdd) return;
-    const learner = allLearners.find((l) => l.id === selectedLearnerToAdd);
-    if (!learner) return;
+    if (!selectedCohort || selectedLearnersToAdd.length === 0) return;
 
     const chosenClass = cohortClasses.find((c) => c.id === enrollTargetClassId);
-    const chosenLevel = chosenClass
-      ? cohortLevels.find((l) => l.id === chosenClass.levelId)
-      : undefined;
 
+    setEnrollingLearners(true);
+    setEnrollError(null);
     setBannerError(null);
     try {
-      await assignLearnerToCohort(
-        selectedCohort.id,
-        learner,
-        chosenClass
-          ? {
-              levelId: chosenLevel?.id || chosenClass.levelId,
-              levelName: chosenLevel?.name || chosenClass.levelName,
-              classId: chosenClass.id,
-              className: chosenClass.name,
-              gradeBand: chosenClass.gradeBand,
-            }
-          : undefined
+      const result = await assignLearnersToCohorts(
+        {
+          learnerIds: selectedLearnersToAdd,
+          cohortIds: [selectedCohort.id],
+          mode: 'add',
+          classId: chosenClass?.id || undefined,
+          teacherId: currentTeacherId,
+          teacherName: currentTeacherName,
+          teacherRole: isAdmin ? 'admin' : 'teacher',
+        },
+        teacherToken
       );
       await onRefresh();
       setShowAddLearnerModal(false);
-      setSelectedLearnerToAdd('');
+      setSelectedLearnersToAdd([]);
+      setEnrollLearnerSearch('');
       setBannerSuccess(
-        `Enrolled ${learner.fullName} into ${selectedCohort.name}${
+        `Enrolled ${result.updatedCount} learner${result.updatedCount === 1 ? '' : 's'} into ${selectedCohort.name}${
           chosenClass ? ` → ${chosenClass.name} (with ${chosenClass.coursesOffered?.length || 0} courses & class timetable)` : ''
         }.`
       );
     } catch (err: any) {
-      setBannerError(err.message || 'Error assigning learner');
+      setEnrollError(err.message || 'Error assigning learner(s)');
+    } finally {
+      setEnrollingLearners(false);
     }
   };
 
@@ -1022,6 +1026,20 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
         return !isLearnerInCohort(l, selectedCohort);
       })
     : [];
+
+  const filteredEligibleLearnersForModal = useMemo(() => {
+    const q = enrollLearnerSearch.trim().toLowerCase();
+    if (!q) return learnersEligibleForModal;
+    return learnersEligibleForModal.filter((lr) => {
+      const idText = String(lr.digitalId || lr.learnerId || lr.username || '').toLowerCase();
+      return (
+        lr.fullName.toLowerCase().includes(q) ||
+        idText.includes(q) ||
+        String(lr.schoolName || '').toLowerCase().includes(q) ||
+        String(lr.grade || '').toLowerCase().includes(q)
+      );
+    });
+  }, [learnersEligibleForModal, enrollLearnerSearch]);
 
   const cohortRegisters = selectedCohort
     ? registers.filter((r) => doesRegisterBelongToCohort(r, selectedCohort))
@@ -2421,16 +2439,26 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
         </form>
       </ResponsiveModal>
 
-      {/* ENROLL LEARNER MODAL (Cohort -> Level -> Class) */}
+      {/* ENROLL LEARNER(S) MODAL (Cohort -> Level -> Class) */}
       <ResponsiveModal
         open={Boolean(showAddLearnerModal && selectedCohort)}
-        onClose={() => setShowAddLearnerModal(false)}
-        title={selectedCohort ? `Enroll Learner into ${selectedCohort.name}` : 'Enroll Learner'}
+        onClose={() => {
+          if (!enrollingLearners) setShowAddLearnerModal(false);
+        }}
+        title={selectedCohort ? `Enroll Learners into ${selectedCohort.name}` : 'Enroll Learners'}
+        subtitle="Select one or multiple registered learners while keeping their constant Digital IDs"
         headerVariant="blue"
-        maxWidthClass="max-w-md"
+        maxWidthClass="max-w-lg"
+        closeDisabled={enrollingLearners}
       >
         {selectedCohort && (
           <div className="p-4 sm:p-6 space-y-4">
+            {enrollError && (
+              <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-sm text-rose-800">
+                {enrollError}
+              </div>
+            )}
+
             {selectedCohortClasses.length > 0 && (
               <div>
                 <label className="block text-sm font-bold text-slate-700 mb-1">
@@ -2440,11 +2468,11 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
                   value={enrollTargetClassId}
                   onChange={(e) => {
                     setEnrollTargetClassId(e.target.value);
-                    setSelectedLearnerToAdd('');
+                    setSelectedLearnersToAdd([]);
                   }}
                   className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-semibold focus:ring-2 focus:ring-blue-600 outline-none"
                 >
-                  <option value="">General Cohort Enrollment (No Specific Class)</option>
+                  <option value="">Auto-match Class by Learner Grade (or General Cohort)</option>
                   {selectedCohortLevels.map((lvl) => {
                     const clsList = selectedCohortClasses.filter((c) => c.levelId === lvl.id);
                     if (clsList.length === 0) return null;
@@ -2462,28 +2490,108 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
               </div>
             )}
 
-            <div>
-              <label className="block text-sm font-bold text-slate-700 mb-1">
-                Select Registered Learner:
-              </label>
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="block text-sm font-bold text-slate-700">
+                  Select Registered Learners ({selectedLearnersToAdd.length} selected)
+                </label>
+                {filteredEligibleLearnersForModal.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const visibleIds = filteredEligibleLearnersForModal.map((l) => l.id);
+                      const allSelected = visibleIds.every((id) => selectedLearnersToAdd.includes(id));
+                      if (allSelected) {
+                        const visibleSet = new Set(visibleIds);
+                        setSelectedLearnersToAdd((prev) => prev.filter((id) => !visibleSet.has(id)));
+                      } else {
+                        setSelectedLearnersToAdd((prev) => Array.from(new Set([...prev, ...visibleIds])));
+                      }
+                    }}
+                    className="text-xs font-bold text-blue-700 hover:underline cursor-pointer"
+                  >
+                    {filteredEligibleLearnersForModal.every((l) => selectedLearnersToAdd.includes(l.id))
+                      ? 'Unselect Visible'
+                      : `Select All Visible (${filteredEligibleLearnersForModal.length})`}
+                  </button>
+                )}
+              </div>
 
               {learnersEligibleForModal.length === 0 ? (
                 <p className="text-sm text-slate-500 bg-slate-50 p-3 rounded-xl">
                   All registered learners are already enrolled in this selection.
                 </p>
               ) : (
-                <select
-                  value={selectedLearnerToAdd}
-                  onChange={(e) => setSelectedLearnerToAdd(e.target.value)}
-                  className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-blue-600 outline-none"
-                >
-                  <option value="">Choose a learner...</option>
-                  {learnersEligibleForModal.map((lr) => (
-                    <option key={lr.id} value={lr.id}>
-                      {lr.fullName} ({lr.learnerId} - {lr.username})
-                    </option>
-                  ))}
-                </select>
+                <>
+                  <div className="relative">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      placeholder="Search learner by name, Digital ID, school, or grade..."
+                      value={enrollLearnerSearch}
+                      onChange={(e) => setEnrollLearnerSearch(e.target.value)}
+                      className="w-full min-h-[42px] pl-9 pr-3 py-2 bg-slate-50 border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-blue-600 focus:bg-white outline-none"
+                    />
+                  </div>
+
+                  {filteredEligibleLearnersForModal.length === 0 ? (
+                    <p className="text-xs text-slate-500 bg-slate-50 p-3 rounded-xl text-center">
+                      No learners match &ldquo;{enrollLearnerSearch}&rdquo;.
+                    </p>
+                  ) : (
+                    <div className="max-h-64 overflow-y-auto border border-slate-200 rounded-xl divide-y divide-slate-100 bg-white">
+                      {filteredEligibleLearnersForModal.map((lr) => {
+                        const checked = selectedLearnersToAdd.includes(lr.id);
+                        const digitalId = lr.digitalId || lr.learnerId || lr.username;
+                        const currentCohorts = cohorts.filter((c) => isLearnerInCohort(lr, c));
+                        return (
+                          <label
+                            key={lr.id}
+                            className={`flex items-start space-x-2.5 p-2.5 text-xs cursor-pointer transition ${
+                              checked ? 'bg-blue-50/80' : 'hover:bg-slate-50'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                const nextChecked = e.target.checked;
+                                setSelectedLearnersToAdd((prev) =>
+                                  nextChecked
+                                    ? Array.from(new Set([...prev, lr.id]))
+                                    : prev.filter((id) => id !== lr.id)
+                                );
+                              }}
+                              className="mt-0.5 rounded border-slate-300 text-blue-700 focus:ring-blue-600 shrink-0"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center justify-between gap-1">
+                                <span className="font-bold text-slate-900 text-sm truncate">
+                                  {lr.fullName}
+                                </span>
+                                <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-blue-50 text-blue-900 border border-blue-200/70">
+                                  {digitalId}
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1 mt-0.5 text-slate-500">
+                                <span>{lr.schoolName || 'Sangurur Comprehensive School'}</span>
+                                {lr.grade && <span>• {lr.grade}</span>}
+                                {currentCohorts.map((c) => (
+                                  <span
+                                    key={c.id}
+                                    className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold text-[11px]"
+                                  >
+                                    {c.code}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
               )}
             </div>
 
@@ -2491,17 +2599,20 @@ export const CohortsView: React.FC<CohortsViewProps> = ({
               <button
                 type="button"
                 onClick={() => setShowAddLearnerModal(false)}
-                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 text-sm text-slate-600 font-semibold hover:bg-slate-100 rounded-xl transition"
+                disabled={enrollingLearners}
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 text-sm text-slate-600 font-semibold hover:bg-slate-100 rounded-xl transition cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                disabled={!selectedLearnerToAdd}
+                disabled={selectedLearnersToAdd.length === 0 || enrollingLearners}
                 onClick={handleAddLearner}
-                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm shadow-xs transition"
+                className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm shadow-xs transition cursor-pointer"
               >
-                Confirm Enrollment
+                {enrollingLearners
+                  ? 'Enrolling...'
+                  : `Confirm Enrollment (${selectedLearnersToAdd.length})`}
               </button>
             </div>
           </div>

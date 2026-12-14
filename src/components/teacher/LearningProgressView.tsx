@@ -18,6 +18,10 @@ import {
 } from '../../services/dataService';
 import { useAuth } from '../../context/AuthContext';
 import {
+  countUniqueCoveredTopicsFromRegisters,
+  formatRegisterTopicsDisplay,
+} from '../../utils/syllabusCoverageUtils';
+import {
   TrendingUp,
   User,
   BookOpen,
@@ -125,7 +129,11 @@ export const LearningProgressView: React.FC<LearningProgressViewProps> = ({
           ) || 0),
         0
       );
-  const uniqueTopicsCovered = new Set(learnerRegisters.map((r) => r.topicId).filter(Boolean)).size;
+  const uniqueTopicsCovered = countUniqueCoveredTopicsFromRegisters(
+    learnerRegisters,
+    activeCohort?.curriculumSnapshot,
+    activeCohort ? weeklyTimetables.filter((w) => w.cohortId === activeCohort.id) : weeklyTimetables
+  );
   const topicExposurePercent =
     totalCurriculumTopics > 0
       ? Math.min(100, Math.round((uniqueTopicsCovered / totalCurriculumTopics) * 100))
@@ -435,7 +443,7 @@ export const LearningProgressView: React.FC<LearningProgressViewProps> = ({
                     </div>
                   </div>
                   <p className="text-sm font-semibold text-slate-900 break-words">
-                    {reg.topicTitle || '—'}
+                    {formatRegisterTopicsDisplay(reg)}
                   </p>
                   {reg.reflectionLearned && (
                     <p className="text-xs text-slate-600 break-words">
@@ -480,7 +488,7 @@ export const LearningProgressView: React.FC<LearningProgressViewProps> = ({
                           {reg.status}
                         </span>
                       </td>
-                      <td className="py-3 px-4 font-semibold text-slate-900">{reg.topicTitle || '—'}</td>
+                      <td className="py-3 px-4 font-semibold text-slate-900">{formatRegisterTopicsDisplay(reg)}</td>
                       <td className="py-3 px-4 whitespace-nowrap">
                         <span className="font-bold uppercase text-blue-700">
                           {reg.understandingLevel ? reg.understandingLevel.replace('_', ' ') : '—'}

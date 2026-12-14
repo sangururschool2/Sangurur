@@ -27,6 +27,7 @@ import {
   getDailyRegisters,
   verifyDailyRegister,
   getTeachers,
+  getStudentReactions,
   purgeLegacyDemoRecordsIfAdmin,
 } from './services/dataService';
 import { isLearnerInCohort } from './utils/cohortUtils';
@@ -39,6 +40,7 @@ import {
   Curriculum,
   DailyRegister,
   Teacher,
+  StudentReaction,
 } from './types';
 import { School, Loader2, AlertTriangle, RefreshCw } from 'lucide-react';
 
@@ -58,6 +60,7 @@ const MainApplication: React.FC = () => {
   const [curricula, setCurricula] = useState<Curriculum[]>([]);
   const [registers, setRegisters] = useState<DailyRegister[]>([]);
   const [teachers, setTeachers] = useState<Teacher[]>([]);
+  const [studentReactions, setStudentReactions] = useState<StudentReaction[]>([]);
   const [dataLoading, setDataLoading] = useState<boolean>(false);
   const [dataError, setDataError] = useState<{ message: string; isQuotaExceeded: boolean } | null>(null);
   const hasPurgedLegacyRef = useRef<boolean>(false);
@@ -111,12 +114,16 @@ const MainApplication: React.FC = () => {
 
         const scopedCohortIds = scopedCohorts.map((c) => c.id);
         const cohortScopeFilter = hasSchoolWideAccess ? undefined : { cohortIds: scopedCohortIds };
-        const [lrData, regData, levelData, classData, timetableData] = await Promise.all([
+        const [lrData, regData, levelData, classData, timetableData, reactionsData] = await Promise.all([
           getLearners(hasSchoolWideAccess ? undefined : scopedCohortIds),
           getDailyRegisters(cohortScopeFilter),
           getCohortLevels(cohortScopeFilter),
           getCohortClasses(cohortScopeFilter),
           getWeeklyTimetables(cohortScopeFilter),
+          getStudentReactions({
+            ...(cohortScopeFilter || {}),
+            teacherToken,
+          }).catch(() => []),
         ]);
 
         const scopedCohortIdSet = new Set(scopedCohortIds);
@@ -126,6 +133,9 @@ const MainApplication: React.FC = () => {
         const scopedRegisters = hasSchoolWideAccess
           ? regData
           : regData.filter((r) => scopedCohortIdSet.has(r.cohortId));
+        const scopedReactions = hasSchoolWideAccess
+          ? reactionsData
+          : reactionsData.filter((r) => scopedCohortIdSet.has(r.cohortId));
 
         setCohorts(scopedCohorts);
         setCohortLevels(levelData);
@@ -135,6 +145,7 @@ const MainApplication: React.FC = () => {
         setCurricula(currData);
         setRegisters(scopedRegisters);
         setTeachers(teacherList);
+        setStudentReactions(scopedReactions);
       } catch (err: any) {
         const rawMsg = err instanceof Error ? err.message : String(err || '');
         const isQuotaExceeded =
@@ -358,6 +369,7 @@ const MainApplication: React.FC = () => {
                   cohortClasses={cohortClasses}
                   learners={learners}
                   registers={registers}
+                  studentReactions={studentReactions}
                   currentTeacherId={teacherProfile?.uid || 'teacher_staff'}
                   currentTeacherName={teacherProfile?.fullName || 'Staff Teacher'}
                   currentTeacherRole={teacherProfile?.role || 'teacher'}
@@ -479,6 +491,7 @@ const MainApplication: React.FC = () => {
                   weeklyTimetables={weeklyTimetables}
                   learners={learners}
                   registers={registers}
+                  studentReactions={studentReactions}
                 />
               )}
 

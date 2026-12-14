@@ -6,6 +6,8 @@ import {
   Learner,
   DailyRegister,
   UnderstandingLevel,
+  StudentReaction,
+  BOOTCAMP_RATING_OPTIONS,
   EDUCATION_LEVEL_BANDS,
   classifyEducationLevel,
 } from '../../types';
@@ -18,6 +20,7 @@ import {
   isLearnerInCohort,
   doesRegisterBelongToCohort,
   sortCohortsChronologically,
+  getCohortTrainingWindow,
 } from '../../utils/cohortUtils';
 import {
   groupDuplicateSchools,
@@ -28,6 +31,9 @@ import {
   normalizeGenderCategory,
 } from '../../utils/weeklyReportSummaryUtils';
 import { mergeDuplicateSchoolsInFirestore } from '../../services/dataService';
+import { formatRegisterTopicsDisplay } from '../../utils/syllabusCoverageUtils';
+import { generateStudentReactionsPDF } from '../../services/pdfReportGenerator';
+import { exportStudentReactionsToExcel } from '../../services/excelService';
 import { ResponsiveModal } from '../common/ResponsiveUI';
 import {
   Users,
@@ -53,6 +59,8 @@ import {
   CalendarRange,
   GitMerge,
   Loader2,
+  Download,
+  ClipboardCheck,
 } from 'lucide-react';
 import {
   BarChart,
@@ -72,6 +80,7 @@ interface TeacherDashboardProps {
   cohortClasses?: CohortClass[];
   learners: Learner[];
   registers: DailyRegister[];
+  studentReactions?: StudentReaction[];
   currentTeacherId?: string;
   currentTeacherName?: string;
   currentTeacherRole?: string;
@@ -91,6 +100,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   cohortClasses = [],
   learners,
   registers,
+  studentReactions = [],
   currentTeacherId = 'teacher_staff',
   currentTeacherName = 'Staff Teacher',
   currentTeacherRole = 'teacher',
@@ -555,7 +565,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         totalScore: 0,
         latestDate: r.date,
         latestLevel: lvl,
-        latestTopic: r.topicTitle || '',
+        latestTopic: formatRegisterTopicsDisplay(r) !== '—' ? formatRegisterTopicsDisplay(r) : '',
       };
 
       cur.totalRated += 1;
@@ -568,7 +578,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       if (r.date >= cur.latestDate) {
         cur.latestDate = r.date;
         cur.latestLevel = lvl;
-        if (r.topicTitle) cur.latestTopic = r.topicTitle;
+        const formattedTopic = formatRegisterTopicsDisplay(r);
+        if (formattedTopic !== '—') cur.latestTopic = formattedTopic;
       }
 
       aggMap.set(r.learnerDocId, cur);
@@ -670,6 +681,31 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           >
             <FileSpreadsheet className="w-4 h-4 shrink-0" />
             <span>Reports Dossier</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              const cohortMeta: Cohort = {
+                id: 'all',
+                name: 'All School Cohorts',
+                code: 'SCS-ALL',
+                programme: 'All Institutional Programmes',
+                description: 'Student Bootcamp Questionnaire Reactions',
+                learningLevel: 'All Grades',
+                startDate: '',
+                endDate: '',
+                teacherId: currentTeacherId,
+                teacherName: currentTeacherName,
+                status: 'active',
+                createdAt: '',
+              };
+              generateStudentReactionsPDF(studentReactions, cohortMeta);
+            }}
+            className="min-h-[44px] px-3.5 py-2 bg-teal-700 hover:bg-teal-800 text-white rounded-xl text-sm font-bold transition inline-flex items-center justify-center space-x-1.5 shadow-xs cursor-pointer"
+          >
+            <Download className="w-4 h-4 shrink-0" />
+            <span>Download Student Reactions ({studentReactions.length})</span>
           </button>
         </div>
       </div>
@@ -837,13 +873,20 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
       {/* Explicit Daily Attendance Status Strip: Current Cohort Present / Late / Absent / Excused */}
       <div className="space-y-2">
-        {currentTodayCohort && (
+        {currentTodayCohort && (() => {
+          const cohortWin = getCohortTrainingWindow(currentTodayCohort, nairobiToday);
+          return (
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-1">
             <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-slate-600">
               <span className="uppercase tracking-wider">Today's Register ({nairobiToday}):</span>
               <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-900 font-extrabold">
                 Current Cohort: {currentTodayCohort.name} ({currentCohortTotalLearners} enrolled)
               </span>
+              {cohortWin.hasEnded && (
+                <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 font-bold">
+                  Training Ended {cohortWin.endDate} — No Today Register
+                </span>
+              )}
             </div>
             {orderedCohorts.length > 1 && (
               <div className="flex items-center gap-2 self-start sm:self-auto">
@@ -864,7 +907,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               </div>
             )}
           </div>
-        )}
+          );
+        })()}
 
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
           <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
@@ -1612,6 +1656,134 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         )}
       </div>
 
+      {/* Student Bootcamp Reactions & Questionnaire Feedback Summary */}
+      <div className="bg-white rounded-2xl p-4 sm:p-5 border border-teal-200 shadow-xs space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <ClipboardCheck className="w-5 h-5 text-teal-700 shrink-0" />
+              <h3 className="font-extrabold text-base text-slate-900">
+                Student Bootcamp Reactions &amp; Questionnaire Responses
+              </h3>
+              <span className="px-2.5 py-0.5 rounded-full bg-teal-100 text-teal-900 text-xs font-extrabold tabular-nums-sdlr">
+                {studentReactions.length} {studentReactions.length === 1 ? 'Response' : 'Responses'}
+              </span>
+            </div>
+            <p className="text-sm text-slate-500 mt-0.5">
+              Learner reflections on how the bootcamp was, how they felt, and confirmed student details (full names, grade, age, school).
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                const cohortMeta: Cohort = {
+                  id: 'all',
+                  name: 'All School Cohorts',
+                  code: 'SCS-ALL',
+                  programme: 'All Institutional Programmes',
+                  description: 'Student Bootcamp Questionnaire Reactions',
+                  learningLevel: 'All Grades',
+                  startDate: '',
+                  endDate: '',
+                  teacherId: currentTeacherId,
+                  teacherName: currentTeacherName,
+                  status: 'active',
+                  createdAt: '',
+                };
+                generateStudentReactionsPDF(studentReactions, cohortMeta);
+              }}
+              className="min-h-[42px] px-4 py-2 bg-teal-700 hover:bg-teal-800 text-white rounded-xl text-xs sm:text-sm font-bold inline-flex items-center space-x-1.5 shadow-xs transition cursor-pointer"
+            >
+              <Download className="w-4 h-4 shrink-0" />
+              <span>Download Student Reactions (PDF)</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const cohortMeta: Cohort = {
+                  id: 'all',
+                  name: 'All School Cohorts',
+                  code: 'SCS-ALL',
+                  programme: 'All Institutional Programmes',
+                  description: 'Student Bootcamp Questionnaire Reactions',
+                  learningLevel: 'All Grades',
+                  startDate: '',
+                  endDate: '',
+                  teacherId: currentTeacherId,
+                  teacherName: currentTeacherName,
+                  status: 'active',
+                  createdAt: '',
+                };
+                exportStudentReactionsToExcel(
+                  studentReactions,
+                  cohortMeta,
+                  `SDLR_Student_Reactions_${nairobiToday}`
+                );
+              }}
+              className="min-h-[42px] px-3.5 py-2 bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center space-x-1.5 transition cursor-pointer"
+            >
+              <FileSpreadsheet className="w-4 h-4 text-emerald-700 shrink-0" />
+              <span>Export Excel (.xlsx)</span>
+            </button>
+          </div>
+        </div>
+
+        {studentReactions.length === 0 ? (
+          <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs sm:text-sm text-slate-600">
+            No student questionnaire reactions have been submitted yet. Learners can complete the Bootcamp Questionnaire from their student portal.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+            {studentReactions.slice(0, 3).map((reaction) => {
+              const ratingLabel =
+                BOOTCAMP_RATING_OPTIONS.find((o) => o.value === reaction.bootcampRating)?.label ||
+                reaction.bootcampRating;
+              return (
+                <div
+                  key={reaction.id}
+                  className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="font-extrabold text-sm text-slate-900 truncate">
+                        {reaction.fullName}
+                      </p>
+                      <p className="text-xs text-slate-500 truncate">
+                        {reaction.grade} &bull; Age {reaction.age} &bull; {reaction.schoolName}
+                      </p>
+                    </div>
+                    <span className="px-2 py-0.5 rounded-md bg-teal-100 text-teal-900 text-xs font-extrabold shrink-0">
+                      {ratingLabel}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-700 line-clamp-2">
+                    <strong>How it was:</strong> {reaction.howBootcampWas}
+                  </p>
+                  <p className="text-xs text-slate-700 line-clamp-2">
+                    <strong>How they felt:</strong> {reaction.howLearnerFelt}
+                  </p>
+                  {reaction.feelingTags?.length > 0 && (
+                    <div className="flex flex-wrap gap-1 pt-0.5">
+                      {reaction.feelingTags.slice(0, 4).map((tag) => (
+                        <span
+                          key={tag}
+                          className="px-2 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-blue-800 text-[11px] font-bold"
+                        >
+                          {tag}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
       {/* Learners by Grade Level: Play Group, Lower Primary, Upper Primary, Junior School, Senior School */}
       <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -2129,7 +2301,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                       ID: {r.learnerId} • Cohort: {r.cohortCode} • Date: {r.date}
                     </p>
                     <p className="text-xs text-emerald-700 font-medium break-words">
-                      Topic: {r.topicTitle || 'General Lesson'}
+                      Topic: {formatRegisterTopicsDisplay(r) !== '—' ? formatRegisterTopicsDisplay(r) : 'General Lesson'}
                     </p>
                   </div>
                   <button
@@ -2179,7 +2351,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                     </span>
                   </div>
                   <p className="text-xs text-slate-600 break-words">
-                    Topic: <strong>{r.topicTitle || 'N/A'}</strong> ({r.date})
+                    Topic: <strong>{formatRegisterTopicsDisplay(r)}</strong> ({r.date})
                   </p>
                   {r.reflectionDifficult && (
                     <p className="text-xs text-slate-500 italic bg-slate-50 p-2 rounded-md break-words">
