@@ -7,10 +7,12 @@ import {
   DailyRegister,
   UnderstandingLevel,
   StudentReaction,
+  WeeklyTimetableEntry,
   BOOTCAMP_RATING_OPTIONS,
   EDUCATION_LEVEL_BANDS,
   classifyEducationLevel,
 } from '../../types';
+import { ComprehensiveReportModal } from './ComprehensiveReportModal';
 import { TeacherTab } from '../common/Sidebar';
 import {
   computeCohortAttendanceStats,
@@ -35,6 +37,7 @@ import { formatRegisterTopicsDisplay } from '../../utils/syllabusCoverageUtils';
 import { generateStudentReactionsPDF } from '../../services/pdfReportGenerator';
 import { exportStudentReactionsToExcel } from '../../services/excelService';
 import { ResponsiveModal } from '../common/ResponsiveUI';
+import { DashboardChartSuite } from './DashboardChartSuite';
 import {
   Users,
   UserCheck,
@@ -70,7 +73,6 @@ import {
   CartesianGrid,
   Tooltip,
   ResponsiveContainer,
-  Cell,
   Legend,
 } from 'recharts';
 
@@ -78,6 +80,7 @@ interface TeacherDashboardProps {
   cohorts: Cohort[];
   cohortLevels?: CohortLevel[];
   cohortClasses?: CohortClass[];
+  weeklyTimetables?: WeeklyTimetableEntry[];
   learners: Learner[];
   registers: DailyRegister[];
   studentReactions?: StudentReaction[];
@@ -92,12 +95,14 @@ interface TeacherDashboardProps {
   onSelectGenderFilter?: (genderFilter: string) => void;
   onOpenCohortRegistry?: (cohortId: string) => void;
   onOpenCohortRegister?: (cohortId: string) => void;
+  onOpenAprilAugustReport?: () => void;
 }
 
 export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   cohorts,
   cohortLevels = [],
   cohortClasses = [],
+  weeklyTimetables = [],
   learners,
   registers,
   studentReactions = [],
@@ -112,6 +117,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   onSelectGenderFilter,
   onOpenCohortRegistry,
   onOpenCohortRegister,
+  onOpenAprilAugustReport,
 }) => {
   // Nairobi local date
   const nairobiToday = new Intl.DateTimeFormat('en-CA', {
@@ -121,11 +127,6 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     day: '2-digit',
   }).format(new Date());
 
-  const todayRegisters = useMemo(
-    () => registers.filter((r) => r.date === nairobiToday),
-    [registers, nairobiToday]
-  );
-
   const orderedCohorts = useMemo(() => sortCohortsChronologically(cohorts), [cohorts]);
 
   const defaultCurrentCohort = useMemo(() => {
@@ -133,45 +134,32 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     const activePool = orderedCohorts.filter((c) => c.status === 'active');
     const pool = activePool.length > 0 ? activePool : orderedCohorts;
 
-    const inDateWindow = (c: Cohort) =>
-      Boolean(c.startDate && c.endDate && c.startDate <= nairobiToday && c.endDate >= nairobiToday);
-    const hasTodayEntries = (c: Cohort) =>
-      todayRegisters.some((r) => doesRegisterBelongToCohort(r, c));
+    const hasEntries = (c: Cohort) =>
+      registers.some((r) => doesRegisterBelongToCohort(r, c));
 
-    // 1. Active cohort running today with today's check-ins
-    const activeTodayWithEntries = [...pool]
-      .reverse()
-      .find((c) => inDateWindow(c) && hasTodayEntries(c));
-    if (activeTodayWithEntries) return activeTodayWithEntries;
+    const latestWithEntries = [...pool].reverse().find((c) => hasEntries(c));
+    if (latestWithEntries) return latestWithEntries;
 
-    // 2. Cohort with today's check-ins
-    const anyWithTodayEntries = [...pool].reverse().find((c) => hasTodayEntries(c));
-    if (anyWithTodayEntries) return anyWithTodayEntries;
-
-    // 3. Active cohort whose date range spans today
-    const activeInWindow = [...pool].reverse().find((c) => inDateWindow(c));
-    if (activeInWindow) return activeInWindow;
-
-    // 4. Latest active (or overall latest) cohort chronologically (e.g. Nov/Dec Bootcamp)
     return pool[pool.length - 1];
-  }, [orderedCohorts, todayRegisters, nairobiToday]);
+  }, [orderedCohorts, registers]);
 
-  const [selectedTodayCohortId, setSelectedTodayCohortId] = useState<string>('');
+  const [selectedOverviewCohortId, setSelectedOverviewCohortId] = useState<string>('');
+  const [showComprehensiveReportModal, setShowComprehensiveReportModal] = useState<boolean>(false);
 
   useEffect(() => {
     if (orderedCohorts.length === 0) {
-      setSelectedTodayCohortId('');
+      setSelectedOverviewCohortId('');
       return;
     }
-    setSelectedTodayCohortId((prev) => {
+    setSelectedOverviewCohortId((prev) => {
       if (prev && orderedCohorts.some((c) => c.id === prev)) return prev;
       return defaultCurrentCohort?.id || orderedCohorts[orderedCohorts.length - 1].id;
     });
   }, [orderedCohorts, defaultCurrentCohort]);
 
-  const currentTodayCohort = useMemo(
-    () => orderedCohorts.find((c) => c.id === selectedTodayCohortId) || defaultCurrentCohort || null,
-    [orderedCohorts, selectedTodayCohortId, defaultCurrentCohort]
+  const currentOverviewCohort = useMemo(
+    () => orderedCohorts.find((c) => c.id === selectedOverviewCohortId) || defaultCurrentCohort || null,
+    [orderedCohorts, selectedOverviewCohortId, defaultCurrentCohort]
   );
 
   // Key stats
@@ -197,33 +185,33 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
   const currentCohortLearners = useMemo(
     () =>
-      currentTodayCohort
-        ? learners.filter((l) => isLearnerInCohort(l, currentTodayCohort))
+      currentOverviewCohort
+        ? learners.filter((l) => isLearnerInCohort(l, currentOverviewCohort))
         : learners,
-    [currentTodayCohort, learners]
+    [currentOverviewCohort, learners]
   );
   const currentCohortTotalLearners = currentCohortLearners.length;
 
-  const todayCohortRegisters = useMemo(
+  const currentCohortRegisters = useMemo(
     () =>
-      currentTodayCohort
-        ? todayRegisters.filter((r) => doesRegisterBelongToCohort(r, currentTodayCohort))
-        : todayRegisters,
-    [currentTodayCohort, todayRegisters]
+      currentOverviewCohort
+        ? registers.filter((r) => doesRegisterBelongToCohort(r, currentOverviewCohort))
+        : registers,
+    [currentOverviewCohort, registers]
   );
 
-  const presentCount = todayCohortRegisters.filter((r) => r.status === 'present').length;
-  const lateCount = todayCohortRegisters.filter((r) => r.status === 'late').length;
-  const absentCount = todayCohortRegisters.filter((r) => r.status === 'absent').length;
-  const excusedCount = todayCohortRegisters.filter((r) => r.status === 'excused').length;
+  const presentCount = currentCohortRegisters.filter((r) => r.status === 'present').length;
+  const lateCount = currentCohortRegisters.filter((r) => r.status === 'late').length;
+  const absentCount = currentCohortRegisters.filter((r) => r.status === 'absent').length;
+  const excusedCount = currentCohortRegisters.filter((r) => r.status === 'excused').length;
 
   const uniquePresentOrLateLearners = new Set(
-    todayCohortRegisters
+    currentCohortRegisters
       .filter((r) => r.status === 'present' || r.status === 'late')
       .map((r) => r.learnerDocId || r.learnerId)
   ).size;
 
-  const todayAttendancePct =
+  const cohortAttendancePct =
     currentCohortTotalLearners > 0
       ? Math.round((uniquePresentOrLateLearners / currentCohortTotalLearners) * 100)
       : 0;
@@ -233,28 +221,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     (r) => r.understandingLevel === 'needs_support'
   );
 
-  // Chart data: Attendance Today (for Current Cohort)
-  const attendanceChartData = [
-    { name: 'Present', count: presentCount, color: '#10b981' },
-    { name: 'Late', count: lateCount, color: '#f59e0b' },
-    { name: 'Absent', count: absentCount, color: '#ef4444' },
-    { name: 'Excused', count: excusedCount, color: '#6366f1' },
-  ];
-
-  // Chart data: Understanding Levels across all recent registers
-  const understandingCounts = {
-    excellent: registers.filter((r) => r.understandingLevel === 'excellent').length,
-    good: registers.filter((r) => r.understandingLevel === 'good').length,
-    fair: registers.filter((r) => r.understandingLevel === 'fair').length,
-    needs_support: registers.filter((r) => r.understandingLevel === 'needs_support').length,
-  };
-
-  const understandingChartData = [
-    { name: 'Excellent', count: understandingCounts.excellent, color: '#0f766e' },
-    { name: 'Good', count: understandingCounts.good, color: '#2563eb' },
-    { name: 'Fair', count: understandingCounts.fair, color: '#f59e0b' },
-    { name: 'Needs Support', count: understandingCounts.needs_support, color: '#e11d48' },
-  ];
+  const [chartCohortFilter, setChartCohortFilter] = useState<string>('all');
 
   // Learner counts by Grade Tier (Play Group, Lower Primary, Upper Primary, Junior School, Senior School)
   const levelCounts: Record<string, number> = {
@@ -631,29 +598,30 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
   }, [learners, cohortClasses, cohorts, registers, topUnderstandingFilter]);
 
   return (
-    <div className="space-y-5 sm:space-y-6">
+    <div className="space-y-4">
       {/* Top Welcome & Quick Actions */}
-      <div className="bg-white rounded-2xl p-4 sm:p-6 border border-slate-200 shadow-xs flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+      <div className="bg-white rounded-xl p-4 sm:px-5 sm:py-4 border border-slate-200 space-y-3">
         <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="px-2.5 py-0.5 text-xs font-bold rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
-              Teacher & Administrator Overview
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-semibold">
+            <span className="text-emerald-800 uppercase tracking-wider">
+              Teacher &amp; Administrator Overview
             </span>
-            <span className="text-sm text-slate-500 font-medium">Sangurur Comprehensive School</span>
+            <span className="text-slate-300" aria-hidden="true">·</span>
+            <span className="text-slate-500">Sangurur Comprehensive School</span>
           </div>
-          <h1 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight mt-1">
-            Academic & Register Operations
+          <h1 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight mt-0.5">
+            Academic &amp; Register Operations
           </h1>
-          <p className="text-sm text-slate-500">
-            Current Local Date: <strong className="text-slate-800 tabular-nums-sdlr">{nairobiToday}</strong> (Africa/Nairobi EAT)
+          <p className="text-sm text-slate-500 mt-0.5">
+            Previous session registers, cohort progress, and student reactions (Africa/Nairobi EAT)
           </p>
         </div>
 
         {/* Quick action buttons */}
-        <div className="grid grid-cols-1 xs:grid-cols-2 sm:flex sm:flex-wrap items-stretch sm:items-center gap-2.5 shrink-0">
+        <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center gap-2">
           <button
             onClick={() => onNavigate('cohorts')}
-            className="min-h-[44px] px-3.5 py-2 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-sm font-bold transition inline-flex items-center justify-center space-x-1.5 shadow-xs cursor-pointer"
+            className="min-h-[38px] px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-xs sm:text-sm font-semibold transition inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <PlusCircle className="w-4 h-4 shrink-0" />
             <span>New Cohort</span>
@@ -661,7 +629,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
           <button
             onClick={() => onNavigate('learners')}
-            className="min-h-[44px] px-3.5 py-2 bg-blue-700 hover:bg-blue-800 text-white rounded-xl text-sm font-bold transition inline-flex items-center justify-center space-x-1.5 shadow-xs cursor-pointer"
+            className="min-h-[38px] px-3 py-1.5 bg-blue-700 hover:bg-blue-800 text-white rounded-lg text-xs sm:text-sm font-semibold transition inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Users className="w-4 h-4 shrink-0" />
             <span>Register Learners</span>
@@ -669,18 +637,40 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
           <button
             onClick={() => onNavigate('attendance')}
-            className="min-h-[44px] px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-sm font-bold transition inline-flex items-center justify-center space-x-1.5 shadow-xs cursor-pointer"
+            className="min-h-[38px] px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs sm:text-sm font-semibold transition inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <ClipboardList className="w-4 h-4 shrink-0" />
             <span>Attendance Register</span>
           </button>
 
           <button
+            type="button"
+            onClick={() => setShowComprehensiveReportModal(true)}
+            className="min-h-[38px] px-3.5 py-1.5 bg-teal-700 hover:bg-teal-800 text-white rounded-lg text-xs sm:text-sm font-semibold transition inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <FileSpreadsheet className="w-4 h-4 text-amber-300 shrink-0" />
+            <span>Generate Comprehensive Report</span>
+          </button>
+
+          <button
             onClick={() => onNavigate('reports')}
-            className="min-h-[44px] px-3.5 py-2 bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 rounded-xl text-sm font-bold transition inline-flex items-center justify-center space-x-1.5 shadow-xs cursor-pointer"
+            className="min-h-[38px] px-3 py-1.5 bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 rounded-lg text-xs sm:text-sm font-semibold transition inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <FileSpreadsheet className="w-4 h-4 shrink-0" />
             <span>Reports Dossier</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              document
+                .getElementById('dashboard-visual-analytics')
+                ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }}
+            className="min-h-[38px] px-3 py-1.5 bg-white hover:bg-teal-50 border border-teal-300 text-teal-800 rounded-lg text-xs sm:text-sm font-semibold transition inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <BarChart3 className="w-4 h-4 shrink-0" />
+            <span>Chart Reports</span>
           </button>
 
           <button
@@ -702,19 +692,19 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               };
               generateStudentReactionsPDF(studentReactions, cohortMeta);
             }}
-            className="min-h-[44px] px-3.5 py-2 bg-teal-700 hover:bg-teal-800 text-white rounded-xl text-sm font-bold transition inline-flex items-center justify-center space-x-1.5 shadow-xs cursor-pointer"
+            className="min-h-[38px] px-3 py-1.5 bg-white hover:bg-emerald-50 border border-emerald-300 text-emerald-900 rounded-lg text-xs sm:text-sm font-semibold transition inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-4 h-4 shrink-0" />
-            <span>Download Student Reactions ({studentReactions.length})</span>
+            <span>Student Reactions ({studentReactions.length})</span>
           </button>
         </div>
       </div>
 
       {/* Primary KPI Cards */}
-      <div className="grid grid-cols-1 xs:grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 items-start gap-3">
+      <div className="grid grid-cols-1 xs:grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 items-stretch gap-3">
         <div
           onClick={() => onNavigate('cohorts')}
-          className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-xs hover:border-emerald-300 transition cursor-pointer min-w-0 space-y-1"
+          className="bg-white p-3.5 rounded-xl border border-slate-200 hover:border-emerald-400 transition cursor-pointer min-w-0 h-full flex flex-col justify-between gap-2"
         >
           <div className="flex items-center justify-between text-slate-600 gap-1">
             <span className="text-xs font-bold uppercase tracking-wider truncate">Total Cohorts</span>
@@ -723,88 +713,40 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           <p className="text-2xl font-black text-slate-900 tabular-nums-sdlr leading-tight">{totalCohorts}</p>
           <p className="text-xs text-emerald-800 font-semibold truncate">
             {cohortClasses.length > 0 || cohortLevels.length > 0
-              ? `${activeCohorts} Active • ${cohortLevels.length} Lvl • ${cohortClasses.length} Cls`
+              ? `${activeCohorts} Active · ${cohortLevels.length} Lvl · ${cohortClasses.length} Cls`
               : `${activeCohorts} Active Cohorts`}
           </p>
         </div>
 
-        <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-xs hover:border-blue-400 transition min-w-0 space-y-1.5 text-left">
-          <button
-            type="button"
-            onClick={() => setShowTotalLearnersModal(true)}
-            className="w-full text-left cursor-pointer group space-y-1"
-          >
-            <div className="flex items-center justify-between text-slate-600 gap-1">
-              <span className="text-xs font-bold uppercase tracking-wider truncate group-hover:text-blue-700 transition">
-                Total Learners
-              </span>
-              <GraduationCap className="w-4 h-4 text-blue-600 shrink-0" />
-            </div>
-            <div className="flex items-baseline justify-between gap-2">
-              <p className="text-2xl font-black text-slate-900 tabular-nums-sdlr leading-tight">{totalLearners}</p>
-              <span className="text-xs font-bold text-blue-700 inline-flex items-center gap-0.5 shrink-0">
-                <span>Breakdown</span>
-                <ArrowUpRight className="w-3.5 h-3.5" />
-              </span>
-            </div>
-          </button>
-
-          <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold tabular-nums-sdlr">
-            <span className="px-2 py-0.5 rounded-md bg-sky-50 border border-sky-200 text-sky-900">
-              Male: {genderStats.male}
+        <button
+          type="button"
+          onClick={() => setShowTotalLearnersModal(true)}
+          className="bg-white p-3.5 rounded-xl border border-slate-200 hover:border-blue-400 transition cursor-pointer min-w-0 h-full flex flex-col justify-between gap-2 text-left group"
+        >
+          <div className="flex items-center justify-between text-slate-600 gap-1">
+            <span className="text-xs font-bold uppercase tracking-wider truncate group-hover:text-blue-700 transition">
+              Total Learners
             </span>
-            <span className="px-2 py-0.5 rounded-md bg-pink-50 border border-pink-200 text-pink-900">
-              Female: {genderStats.female}
+            <GraduationCap className="w-4 h-4 text-blue-600 shrink-0" />
+          </div>
+          <div className="flex items-baseline justify-between gap-2">
+            <p className="text-2xl font-black text-slate-900 tabular-nums-sdlr leading-tight">{totalLearners}</p>
+            <span className="text-xs font-semibold text-blue-700 inline-flex items-center gap-0.5 shrink-0">
+              <span>Details</span>
+              <ArrowUpRight className="w-3.5 h-3.5" />
             </span>
           </div>
-
-          {cohortSummaries.length > 0 && (
-            <div className="pt-1.5 border-t border-slate-100 flex flex-wrap gap-1">
-              {cohortSummaries.slice(0, 3).map((s) => {
-                const shortName = (s.cohort.name || s.cohort.code)
-                  .replace(/\s*bootcamp$/i, '')
-                  .trim();
-                return (
-                  <button
-                    key={s.cohort.id}
-                    type="button"
-                    onClick={() => {
-                      if (onOpenCohortRegistry) onOpenCohortRegistry(s.cohort.id);
-                      else onNavigate('learners');
-                    }}
-                    title={`${s.cohort.name}: ${s.enrolledCount} learners`}
-                    className="px-2 py-0.5 rounded-md bg-blue-50 hover:bg-blue-100 text-blue-900 text-xs font-semibold inline-flex items-center gap-1 max-w-full transition cursor-pointer"
-                  >
-                    <span className="truncate max-w-[96px]">{shortName}</span>
-                    <span className="font-black text-blue-800 tabular-nums-sdlr">{s.enrolledCount}</span>
-                  </button>
-                );
-              })}
-              {unassignedLearnersCount > 0 && (
-                <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-xs font-semibold inline-flex items-center gap-1 tabular-nums-sdlr">
-                  <span>Unassigned</span>
-                  <span className="font-black">{unassignedLearnersCount}</span>
-                </span>
-              )}
-              {cohortSummaries.length > 3 && (
-                <button
-                  type="button"
-                  onClick={() => setShowTotalLearnersModal(true)}
-                  className="px-2 py-0.5 rounded-md bg-slate-100 hover:bg-slate-200 text-blue-700 text-xs font-bold cursor-pointer"
-                >
-                  +{cohortSummaries.length - 3} more
-                </button>
-              )}
-            </div>
-          )}
-        </div>
+          <p className="text-xs font-semibold text-slate-600 truncate tabular-nums-sdlr">
+            {genderStats.male} Male · {genderStats.female} Female
+          </p>
+        </button>
 
         <div
           onClick={() => {
             if (onSelectSchoolFilter) onSelectSchoolFilter('all');
             else onNavigate('learners');
           }}
-          className="bg-white p-3.5 rounded-2xl border border-teal-200 shadow-xs hover:border-teal-400 transition cursor-pointer min-w-0 space-y-1"
+          className="bg-white p-3.5 rounded-xl border border-teal-200 hover:border-teal-400 transition cursor-pointer min-w-0 h-full flex flex-col justify-between gap-2"
         >
           <div className="flex items-center justify-between text-teal-800 gap-1">
             <span className="text-xs font-bold uppercase tracking-wider truncate">Schools</span>
@@ -818,21 +760,21 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
         <div
           onClick={() => {
-            if (currentTodayCohort && onOpenCohortRegister) {
-              onOpenCohortRegister(currentTodayCohort.id);
+            if (currentOverviewCohort && onOpenCohortRegister) {
+              onOpenCohortRegister(currentOverviewCohort.id);
             } else {
               onNavigate('attendance');
             }
           }}
-          className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-xs hover:border-emerald-300 transition cursor-pointer min-w-0 space-y-1"
+          className="bg-white p-3.5 rounded-xl border border-slate-200 hover:border-emerald-400 transition cursor-pointer min-w-0 h-full flex flex-col justify-between gap-2"
           title={
-            currentTodayCohort
-              ? `Present/Late today in ${currentTodayCohort.name} (${currentCohortTotalLearners} enrolled)`
-              : "Today's attendance"
+            currentOverviewCohort
+              ? `Learners attended in ${currentOverviewCohort.name} (${currentCohortTotalLearners} enrolled)`
+              : 'Recorded cohort attendance'
           }
         >
           <div className="flex items-center justify-between text-slate-600 gap-1">
-            <span className="text-xs font-bold uppercase tracking-wider truncate">Today's Attendance</span>
+            <span className="text-xs font-bold uppercase tracking-wider truncate">Cohort Attendance</span>
             <UserCheck className="w-4 h-4 text-emerald-600 shrink-0" />
           </div>
           <div className="flex items-baseline space-x-1.5 tabular-nums-sdlr">
@@ -840,29 +782,29 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
             <span className="text-sm font-semibold text-slate-600">/ {currentCohortTotalLearners}</span>
           </div>
           <p className="text-xs text-emerald-800 font-semibold truncate">
-            {currentTodayCohort
-              ? `${currentTodayCohort.code} • ${todayAttendancePct}% present`
-              : 'Unique checked in'}
+            {currentOverviewCohort
+              ? `${currentOverviewCohort.code} · ${cohortAttendancePct}% attended`
+              : 'Unique attended'}
           </p>
         </div>
 
         <div
           onClick={() => onNavigate('understanding')}
-          className="bg-white p-3.5 rounded-2xl border border-rose-200 shadow-xs hover:border-rose-400 transition cursor-pointer ring-1 ring-rose-100 min-w-0 space-y-1"
+          className="bg-white p-3.5 rounded-xl border border-rose-200 hover:border-rose-400 transition cursor-pointer min-w-0 h-full flex flex-col justify-between gap-2"
         >
-          <div className="flex items-center justify-between text-rose-500 gap-1">
+          <div className="flex items-center justify-between text-rose-600 gap-1">
             <span className="text-xs font-bold uppercase tracking-wider truncate">Require Support</span>
             <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
           </div>
           <p className="text-2xl font-black text-rose-700 tabular-nums-sdlr leading-tight">{learnersRequiringSupport.length}</p>
-          <p className="text-xs text-rose-600 font-semibold truncate">Intervention Alert</p>
+          <p className="text-xs text-rose-700 font-semibold truncate">Intervention Alert</p>
         </div>
 
         <div
           onClick={() => onNavigate('attendance')}
-          className="bg-white p-3.5 rounded-2xl border border-amber-200 shadow-xs hover:border-amber-400 transition cursor-pointer min-w-0 space-y-1"
+          className="bg-white p-3.5 rounded-xl border border-amber-200 hover:border-amber-400 transition cursor-pointer min-w-0 h-full flex flex-col justify-between gap-2"
         >
-          <div className="flex items-center justify-between text-amber-600 gap-1">
+          <div className="flex items-center justify-between text-amber-700 gap-1">
             <span className="text-xs font-bold uppercase tracking-wider truncate">Pending Reviews</span>
             <ClipboardList className="w-4 h-4 text-amber-600 shrink-0" />
           </div>
@@ -871,31 +813,82 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         </div>
       </div>
 
-      {/* Explicit Daily Attendance Status Strip: Current Cohort Present / Late / Absent / Excused */}
-      <div className="space-y-2">
-        {currentTodayCohort && (() => {
-          const cohortWin = getCohortTrainingWindow(currentTodayCohort, nairobiToday);
-          return (
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-1">
-            <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-slate-600">
-              <span className="uppercase tracking-wider">Today's Register ({nairobiToday}):</span>
-              <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-900 font-extrabold">
-                Current Cohort: {currentTodayCohort.name} ({currentCohortTotalLearners} enrolled)
+      {/* Cohort Enrollment Quick-Jump Strip */}
+      {cohortSummaries.length > 0 && (
+        <div className="bg-white rounded-xl border border-slate-200 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+            <span className="text-xs font-bold uppercase tracking-wider text-slate-500 mr-1">
+              Cohort Enrollment:
+            </span>
+            {cohortSummaries.map((s) => {
+              const shortName = (s.cohort.name || s.cohort.code)
+                .replace(/\s*bootcamp$/i, '')
+                .trim();
+              return (
+                <button
+                  key={s.cohort.id}
+                  type="button"
+                  onClick={() => {
+                    if (onOpenCohortRegistry) onOpenCohortRegistry(s.cohort.id);
+                    else onNavigate('learners');
+                  }}
+                  title={`${s.cohort.name}: ${s.enrolledCount} learners`}
+                  className="px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 text-slate-800 hover:text-blue-900 text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <span className="max-w-[160px] truncate">{shortName}</span>
+                  <span className="font-black text-blue-700 tabular-nums-sdlr">{s.enrolledCount}</span>
+                </button>
+              );
+            })}
+            {unassignedLearnersCount > 0 && (
+              <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 tabular-nums-sdlr whitespace-nowrap">
+                <span>Unassigned</span>
+                <span className="font-black">{unassignedLearnersCount}</span>
               </span>
-              {cohortWin.hasEnded && (
-                <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 font-bold">
-                  Training Ended {cohortWin.endDate} — No Today Register
-                </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowTotalLearnersModal(true)}
+            className="text-xs font-bold text-blue-700 hover:text-blue-900 inline-flex items-center gap-0.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <span>Full Breakdown</span>
+            <ArrowUpRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Recorded Register Status Strip: Selected Cohort Present / Late / Absent / Excused */}
+      <div className="bg-white rounded-xl border border-slate-200 p-3.5 space-y-2.5">
+        {currentOverviewCohort && (() => {
+          const cohortWin = getCohortTrainingWindow(currentOverviewCohort, nairobiToday);
+          return (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+              <span className="font-bold uppercase tracking-wider text-slate-700">
+                Recorded Register Summary ({currentCohortRegisters.length} entries)
+              </span>
+              <span className="text-slate-300" aria-hidden="true">·</span>
+              <span className="font-semibold text-emerald-800">
+                {currentOverviewCohort.name} ({currentCohortTotalLearners} enrolled)
+              </span>
+              {cohortWin.startDate && cohortWin.endDate && (
+                <>
+                  <span className="text-slate-300" aria-hidden="true">·</span>
+                  <span className="text-slate-500 font-medium tabular-nums-sdlr">
+                    {cohortWin.startDate} to {cohortWin.endDate}
+                  </span>
+                </>
               )}
             </div>
             {orderedCohorts.length > 1 && (
-              <div className="flex items-center gap-2 self-start sm:self-auto">
-                <label className="text-xs font-bold text-slate-500 whitespace-nowrap">
+              <div className="flex items-center gap-2 self-start sm:self-auto shrink-0">
+                <label className="text-xs font-semibold text-slate-500 whitespace-nowrap">
                   Cohort Scope:
                 </label>
                 <select
-                  value={currentTodayCohort.id}
-                  onChange={(e) => setSelectedTodayCohortId(e.target.value)}
+                  value={currentOverviewCohort.id}
+                  onChange={(e) => setSelectedOverviewCohortId(e.target.value)}
                   className="px-2.5 py-1 bg-white border border-slate-300 rounded-lg text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-emerald-600"
                 >
                   {orderedCohorts.map((c) => (
@@ -910,31 +903,31 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           );
         })()}
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-          <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+          <div className="bg-emerald-50/70 border border-emerald-200 rounded-lg px-3.5 py-2 flex items-center justify-between gap-2">
             <div className="min-w-0">
-              <span className="text-xs font-bold uppercase text-emerald-800 block truncate">Present Today</span>
+              <span className="text-xs font-bold uppercase text-emerald-800 block truncate">Present</span>
               <span className="text-xl font-black text-emerald-950 tabular-nums-sdlr">{presentCount}</span>
             </div>
             <UserCheck className="w-5 h-5 text-emerald-600 shrink-0" />
           </div>
-          <div className="bg-amber-50/70 border border-amber-200 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+          <div className="bg-amber-50/70 border border-amber-200 rounded-lg px-3.5 py-2 flex items-center justify-between gap-2">
             <div className="min-w-0">
-              <span className="text-xs font-bold uppercase text-amber-800 block truncate">Late Today</span>
+              <span className="text-xs font-bold uppercase text-amber-800 block truncate">Late</span>
               <span className="text-xl font-black text-amber-950 tabular-nums-sdlr">{lateCount}</span>
             </div>
             <Clock className="w-5 h-5 text-amber-600 shrink-0" />
           </div>
-          <div className="bg-rose-50/70 border border-rose-200 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+          <div className="bg-rose-50/70 border border-rose-200 rounded-lg px-3.5 py-2 flex items-center justify-between gap-2">
             <div className="min-w-0">
-              <span className="text-xs font-bold uppercase text-rose-800 block truncate">Absent Today</span>
+              <span className="text-xs font-bold uppercase text-rose-800 block truncate">Absent</span>
               <span className="text-xl font-black text-rose-950 tabular-nums-sdlr">{absentCount}</span>
             </div>
             <UserX className="w-5 h-5 text-rose-600 shrink-0" />
           </div>
-          <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+          <div className="bg-indigo-50/70 border border-indigo-200 rounded-lg px-3.5 py-2 flex items-center justify-between gap-2">
             <div className="min-w-0">
-              <span className="text-xs font-bold uppercase text-indigo-800 block truncate">Excused Today</span>
+              <span className="text-xs font-bold uppercase text-indigo-800 block truncate">Excused</span>
               <span className="text-xl font-black text-indigo-950 tabular-nums-sdlr">{excusedCount}</span>
             </div>
             <ShieldAlert className="w-5 h-5 text-indigo-600 shrink-0" />
@@ -943,7 +936,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       </div>
 
       {/* Learner Gender Enrollment Summary: Male vs. Female */}
-      <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs space-y-3">
+      <div className="bg-white rounded-xl p-4 border border-slate-200 space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div className="min-w-0">
             <div className="flex items-center space-x-2">
@@ -1114,6 +1107,16 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                   Compare April vs. August
                 </button>
               )}
+            {onOpenAprilAugustReport && (
+              <button
+                type="button"
+                onClick={onOpenAprilAugustReport}
+                className="min-h-[40px] px-3 py-1.5 bg-teal-700 hover:bg-teal-800 text-white rounded-xl text-xs font-bold inline-flex items-center space-x-1.5 whitespace-nowrap shrink-0 transition cursor-pointer"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" />
+                <span>April–August Visual Report</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onNavigate('cohorts')}
@@ -1975,98 +1978,18 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         )}
       </div>
 
-      {/* Analytics Charts Grid */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-5">
-        {/* Chart 1: Today's Attendance Breakdown */}
-        <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs space-y-2 min-w-0">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="min-w-0">
-              <h3 className="font-extrabold text-base text-slate-900">
-                Today's Attendance Status Breakdown
-              </h3>
-              <p className="text-sm text-slate-500">
-                {currentTodayCohort
-                  ? `${currentTodayCohort.name} (${currentTodayCohort.code}) • ${nairobiToday}`
-                  : `Live attendance for ${nairobiToday}`}
-              </p>
-            </div>
-            <span className="text-sm font-bold text-slate-600 tabular-nums-sdlr shrink-0">Total: {todayCohortRegisters.length}</span>
-          </div>
-
-          <div className="h-44 sm:h-48 w-full pt-1 min-w-0">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={attendanceChartData} margin={{ top: 8, right: 8, left: -12, bottom: 4 }}>
-                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
-                <XAxis
-                  dataKey="name"
-                  tick={{ fontSize: 10 }}
-                  interval={0}
-                  tickFormatter={(val) =>
-                    String(val).length > 11 ? `${String(val).slice(0, 10)}…` : String(val)
-                  }
-                />
-                <YAxis allowDecimals={false} tick={{ fontSize: 11 }} width={36} />
-                <Tooltip
-                  formatter={(val: any) => [`${val} Learners`, 'Count']}
-                  contentStyle={{ borderRadius: '0.75rem', fontSize: '13px' }}
-                />
-                <Bar dataKey="count" radius={[6, 6, 0, 0]}>
-                  {attendanceChartData.map((entry, index) => (
-                    <Cell key={`cell-${index}`} fill={entry.color} />
-                  ))}
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-
-        {/* Chart 2: Cumulative Understanding Distribution */}
-        <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs space-y-2 min-w-0">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="min-w-0">
-              <h3 className="font-extrabold text-base text-slate-900">
-                Learner Understanding Distribution
-              </h3>
-              <p className="text-sm text-slate-500">
-                Self-reported ratings on covered curriculum topics
-              </p>
-            </div>
-            <button
-              onClick={() => onNavigate('understanding')}
-              className="min-h-[40px] text-sm font-bold text-emerald-700 hover:text-emerald-800 inline-flex items-center space-x-1 shrink-0 cursor-pointer"
-            >
-              <span>Full Analytics</span>
-              <ArrowUpRight className="w-4 h-4" />
-            </button>
-          </div>
-
-          <div className="h-44 sm:h-48 w-full pt-1 min-w-0">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={understandingChartData} margin={{ top: 8, right: 8, left: -12, bottom: 4 }}>
-                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
-                <XAxis
-                  dataKey="name"
-                  tick={{ fontSize: 10 }}
-                  interval={0}
-                  tickFormatter={(val) =>
-                    String(val).length > 11 ? `${String(val).slice(0, 10)}…` : String(val)
-                  }
-                />
-                <YAxis allowDecimals={false} tick={{ fontSize: 11 }} width={36} />
-                <Tooltip
-                  formatter={(val: any) => [`${val} Responses`, 'Total']}
-                  contentStyle={{ borderRadius: '0.75rem', fontSize: '13px' }}
-                />
-                <Bar dataKey="count" radius={[6, 6, 0, 0]}>
-                  {understandingChartData.map((entry, index) => (
-                    <Cell key={`cell-${index}`} fill={entry.color} />
-                  ))}
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-      </div>
+      {/* Interactive Visual Analytics & Downloadable Chart Reports */}
+      <DashboardChartSuite
+        id="dashboard-visual-analytics"
+        cohorts={cohorts}
+        learners={learners}
+        registers={registers}
+        studentReactions={studentReactions}
+        selectedCohortId={chartCohortFilter}
+        onSelectCohortId={setChartCohortFilter}
+        onNavigate={onNavigate}
+        nairobiToday={nairobiToday}
+      />
 
       {/* Top Performing Students by Level of Understanding */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
@@ -2645,6 +2568,20 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           </div>
         </div>
       </ResponsiveModal>
+
+      <ComprehensiveReportModal
+        open={showComprehensiveReportModal}
+        onClose={() => setShowComprehensiveReportModal(false)}
+        cohorts={cohorts}
+        cohortLevels={cohortLevels}
+        cohortClasses={cohortClasses}
+        weeklyTimetables={weeklyTimetables}
+        learners={learners}
+        registers={registers}
+        studentReactions={studentReactions}
+        defaultScope="all"
+        onOpenAprilAugustView={onOpenAprilAugustReport}
+      />
     </div>
   );
 };

@@ -263,10 +263,14 @@ interface ServerDbAdapter {
   setDoc: (colName: string, docId: string, data: Record<string, any>) => Promise<void>;
   updateDoc: (colName: string, docId: string, data: Record<string, any>) => Promise<void>;
   deleteDoc: (colName: string, docId: string) => Promise<void>;
-  getCollectionDocs: (colName: string) => Promise<Array<{ id: string; data: () => Record<string, any> }>>;
+  getCollectionDocs: (
+    colName: string,
+    maxDocs?: number
+  ) => Promise<Array<{ id: string; data: () => Record<string, any> }>>;
   queryWhere: (
     colName: string,
-    filters: Array<[string, '==' | 'array-contains', any]>
+    filters: Array<[string, '==' | 'array-contains', any]>,
+    maxDocs?: number
   ) => Promise<Array<{ id: string; data: () => Record<string, any> }>>;
   runTransaction: <T>(
     fn: (tx: {
@@ -529,16 +533,16 @@ function getServerDbAdapter(): {
     async deleteDoc(colName, docId) {
       await adminDb.collection(colName).doc(docId).delete();
     },
-    async getCollectionDocs(colName) {
-      const snap = await adminDb.collection(colName).get();
+    async getCollectionDocs(colName, maxDocs = 2500) {
+      const snap = await adminDb.collection(colName).limit(maxDocs).get();
       return snap.docs.map((d) => ({ id: d.id, data: () => d.data() }));
     },
-    async queryWhere(colName, filters) {
+    async queryWhere(colName, filters, maxDocs = 2500) {
       let q: FirebaseFirestore.Query = adminDb.collection(colName);
       for (const [field, op, val] of filters) {
         q = q.where(field, op, val);
       }
-      const snap = await q.get();
+      const snap = await q.limit(maxDocs).get();
       return snap.docs.map((d) => ({ id: d.id, data: () => d.data() }));
     },
     async runTransaction(fn) {
@@ -612,10 +616,107 @@ function formatServerFirestoreError(
     };
   }
 
+  if (isQuotaExceededError(err)) {
+    return {
+      status: 429,
+      code: 'FIRESTORE_QUOTA_EXCEEDED',
+      message:
+        'The Firestore database has reached its free daily read limit (50,000 read units/day). Quotas reset automatically tomorrow at midnight Pacific Time, or you can upgrade the database plan in the Firebase Console.',
+    };
+  }
+
   return {
     status: 500,
     message: msg || fallbackMsg,
   };
+}
+
+function isQuotaExceededError(err: unknown): boolean {
+  const anyErr = err as { code?: unknown; message?: unknown } | null;
+  const msg = String(anyErr?.message || err || '');
+  const code = String(anyErr?.code || '');
+  return (
+    code === '8' ||
+    code === 'resource-exhausted' ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('Quota limit exceeded') ||
+    msg.includes('Quota exceeded')
+  );
+}
+
+function logServerRouteError(context: string, err: unknown): void {
+  if (isQuotaExceededError(err)) {
+    console.warn(`${context}: Firestore free daily quota exhausted (returning HTTP 429).`);
+    return;
+  }
+  console.error(`${context}:`, err);
+}
+
+const SERVER_REF_CACHE_TTL_MS = 60 * 1000;
+const SERVER_AUTH_CACHE_TTL_MS = 60 * 1000;
+const serverCollectionCache = new Map<
+  string,
+  { docs: Array<{ id: string; data: () => Record<string, any> }>; fetchedAt: number }
+>();
+const teacherAuthDocCache = new Map<
+  string,
+  { exists: boolean; data: Record<string, any> | null; fetchedAt: number }
+>();
+const teacherCredDocCache = new Map<
+  string,
+  { exists: boolean; data: Record<string, any> | null; fetchedAt: number }
+>();
+const revokedSessionCache = new Map<string, { revoked: boolean; checkedAt: number }>();
+let cachedSchoolSettingsDoc: { data: Record<string, any>; fetchedAt: number } | null = null;
+
+async function getCachedTeacherDoc(
+  db: ServerDbAdapter,
+  uid: string
+): Promise<{ exists: boolean; data: Record<string, any> | null }> {
+  const cached = teacherAuthDocCache.get(uid);
+  if (cached && Date.now() - cached.fetchedAt < SERVER_AUTH_CACHE_TTL_MS) {
+    return { exists: cached.exists, data: cached.data };
+  }
+  const snap = await db.getDoc('teachers', uid);
+  const entry = {
+    exists: snap.exists,
+    data: snap.exists ? snap.data() || {} : null,
+    fetchedAt: Date.now(),
+  };
+  teacherAuthDocCache.set(uid, entry);
+  return { exists: entry.exists, data: entry.data };
+}
+
+async function getCachedTeacherCredDoc(
+  db: ServerDbAdapter,
+  credDocId: string
+): Promise<{ exists: boolean; data: Record<string, any> | null }> {
+  const cached = teacherCredDocCache.get(credDocId);
+  if (cached && Date.now() - cached.fetchedAt < SERVER_AUTH_CACHE_TTL_MS) {
+    return { exists: cached.exists, data: cached.data };
+  }
+  const snap = await db.getDoc('teacherCredentials', credDocId);
+  const entry = {
+    exists: snap.exists,
+    data: snap.exists ? snap.data() || {} : null,
+    fetchedAt: Date.now(),
+  };
+  teacherCredDocCache.set(credDocId, entry);
+  return { exists: entry.exists, data: entry.data };
+}
+
+async function getCachedCollectionDocs(
+  db: ServerDbAdapter,
+  colName: string,
+  maxDocs = 1000
+): Promise<Array<{ id: string; data: () => Record<string, any> }>> {
+  const cached = serverCollectionCache.get(colName);
+  if (cached && Date.now() - cached.fetchedAt < SERVER_REF_CACHE_TTL_MS) {
+    return cached.docs;
+  }
+  const docs = await db.getCollectionDocs(colName, maxDocs);
+  serverCollectionCache.set(colName, { docs, fetchedAt: Date.now() });
+  return docs;
 }
 
 function createSessionToken(
@@ -709,8 +810,13 @@ function verifyTeacherSessionToken(token: string, secret: string): TeacherSessio
 
 async function isSessionTokenRevoked(db: ServerDbAdapter, jti?: string): Promise<boolean> {
   if (!jti) return false;
+  const cached = revokedSessionCache.get(jti);
+  if (cached && (cached.revoked || Date.now() - cached.checkedAt < SERVER_AUTH_CACHE_TTL_MS)) {
+    return cached.revoked;
+  }
   try {
     const snap = await db.getDoc('revokedSessions', jti);
+    revokedSessionCache.set(jti, { revoked: snap.exists, checkedAt: Date.now() });
     return snap.exists;
   } catch {
     return false;
@@ -848,9 +954,9 @@ async function ensureDefaultTeacherAccount(db: ServerDbAdapter | null): Promise<
   defaultTeacherBootstrapPromise = (async () => {
     try {
       const now = new Date().toISOString();
-      const teacherSnap = await db.getDoc('teachers', DEFAULT_TEACHER_UID);
-      if (!teacherSnap.exists) {
-        await db.setDoc('teachers', DEFAULT_TEACHER_UID, {
+      const teacherEntry = await getCachedTeacherDoc(db, DEFAULT_TEACHER_UID);
+      if (!teacherEntry.exists) {
+        const teacherDoc = {
           uid: DEFAULT_TEACHER_UID,
           username: DEFAULT_TEACHER_USERNAME,
           email: 'teacher@sangururschool.edu.ke',
@@ -859,14 +965,20 @@ async function ensureDefaultTeacherAccount(db: ServerDbAdapter | null): Promise<
           active: true,
           createdAt: now,
           updatedAt: now,
+        };
+        await db.setDoc('teachers', DEFAULT_TEACHER_UID, teacherDoc);
+        teacherAuthDocCache.set(DEFAULT_TEACHER_UID, {
+          exists: true,
+          data: teacherDoc,
+          fetchedAt: Date.now(),
         });
       }
 
-      const credSnap = await db.getDoc('teacherCredentials', DEFAULT_TEACHER_UID);
-      if (!credSnap.exists) {
+      const credEntry = await getCachedTeacherCredDoc(db, DEFAULT_TEACHER_UID);
+      if (!credEntry.exists) {
         const salt = generateSalt();
         const passwordHash = hashPassword(initialTeacherPassword, salt);
-        await db.setDoc('teacherCredentials', DEFAULT_TEACHER_UID, {
+        const credDoc = {
           id: DEFAULT_TEACHER_UID,
           username: DEFAULT_TEACHER_USERNAME,
           teacherUid: DEFAULT_TEACHER_UID,
@@ -875,11 +987,17 @@ async function ensureDefaultTeacherAccount(db: ServerDbAdapter | null): Promise<
           active: true,
           createdAt: now,
           updatedAt: now,
+        };
+        await db.setDoc('teacherCredentials', DEFAULT_TEACHER_UID, credDoc);
+        teacherCredDocCache.set(DEFAULT_TEACHER_UID, {
+          exists: true,
+          data: credDoc,
+          fetchedAt: Date.now(),
         });
       }
       defaultTeacherEnsured = true;
     } catch (err) {
-      console.error('Default teacher bootstrap error:', err);
+      logServerRouteError('Default teacher bootstrap notice', err);
       throw err;
     } finally {
       defaultTeacherBootstrapPromise = null;
@@ -895,18 +1013,21 @@ async function allocateDigitalIds(db: ServerDbAdapter | null, count: number): Pr
   }
 
   let bootstrapMax = 0;
-  const learnersDocs = await db.getCollectionDocs('learners');
-  learnersDocs.forEach((d) => {
-    const data = d.data();
-    const idStr = String(data.digitalId || data.learnerId || data.username || '');
-    const match = idStr.match(/^SG-LRN-2026-(\d+)$/i) || idStr.match(/(\d+)$/);
-    if (match) {
-      const num = parseInt(match[1], 10);
-      if (!isNaN(num) && num > bootstrapMax) {
-        bootstrapMax = num;
+  const counterPreSnap = await db.getDoc('counters', 'learner_digital_id_2026').catch(() => null);
+  if (!counterPreSnap?.exists) {
+    const learnersDocs = await db.getCollectionDocs('learners', 2500);
+    learnersDocs.forEach((d) => {
+      const data = d.data();
+      const idStr = String(data.digitalId || data.learnerId || data.username || '');
+      const match = idStr.match(/^SG-LRN-2026-(\d+)$/i) || idStr.match(/(\d+)$/);
+      if (match) {
+        const num = parseInt(match[1], 10);
+        if (!isNaN(num) && num > bootstrapMax) {
+          bootstrapMax = num;
+        }
       }
-    }
-  });
+    });
+  }
 
   const startSeq = await db.runTransaction(async (tx) => {
     const counterDoc = await tx.get('counters', 'learner_digital_id_2026');
@@ -1158,11 +1279,11 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         if (await isSessionTokenRevoked(db, staffPayload.jti)) {
           return res.status(401).json({ error: 'Teacher session has been signed out. Please sign in again.' });
         }
-        const teacherSnap = await db.getDoc('teachers', staffPayload.sub);
+        const teacherSnap = await getCachedTeacherDoc(db, staffPayload.sub);
         if (!teacherSnap.exists) {
           return res.status(401).json({ error: 'Teacher account no longer exists.' });
         }
-        const teacherData = teacherSnap.data() || {};
+        const teacherData = teacherSnap.data || {};
         if (teacherData.active === false) {
           return res.status(403).json({ error: 'Teacher account is inactive.' });
         }
@@ -1177,7 +1298,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
           return res.status(401).json({ error: 'Teacher session has been signed out. Please sign in again.' });
         }
         req.authTeacher = {
-          uid: teacherSnap.id,
+          uid: staffPayload.sub,
           fullName: teacherData.fullName || 'Sangurur Staff Teacher',
           role: teacherData.role || 'teacher',
           email: teacherData.email,
@@ -1190,14 +1311,14 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         return res.status(401).json({ error: 'Staff session expired or invalid. Please sign in again.' });
       }
 
-      const teacherSnap = await db.getDoc('teachers', fbUser.uid);
+      const teacherSnap = await getCachedTeacherDoc(db, fbUser.uid);
       const isBootstrapAdmin = BOOTSTRAP_ADMIN_EMAILS.has(fbUser.email.toLowerCase());
 
       if (!teacherSnap.exists && !isBootstrapAdmin) {
         return res.status(403).json({ error: 'Access denied: staff teacher profile not authorized.' });
       }
 
-      const teacherData = teacherSnap.exists ? teacherSnap.data() || null : null;
+      const teacherData = teacherSnap.exists ? teacherSnap.data : null;
       if (teacherData && teacherData.active === false) {
         return res.status(403).json({ error: 'Teacher account is inactive. Please contact your school administrator.' });
       }
@@ -1251,6 +1372,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
       const teacherPayload = verifyTeacherSessionToken(token, sessionSecret);
       if (teacherPayload) {
         if (teacherPayload.jti) {
+          revokedSessionCache.set(teacherPayload.jti, { revoked: true, checkedAt: Date.now() });
           await db
             .setDoc('revokedSessions', teacherPayload.jti, {
               jti: teacherPayload.jti,
@@ -1261,6 +1383,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
             })
             .catch(() => {});
         } else if (teacherPayload.sub !== DEFAULT_TEACHER_UID) {
+          teacherAuthDocCache.delete(teacherPayload.sub);
           await db.updateDoc('teachers', teacherPayload.sub, { sessionRevokedAt: revokedAt }).catch(() => {});
         }
         return res.json({ success: true });
@@ -1268,6 +1391,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
       const learnerPayload = verifySessionToken(token, sessionSecret);
       if (learnerPayload) {
         if (learnerPayload.jti) {
+          revokedSessionCache.set(learnerPayload.jti, { revoked: true, checkedAt: Date.now() });
           await db
             .setDoc('revokedSessions', learnerPayload.jti, {
               jti: learnerPayload.jti,
@@ -1306,20 +1430,24 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         });
       }
 
-      await ensureDefaultTeacherAccount(db);
-
       const cleanUsername = String(username).trim();
-      const credDocId =
-        cleanUsername.toLowerCase() === DEFAULT_TEACHER_USERNAME.toLowerCase()
-          ? DEFAULT_TEACHER_UID
-          : `teacher_${cleanUsername.toLowerCase().replace(/[^a-z0-9_-]/g, '_')}`;
+      const isDefaultTeacherLogin =
+        cleanUsername.toLowerCase() === DEFAULT_TEACHER_USERNAME.toLowerCase();
 
-      const credSnap = await db.getDoc('teacherCredentials', credDocId);
+      if (isDefaultTeacherLogin) {
+        await ensureDefaultTeacherAccount(db);
+      }
+
+      const credDocId = isDefaultTeacherLogin
+        ? DEFAULT_TEACHER_UID
+        : `teacher_${cleanUsername.toLowerCase().replace(/[^a-z0-9_-]/g, '_')}`;
+
+      const credSnap = await getCachedTeacherCredDoc(db, credDocId);
       if (!credSnap.exists) {
         return res.status(401).json({ error: 'Invalid teacher username or password.' });
       }
 
-      const credData = credSnap.data() || {};
+      const credData = credSnap.data || {};
       if (credData.active === false) {
         return res.status(403).json({ error: 'Teacher account is inactive. Please contact the school administrator.' });
       }
@@ -1342,8 +1470,8 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
       }
 
       const teacherUid = String(credData.teacherUid || DEFAULT_TEACHER_UID);
-      const teacherSnap = await db.getDoc('teachers', teacherUid);
-      const teacherData = teacherSnap.exists ? teacherSnap.data() || null : null;
+      const teacherSnap = await getCachedTeacherDoc(db, teacherUid);
+      const teacherData = teacherSnap.exists ? teacherSnap.data : null;
 
       if (teacherData && teacherData.active === false) {
         return res.status(403).json({ error: 'Teacher profile is inactive. Please contact the school administrator.' });
@@ -1367,6 +1495,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
       };
 
       if (teacherData?.sessionRevokedAt && Number(teacherData.sessionRevokedAt) > Date.now() && teacherUid !== DEFAULT_TEACHER_UID) {
+        teacherAuthDocCache.delete(teacherUid);
         await db.updateDoc('teachers', teacherUid, { sessionRevokedAt: Date.now() - 1 }).catch(() => {});
       }
 
@@ -1409,7 +1538,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         expiresAt,
       });
     } catch (err: any) {
-      console.error('Teacher login error:', err);
+      logServerRouteError('Teacher login error', err);
       const formatted = formatServerFirestoreError(err, db, 'Internal teacher login error');
       return res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
@@ -1454,13 +1583,13 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         fbDisplayName = fbUser.displayName || '';
       }
 
-      const teacherSnap = await db.getDoc('teachers', teacherUid);
+      const teacherSnap = await getCachedTeacherDoc(db, teacherUid);
       const isBootstrapAdmin = BOOTSTRAP_ADMIN_EMAILS.has(fbEmail.toLowerCase());
       if (!teacherSnap.exists && !(authenticatedViaFirebase && isBootstrapAdmin)) {
         return res.status(401).json({ error: 'Teacher account no longer exists.' });
       }
 
-      const teacherData = teacherSnap.exists ? teacherSnap.data() || {} : {};
+      const teacherData = teacherSnap.exists ? teacherSnap.data || {} : {};
       if (teacherData.active === false) {
         return res.status(403).json({ error: 'Teacher account is inactive.' });
       }
@@ -1549,26 +1678,36 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
       const cleanUpper = dashUnified.toUpperCase();
       const cleanLower = dashUnified.toLowerCase();
       const canonicalNormalized = normalizeDigitalIdKey(cleanUsername);
+      const candidateMap = new Map<string, { id: string; data: () => Record<string, any> }>();
 
-      const candidateVariants = Array.from(
-        new Set([cleanUsername, dashUnified, cleanUpper, cleanLower, canonicalNormalized].filter(Boolean))
-      );
-      const queryPromises: Promise<Array<{ id: string; data: () => Record<string, any> }>>[] = [];
-      for (const variant of candidateVariants) {
-        queryPromises.push(db.queryWhere('learners', [['username', '==', variant]]));
-        queryPromises.push(db.queryWhere('learners', [['digitalId', '==', variant]]));
-        queryPromises.push(db.queryWhere('learners', [['learnerId', '==', variant]]));
+      // Fast path: 1 targeted query on normalized username first to minimize Firestore reads
+      if (canonicalNormalized) {
+        const primaryMatches = await db.queryWhere('learners', [['username', '==', canonicalNormalized]], 10);
+        primaryMatches.forEach((docItem) => candidateMap.set(docItem.id, docItem));
       }
 
-      const queryResults = await Promise.all(queryPromises);
-      const candidateMap = new Map<string, { id: string; data: () => Record<string, any> }>();
-      queryResults.forEach((list) => {
-        list.forEach((docItem) => {
-          if (!candidateMap.has(docItem.id)) {
-            candidateMap.set(docItem.id, docItem);
+      if (candidateMap.size === 0) {
+        const candidateVariants = Array.from(
+          new Set([cleanUsername, dashUnified, cleanUpper, cleanLower, canonicalNormalized].filter(Boolean))
+        );
+        const queryPromises: Promise<Array<{ id: string; data: () => Record<string, any> }>>[] = [];
+        for (const variant of candidateVariants) {
+          if (variant !== canonicalNormalized) {
+            queryPromises.push(db.queryWhere('learners', [['username', '==', variant]], 10));
           }
+          queryPromises.push(db.queryWhere('learners', [['digitalId', '==', variant]], 10));
+          queryPromises.push(db.queryWhere('learners', [['learnerId', '==', variant]], 10));
+        }
+
+        const queryResults = await Promise.all(queryPromises);
+        queryResults.forEach((list) => {
+          list.forEach((docItem) => {
+            if (!candidateMap.has(docItem.id)) {
+              candidateMap.set(docItem.id, docItem);
+            }
+          });
         });
-      });
+      }
 
       const rawPassword = String(password);
       const findMatchingActive = (docsList: Array<{ id: string; data: () => Record<string, any> }>) => {
@@ -1584,9 +1723,10 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         Array.from(candidateMap.values())
       );
 
-      // Always run normalized collection scan if exact/variant query had no match or no password-verified active match
-      if (!learnerDoc && canonicalNormalized) {
-        const allLearnerDocs = await db.getCollectionDocs('learners');
+      // Only fall back to bounded collection scan if no candidate record matched the Digital ID at all
+      // (skip scan for wrong passwords on an existing account or canonical SG-LRN-* IDs already queried).
+      if (candidateMap.size === 0 && canonicalNormalized && !/^SG-LRN-\d{4}-\d+$/.test(canonicalNormalized)) {
+        const allLearnerDocs = await db.getCollectionDocs('learners', 2000);
         allLearnerDocs.forEach((docItem) => {
           const d = docItem.data() || {};
           const keys = [d.digitalId, d.learnerId, d.username]
@@ -1676,9 +1816,9 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         expiresAt,
       });
     } catch (err: any) {
-      console.error('Login error:', err);
+      logServerRouteError('Login error', err);
       const formatted = formatServerFirestoreError(err, db, 'Internal login error');
-      return res.status(formatted.status).json({ error: formatted.message });
+      return res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
   });
 
@@ -1775,7 +1915,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         message: 'Password changed successfully. Default password is now invalidated.',
       });
     } catch (err: any) {
-      console.error('Password change error:', err);
+      logServerRouteError('Password change error', err);
       const formatted = formatServerFirestoreError(err, db, 'Error updating password');
       return res.status(formatted.status).json({ error: formatted.message });
     }
@@ -1796,10 +1936,10 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
       );
 
       const [docs, levelDocs, classDocs, memberDocs] = await Promise.all([
-        db.getCollectionDocs('cohorts'),
-        db.getCollectionDocs('cohortLevels'),
-        db.getCollectionDocs('cohortClasses'),
-        db.queryWhere('cohortMembers', [['learnerId', '==', req.authLearner.id]]),
+        getCachedCollectionDocs(db, 'cohorts', 300),
+        getCachedCollectionDocs(db, 'cohortLevels', 600),
+        getCachedCollectionDocs(db, 'cohortClasses', 800),
+        db.queryWhere('cohortMembers', [['learnerId', '==', req.authLearner.id]], 100),
       ]);
 
       memberDocs.forEach((m) => {
@@ -1991,13 +2131,21 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
     };
     try {
       if (!db) return res.json({ success: true, settings: defaultSettings });
+      if (cachedSchoolSettingsDoc && Date.now() - cachedSchoolSettingsDoc.fetchedAt < SERVER_REF_CACHE_TTL_MS) {
+        return res.json({
+          success: true,
+          settings: { ...defaultSettings, ...cachedSchoolSettingsDoc.data },
+        });
+      }
       const snap = await db.getDoc('schoolSettings', 'school_config');
+      const resolved = snap.exists ? { ...defaultSettings, ...snap.data() } : defaultSettings;
+      cachedSchoolSettingsDoc = { data: resolved, fetchedAt: Date.now() };
       return res.json({
         success: true,
-        settings: snap.exists ? { ...defaultSettings, ...snap.data() } : defaultSettings,
+        settings: resolved,
       });
     } catch {
-      return res.json({ success: true, settings: defaultSettings });
+      return res.json({ success: true, settings: cachedSchoolSettingsDoc?.data || defaultSettings });
     }
   });
 
@@ -2264,9 +2412,9 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
       const normalizedCustomId = normalizeDigitalIdLookup(rawCustomId);
 
       const [allCohortDocs, allLearnerDocs, allCohortMemberDocs] = await Promise.all([
-        db.getCollectionDocs('cohorts'),
-        db.getCollectionDocs('learners'),
-        db.getCollectionDocs('cohortMembers'),
+        getCachedCollectionDocs(db, 'cohorts', 300),
+        db.getCollectionDocs('learners', 2500),
+        db.getCollectionDocs('cohortMembers', 3500),
       ]);
 
       const cohortsList: MatchableCohort[] = allCohortDocs.map((c) => ({
@@ -2330,7 +2478,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
       const extraCohortIdsToEnroll = targetCohortIds.filter((cid) => cid !== String(cohortId).trim());
       let allClassesForExtraCohorts: any[] = [];
       if (extraCohortIdsToEnroll.length > 0) {
-        const clsDocs = await db.getCollectionDocs('cohortClasses').catch(() => []);
+        const clsDocs = await getCachedCollectionDocs(db, 'cohortClasses', 800).catch(() => []);
         allClassesForExtraCohorts = clsDocs.map((d) => ({ id: d.id, ...(d.data() || {}) }));
       }
 
@@ -2566,7 +2714,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         },
       });
     } catch (err: any) {
-      console.error('Create learner error:', err);
+      logServerRouteError('Create learner error', err);
       const formatted = formatServerFirestoreError(err, db, 'Error creating learner');
       return res.status(formatted.status).json({ error: formatted.message });
     }
@@ -2620,9 +2768,9 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
       }
 
       const [allCohortDocs, allLearnerDocs, allCohortMemberDocs] = await Promise.all([
-        db.getCollectionDocs('cohorts'),
-        db.getCollectionDocs('learners'),
-        db.getCollectionDocs('cohortMembers'),
+        getCachedCollectionDocs(db, 'cohorts', 300),
+        db.getCollectionDocs('learners', 2500),
+        db.getCollectionDocs('cohortMembers', 3500),
       ]);
 
       const cohortsList: MatchableCohort[] = allCohortDocs.map((c) => ({
@@ -2970,7 +3118,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         errors,
       });
     } catch (err: any) {
-      console.error('Bulk import error:', err);
+      logServerRouteError('Bulk import error', err);
       const formatted = formatServerFirestoreError(err, db, 'Error processing bulk import');
       return res.status(formatted.status).json({ error: formatted.message });
     }
@@ -3274,7 +3422,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         learner: merged,
       });
     } catch (err: any) {
-      console.error('Update learner error:', err);
+      logServerRouteError('Update learner error', err);
       const formatted = formatServerFirestoreError(err, db, 'Error updating student details');
       return res.status(formatted.status).json({ error: formatted.message });
     }
@@ -3335,7 +3483,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         }
       }
 
-      const allClassDocs = await db.getCollectionDocs('cohortClasses').catch(() => []);
+      const allClassDocs = await getCachedCollectionDocs(db, 'cohortClasses', 800).catch(() => []);
       const classesByCohort = new Map<string, any[]>();
       let explicitClassObj: any | null = null;
       for (const clsDoc of allClassDocs) {
@@ -3487,7 +3635,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         updatedLearners,
       });
     } catch (err: any) {
-      console.error('Assign cohorts error:', err);
+      logServerRouteError('Assign cohorts error', err);
       const formatted = formatServerFirestoreError(err, db, 'Error assigning learner(s) to cohorts');
       return res.status(formatted.status).json({ error: formatted.message });
     }
@@ -3567,7 +3715,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         deletedLearnerId: cleanDocId,
       });
     } catch (err: any) {
-      console.error('Delete learner error:', err);
+      logServerRouteError('Delete learner error', err);
       const formatted = formatServerFirestoreError(err, db, 'Error deleting student record');
       return res.status(formatted.status).json({ error: formatted.message });
     }
@@ -3621,8 +3769,13 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
       }
 
       const nairobiToday = getNairobiDateString();
-      const targetDate = requestedDate ? String(requestedDate).trim() : nairobiToday;
+      const targetDate = requestedDate ? String(requestedDate).trim() : '';
 
+      if (!targetDate) {
+        return res.status(400).json({
+          error: `Today's attendance marking is disabled. Please select a previous session date before ${nairobiToday}.`,
+        });
+      }
       if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
         return res.status(400).json({ error: 'Invalid date format. Expected YYYY-MM-DD.' });
       }
@@ -3635,14 +3788,16 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
       ) {
         return res.status(400).json({ error: `Invalid calendar date: ${targetDate}` });
       }
-      if (targetDate > nairobiToday) {
-        return res.status(400).json({ error: `Cannot submit register for a future date (${targetDate}).` });
+      if (targetDate >= nairobiToday) {
+        return res.status(400).json({
+          error: `Today's attendance marking (${nairobiToday}) is disabled. Please select a previous session date before ${nairobiToday}.`,
+        });
       }
       if (targetDate < '2020-01-01') {
         return res.status(400).json({ error: 'Selected date is out of valid range.' });
       }
 
-      const isPreviousDay = targetDate < nairobiToday;
+      const isPreviousDay = true;
 
       const cleanCohortId = String(cohortId).trim();
       const cohortSnap = await db.getDoc('cohorts', cleanCohortId);
@@ -3658,9 +3813,11 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         { ...(cohortData as any), id: cleanCohortId },
         nairobiToday
       );
-      if (cohortWindow.hasEnded && targetDate > cohortWindow.maxAllowedRegisterDate) {
+      if (targetDate > cohortWindow.maxAllowedRegisterDate) {
         return res.status(400).json({
-          error: `Training for ${cohortData.name || 'this cohort'} ended on ${cohortWindow.endDate}. There is no register for today (${nairobiToday}); learners can only mark previous registers (${cohortWindow.startDate || 'start'} to ${cohortWindow.endDate}).`,
+          error: cohortWindow.hasEnded
+            ? `Training for ${cohortData.name || 'this cohort'} ended on ${cohortWindow.endDate}. Learners can only mark previous registers (${cohortWindow.startDate || 'start'} to ${cohortWindow.endDate}).`
+            : `Today's attendance marking (${nairobiToday}) is disabled. Learners can only mark previous registers on or before ${cohortWindow.maxAllowedRegisterDate}.`,
         });
       }
       if (cohortWindow.startDate && targetDate < cohortWindow.startDate) {
@@ -3890,14 +4047,6 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         });
       }
 
-      if (txResult.conflict) {
-        return res.status(409).json({
-          error: 'Your register for today has already been submitted.',
-          alreadySubmitted: true,
-          submission: txResult.conflict,
-        });
-      }
-
       if (isPreviousDay) {
         await writeAuditLog(db, {
           actorId: authLearner.id,
@@ -3917,15 +4066,13 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
       return res.json({
         success: true,
         updated: txResult.updated,
-        message: isPreviousDay
-          ? txResult.updated
-            ? `Previous day (${targetDate}) learning record updated successfully!`
-            : `Previous day (${targetDate}) register submitted successfully!`
-          : 'Daily register submitted successfully!',
+        message: txResult.updated
+          ? `Previous day (${targetDate}) learning record updated successfully!`
+          : `Previous day (${targetDate}) register submitted successfully!`,
         register: txResult.saved,
       });
     } catch (err: any) {
-      console.error('Attendance submit error:', err);
+      logServerRouteError('Attendance submit error', err);
       const formatted = formatServerFirestoreError(err, db, 'Failed to submit daily register');
       return res.status(formatted.status).json({ error: formatted.message });
     }
@@ -3987,8 +4134,10 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
       ) {
         return res.status(400).json({ error: `Invalid calendar date: ${targetDate}` });
       }
-      if (targetDate > nairobiToday || targetDate < '2020-01-01') {
-        return res.status(400).json({ error: `Selected date (${targetDate}) is outside the allowed range.` });
+      if (targetDate >= nairobiToday || targetDate < '2020-01-01') {
+        return res.status(400).json({
+          error: `Today's attendance marking (${nairobiToday}) is disabled. Please select a previous register date before ${nairobiToday}.`,
+        });
       }
 
       const cleanCohortId = String(cohortId).trim();
@@ -4005,9 +4154,11 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         { ...(cohortData as any), id: cleanCohortId },
         nairobiToday
       );
-      if (cohortWindow.hasEnded && targetDate > cohortWindow.maxAllowedRegisterDate) {
+      if (targetDate > cohortWindow.maxAllowedRegisterDate) {
         return res.status(400).json({
-          error: `Training for ${cohortData.name || 'this cohort'} ended on ${cohortWindow.endDate}. Please choose a register date within the training window (${cohortWindow.startDate || 'start'} to ${cohortWindow.endDate}).`,
+          error: cohortWindow.hasEnded
+            ? `Training for ${cohortData.name || 'this cohort'} ended on ${cohortWindow.endDate}. Please choose a register date within the training window (${cohortWindow.startDate || 'start'} to ${cohortWindow.endDate}).`
+            : `Today's attendance marking (${nairobiToday}) is disabled. Please choose a register date on or before ${cohortWindow.maxAllowedRegisterDate}.`,
         });
       }
       if (cohortWindow.startDate && targetDate < cohortWindow.startDate) {
@@ -4254,7 +4405,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         register: txResult.saved,
       });
     } catch (err: any) {
-      console.error('Learner syllabus coverage update error:', err);
+      logServerRouteError('Learner syllabus coverage update error', err);
       const formatted = formatServerFirestoreError(err, db, 'Failed to update syllabus coverage');
       return res.status(formatted.status).json({ error: formatted.message });
     }
@@ -4281,8 +4432,8 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
       }
 
       const [cohortsDocs, learnersDocs] = await Promise.all([
-        db.getCollectionDocs('cohorts'),
-        db.getCollectionDocs('learners'),
+        getCachedCollectionDocs(db, 'cohorts', 300),
+        db.getCollectionDocs('learners', 2500),
       ]);
 
       const cohortsById = new Map<string, any>();
@@ -4345,8 +4496,8 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
           continue;
         }
 
-        if (dateStr > nairobiToday) {
-          errors.push(`Row ${rowNum}: Date ${dateStr} is in the future (today is ${nairobiToday}).`);
+        if (dateStr >= nairobiToday) {
+          errors.push(`Row ${rowNum}: Today (${nairobiToday}) and future dates are disabled. Only previous session dates before ${nairobiToday} can be uploaded.`);
           continue;
         }
 
@@ -4508,7 +4659,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         uploadedDates: sortedDates,
       });
     } catch (err: any) {
-      console.error('Historical attendance upload error:', err);
+      logServerRouteError('Historical attendance upload error', err);
       const formatted = formatServerFirestoreError(err, db, 'Failed to upload historical attendance register');
       return res.status(formatted.status).json({ error: formatted.message });
     }
@@ -4573,7 +4724,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         },
       });
     } catch (err: any) {
-      console.error('Verify register error:', err);
+      logServerRouteError('Verify register error', err);
       const formatted = formatServerFirestoreError(err, db, 'Failed to verify student register');
       return res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
@@ -4678,7 +4829,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         },
       });
     } catch (err: any) {
-      console.error('Correct attendance error:', err);
+      logServerRouteError('Correct attendance error', err);
       const formatted = formatServerFirestoreError(err, db, 'Failed to correct student register');
       return res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
@@ -4702,6 +4853,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         status,
         didStudy,
         nonStudyReason,
+        understandingLevel,
         reason,
       } = req.body || {};
 
@@ -4713,12 +4865,20 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
       const cleanNonStudyReason = isNonStudy
         ? String(nonStudyReason || reason || '').trim().slice(0, 256)
         : null;
+      const rawUnderstanding = String(understandingLevel || '').trim();
+      const validUnderstanding = ['excellent', 'good', 'fair', 'needs_support'].includes(rawUnderstanding)
+        ? rawUnderstanding
+        : null;
 
       if (!cleanCohortId || !cleanLearnerDocId || !cleanDate || !['present', 'late', 'absent', 'excused'].includes(cleanStatus)) {
         return res.status(400).json({ error: 'Cohort, learner, date, and valid status are required.' });
       }
       if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
         return res.status(400).json({ error: 'Invalid date format. Expected YYYY-MM-DD.' });
+      }
+      const nairobiTodayMark = getNairobiDateString();
+      if (cleanDate >= nairobiTodayMark) {
+        return res.status(400).json({ error: `Today's attendance marking (${nairobiTodayMark}) is disabled. Choose a previous date before ${nairobiTodayMark}.` });
       }
       if (isNonStudy && !cleanNonStudyReason) {
         return res.status(400).json({ error: 'Please state the reason why the learner did not study (e.g., Power blackout or other reason).' });
@@ -4759,7 +4919,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         learnerId: String(learnerId || cleanLearnerDocId).slice(0, 64),
         learnerName: String(learnerName || 'Learner').slice(0, 128),
         date: cleanDate,
-        timestamp: reviewedAt,
+        timestamp: `${cleanDate}T08:00:00+03:00`,
         status: cleanStatus,
         verificationStatus: 'verified',
         teacherNote: noteText,
@@ -4773,6 +4933,8 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         record.didStudy = !isNonStudy;
         if (isNonStudy) {
           record.nonStudyReason = cleanNonStudyReason;
+        } else if (validUnderstanding) {
+          record.understandingLevel = validUnderstanding;
         }
       }
 
@@ -4811,15 +4973,32 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
           if (isStudyStatus && !isNonStudy) {
             const aligned = retrieveDayTimetableLesson({ entries, dateYmd: cleanDate });
             if (aligned.primarySlot) {
-              record.topicId = aligned.primarySlot.id || null;
-              record.topicTitle = aligned.primarySlot.topicTitle?.slice(0, 128) || null;
-              record.learningAreaTitle = aligned.primarySlot.learningArea?.slice(0, 128) || null;
-              record.topicDescription = aligned.primarySlot.practicalActivity?.slice(0, 512) || null;
+              const slotTopicId = String(aligned.primarySlot.curriculumTopicId || aligned.primarySlot.id || '').slice(0, 128) || null;
+              const slotTopicTitle = aligned.primarySlot.topicTitle?.slice(0, 128) || null;
+              const slotAreaTitle = aligned.primarySlot.learningArea?.slice(0, 128) || null;
+              const slotDesc = aligned.primarySlot.practicalActivity?.slice(0, 512) || null;
+              record.topicId = slotTopicId;
+              record.topicTitle = slotTopicTitle;
+              record.learningAreaTitle = slotAreaTitle;
+              record.topicDescription = slotDesc;
               if (aligned.matchedWeek) {
                 record.moduleId = aligned.matchedWeek.id;
                 record.moduleTitle = `Week ${aligned.matchedWeek.weekNumber || 1}: ${aligned.primarySlot.dayOfWeek || aligned.weekday}${
                   aligned.primarySlot.timeSlot ? ` (${aligned.primarySlot.timeSlot})` : ''
                 }`.slice(0, 128);
+              }
+              if (slotTopicId && slotTopicTitle) {
+                record.coveredTopics = [
+                  {
+                    topicId: slotTopicId,
+                    topicTitle: slotTopicTitle,
+                    learningAreaTitle: slotAreaTitle,
+                    moduleId: record.moduleId || null,
+                    moduleTitle: record.moduleTitle || null,
+                    topicDescription: slotDesc,
+                    understandingLevel: validUnderstanding,
+                  },
+                ];
               }
             }
           }
@@ -4844,7 +5023,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
 
       return res.json({ success: true, register: record });
     } catch (err: any) {
-      console.error('Mark attendance error:', err);
+      logServerRouteError('Mark attendance error', err);
       const formatted = formatServerFirestoreError(err, db, 'Failed to record teacher attendance entry');
       return res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
@@ -4880,8 +5059,8 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         month: '2-digit',
         day: '2-digit',
       }).format(new Date());
-      if (cleanDate > nairobiToday) {
-        return res.status(400).json({ error: `Register date ${cleanDate} cannot be in the future (today is ${nairobiToday}).` });
+      if (cleanDate >= nairobiToday) {
+        return res.status(400).json({ error: `Today's attendance marking (${nairobiToday}) is disabled. Choose a previous session date before ${nairobiToday}.` });
       }
       if (entries.length > 500) {
         return res.status(400).json({ error: 'Batch register limit is 500 learners per submission.' });
@@ -4900,17 +5079,37 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         return res.status(403).json({ error: 'Access denied: you are not assigned to this cohort.' });
       }
 
-      const [learnersDocs, memberDocs, ttDocs, levelDocs, classDocs] = await Promise.all([
-        db.getCollectionDocs('learners'),
-        db.queryWhere('cohortMembers', [['cohortId', '==', cleanCohortId]]).catch(() => []),
-        db.queryWhere('weeklyTimetables', [['cohortId', '==', cleanCohortId]]).catch(() => []),
-        db.queryWhere('cohortLevels', [['cohortId', '==', cleanCohortId]]).catch(() => []),
-        db.queryWhere('cohortClasses', [['cohortId', '==', cleanCohortId]]).catch(() => []),
+      const [learnersDocs, memberDocs, ttDocs, levelDocs, classDocs, existingRegDocs] = await Promise.all([
+        db.queryWhere('learners', [['assignedCohortIds', 'array-contains', cleanCohortId]], 2000),
+        db.queryWhere('cohortMembers', [['cohortId', '==', cleanCohortId]], 2000).catch(() => []),
+        db.queryWhere('weeklyTimetables', [['cohortId', '==', cleanCohortId]], 500).catch(() => []),
+        db.queryWhere('cohortLevels', [['cohortId', '==', cleanCohortId]], 100).catch(() => []),
+        db.queryWhere('cohortClasses', [['cohortId', '==', cleanCohortId]], 150).catch(() => []),
+        db.queryWhere('dailyRegisters', [['cohortId', '==', cleanCohortId], ['date', '==', cleanDate]], 2000).catch(() => []),
       ]);
+      const existingByDocId = new Map<string, any>();
+      const existingByLearnerId = new Map<string, { id: string; data: any }>();
+      existingRegDocs.forEach((d) => {
+        const data = d.data() || {};
+        existingByDocId.set(d.id, data);
+        if (data.learnerDocId) {
+          existingByLearnerId.set(String(data.learnerDocId), { id: d.id, data });
+        }
+      });
       const learnersById = new Map<string, any>();
       learnersDocs.forEach((d) => {
         learnersById.set(d.id, { ...d.data(), id: d.id });
       });
+      // Fetch any targeted entry learner who was linked via cohortMembers without assignedCohortIds
+      const missingIds = Array.from(
+        new Set(entries.map((e: any) => String(e?.learnerDocId || '').trim()).filter((id: string) => id && !learnersById.has(id)))
+      );
+      if (missingIds.length > 0) {
+        const extraSnaps = await Promise.all(missingIds.map((id) => db.getDoc('learners', id).catch(() => null)));
+        extraSnaps.forEach((s) => {
+          if (s?.exists) learnersById.set(s.id, { ...(s.data() || {}), id: s.id });
+        });
+      }
       const memberByLearnerId = new Map<string, any>();
       memberDocs.forEach((d) => {
         const md = d.data() || {};
@@ -4936,6 +5135,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
       };
       const errors: string[] = [];
       const nowIso = new Date().toISOString();
+      const pendingWrites: Array<{ mode: 'set' | 'update'; docId: string; data: Record<string, any> }> = [];
 
       for (let i = 0; i < entries.length; i++) {
         const item = entries[i];
@@ -5000,15 +5200,18 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         const resolvedClassName =
           resolution.resolvedClass?.name || membership?.className || learner.className || resolution.tierLabel || null;
 
-        const docId = `reg_${cleanCohortId}_${learnerDocId}_${cleanDate}`;
-        const existingSnap = await db.getDoc('dailyRegisters', docId);
+        const defaultDocId = `reg_${cleanCohortId}_${learnerDocId}_${cleanDate}`;
+        const existingMatch = existingByDocId.has(defaultDocId)
+          ? { id: defaultDocId, data: existingByDocId.get(defaultDocId) }
+          : existingByLearnerId.get(learnerDocId) || null;
 
-        if (existingSnap.exists) {
+        if (existingMatch) {
           if (mode === 'skip') {
             skippedCount++;
             continue;
           }
-          const existingData = existingSnap.data() || {};
+          const docId = existingMatch.id;
+          const existingData = existingMatch.data || {};
           const prevHistory = Array.isArray(existingData.correctionHistory) ? existingData.correctionHistory : [];
           const correctionEntry = {
             correctedBy: authTeacher.uid,
@@ -5020,50 +5223,81 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
           };
 
           const isStudyStatus = status === 'present' || status === 'late';
+          const useAutoSlot = isStudyStatus && entryDidStudy && !cleanTopic && Boolean(autoSlot);
+          const slotTopicId = useAutoSlot ? String(autoSlot!.curriculumTopicId || autoSlot!.id || '').slice(0, 128) || null : null;
+          const slotTopicTitle = useAutoSlot ? autoSlot!.topicTitle?.slice(0, 128) || null : null;
+          const slotAreaTitle = useAutoSlot ? autoSlot!.learningArea?.slice(0, 128) || null : null;
+          const slotDesc = useAutoSlot ? autoSlot!.practicalActivity?.slice(0, 512) || null : null;
+          const slotModuleId = useAutoSlot && alignedDay.matchedWeek ? alignedDay.matchedWeek.id : null;
+          const slotModuleTitle =
+            useAutoSlot && alignedDay.matchedWeek
+              ? `Week ${alignedDay.matchedWeek.weekNumber || 1}: ${autoSlot!.dayOfWeek || alignedDay.weekday}${
+                  autoSlot!.timeSlot ? ` (${autoSlot!.timeSlot})` : ''
+                }`.slice(0, 128)
+              : null;
+
+          const effectiveTopicId =
+            !isStudyStatus || !entryDidStudy ? null : existingData.topicId ?? slotTopicId;
           const effectiveTopicTitle =
-            isStudyStatus && !entryDidStudy
-              ? null
-              : cleanTopic ?? existingData.topicTitle ?? (isStudyStatus ? autoSlot?.topicTitle?.slice(0, 128) || null : null);
+            !isStudyStatus || !entryDidStudy ? null : cleanTopic ?? existingData.topicTitle ?? slotTopicTitle;
           const effectiveAreaTitle =
-            isStudyStatus && !entryDidStudy
-              ? null
-              : existingData.learningAreaTitle ?? (!cleanTopic && isStudyStatus ? autoSlot?.learningArea?.slice(0, 128) || null : null);
+            !isStudyStatus || !entryDidStudy ? null : existingData.learningAreaTitle ?? slotAreaTitle;
+          const effectiveTopicDesc =
+            !isStudyStatus || !entryDidStudy ? null : existingData.topicDescription ?? slotDesc;
 
           const resolvedUnderstanding =
             isStudyStatus && entryDidStudy
               ? validUnderstanding ?? existingData.understandingLevel ?? null
               : null;
 
-          await db.updateDoc('dailyRegisters', docId, {
-            cohortId: cleanCohortId,
-            cohortCode,
-            levelId: existingData.levelId ?? resolvedLevelId,
-            levelName: existingData.levelName ?? resolvedLevelName,
-            classId: existingData.classId ?? resolvedClassId,
-            className: existingData.className ?? resolvedClassName,
-            learnerDocId,
-            learnerId: learnerDigitalId,
-            learnerName,
-            date: cleanDate,
-            status,
-            didStudy: isStudyStatus ? entryDidStudy : null,
-            nonStudyReason: isStudyStatus && !entryDidStudy ? entryNonStudyReason : null,
-            verificationStatus: 'corrected',
-            topicId:
-              isStudyStatus && !entryDidStudy
-                ? null
-                : existingData.topicId ?? (!cleanTopic && isStudyStatus ? autoSlot?.id || null : null),
-            topicTitle: effectiveTopicTitle,
-            learningAreaTitle: effectiveAreaTitle,
-            topicDescription:
-              isStudyStatus && !entryDidStudy
-                ? null
-                : existingData.topicDescription ?? (!cleanTopic && isStudyStatus ? autoSlot?.practicalActivity?.slice(0, 512) || null : null),
-            understandingLevel: resolvedUnderstanding,
-            teacherNote: noteText,
-            reviewedBy: authTeacher.uid,
-            reviewedAt: nowIso,
-            correctionHistory: [...prevHistory, correctionEntry],
+          const effectiveCoveredTopics =
+            !isStudyStatus || !entryDidStudy
+              ? null
+              : Array.isArray(existingData.coveredTopics) && existingData.coveredTopics.length > 0
+              ? existingData.coveredTopics
+              : effectiveTopicId && effectiveTopicTitle
+              ? [
+                  {
+                    topicId: String(effectiveTopicId).slice(0, 128),
+                    topicTitle: String(effectiveTopicTitle).slice(0, 128),
+                    learningAreaTitle: effectiveAreaTitle,
+                    moduleId: existingData.moduleId ?? slotModuleId,
+                    moduleTitle: existingData.moduleTitle ?? slotModuleTitle,
+                    topicDescription: effectiveTopicDesc,
+                    understandingLevel: resolvedUnderstanding,
+                  },
+                ]
+              : null;
+
+          pendingWrites.push({
+            mode: 'update',
+            docId,
+            data: {
+              cohortId: cleanCohortId,
+              cohortCode,
+              levelId: existingData.levelId ?? resolvedLevelId,
+              levelName: existingData.levelName ?? resolvedLevelName,
+              classId: existingData.classId ?? resolvedClassId,
+              className: existingData.className ?? resolvedClassName,
+              learnerDocId,
+              learnerId: learnerDigitalId,
+              learnerName,
+              date: cleanDate,
+              status,
+              didStudy: isStudyStatus ? entryDidStudy : null,
+              nonStudyReason: isStudyStatus && !entryDidStudy ? entryNonStudyReason : null,
+              verificationStatus: 'corrected',
+              topicId: effectiveTopicId,
+              topicTitle: effectiveTopicTitle,
+              learningAreaTitle: effectiveAreaTitle,
+              topicDescription: effectiveTopicDesc,
+              coveredTopics: effectiveCoveredTopics,
+              understandingLevel: resolvedUnderstanding,
+              teacherNote: noteText,
+              reviewedBy: authTeacher.uid,
+              reviewedAt: nowIso,
+              correctionHistory: [...prevHistory, correctionEntry],
+            },
           });
           updatedCount++;
           if (!entryDidStudy) nonStudyCount++;
@@ -5071,9 +5305,22 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
             understandingCounts[validUnderstanding] += 1;
           }
         } else {
+          const docId = defaultDocId;
           const isStudyStatus = status === 'present' || status === 'late';
           const useAutoSlot = isStudyStatus && entryDidStudy && !cleanTopic && Boolean(autoSlot);
           const resolvedUnderstanding = isStudyStatus && entryDidStudy ? validUnderstanding : null;
+          const slotTopicId = useAutoSlot ? String(autoSlot!.curriculumTopicId || autoSlot!.id || '').slice(0, 128) || null : null;
+          const slotTopicTitle = useAutoSlot ? autoSlot!.topicTitle?.slice(0, 128) || null : null;
+          const slotAreaTitle = useAutoSlot ? autoSlot!.learningArea?.slice(0, 128) || null : null;
+          const slotDesc = useAutoSlot ? autoSlot!.practicalActivity?.slice(0, 512) || null : null;
+          const slotModuleId = useAutoSlot && alignedDay.matchedWeek ? alignedDay.matchedWeek.id : null;
+          const slotModuleTitle =
+            useAutoSlot && alignedDay.matchedWeek
+              ? `Week ${alignedDay.matchedWeek.weekNumber || 1}: ${autoSlot!.dayOfWeek || alignedDay.weekday}${
+                  autoSlot!.timeSlot ? ` (${autoSlot!.timeSlot})` : ''
+                }`.slice(0, 128)
+              : null;
+
           const newRecord: Record<string, any> = {
             id: docId,
             cohortId: cleanCohortId,
@@ -5089,24 +5336,32 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
             timestamp: cleanDate === nairobiToday ? nowIso : `${cleanDate}T08:00:00+03:00`,
             status,
             verificationStatus: 'verified',
-            topicId: useAutoSlot ? autoSlot!.id || null : null,
-            topicTitle:
-              isStudyStatus && !entryDidStudy
-                ? null
-                : cleanTopic || (useAutoSlot ? autoSlot!.topicTitle?.slice(0, 128) || null : null),
-            learningAreaTitle: useAutoSlot ? autoSlot!.learningArea?.slice(0, 128) || null : null,
-            topicDescription: useAutoSlot ? autoSlot!.practicalActivity?.slice(0, 512) || null : null,
+            topicId: slotTopicId,
+            topicTitle: !isStudyStatus || !entryDidStudy ? null : cleanTopic || slotTopicTitle,
+            learningAreaTitle: slotAreaTitle,
+            topicDescription: slotDesc,
             understandingLevel: resolvedUnderstanding,
             teacherNote: noteText,
             reviewedBy: authTeacher.uid,
             reviewedAt: nowIso,
             correctionHistory: [],
           };
-          if (useAutoSlot && alignedDay.matchedWeek) {
-            newRecord.moduleId = alignedDay.matchedWeek.id;
-            newRecord.moduleTitle = `Week ${alignedDay.matchedWeek.weekNumber || 1}: ${autoSlot!.dayOfWeek || alignedDay.weekday}${
-              autoSlot!.timeSlot ? ` (${autoSlot!.timeSlot})` : ''
-            }`.slice(0, 128);
+          if (slotModuleId) {
+            newRecord.moduleId = slotModuleId;
+            newRecord.moduleTitle = slotModuleTitle;
+          }
+          if (useAutoSlot && slotTopicId && slotTopicTitle) {
+            newRecord.coveredTopics = [
+              {
+                topicId: slotTopicId,
+                topicTitle: slotTopicTitle,
+                learningAreaTitle: slotAreaTitle,
+                moduleId: slotModuleId,
+                moduleTitle: slotModuleTitle,
+                topicDescription: slotDesc,
+                understandingLevel: resolvedUnderstanding,
+              },
+            ];
           }
           if (isStudyStatus) {
             newRecord.didStudy = entryDidStudy;
@@ -5114,13 +5369,25 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
               newRecord.nonStudyReason = entryNonStudyReason;
             }
           }
-          await db.setDoc('dailyRegisters', docId, newRecord);
+          pendingWrites.push({ mode: 'set', docId, data: newRecord });
           createdCount++;
           if (!entryDidStudy) nonStudyCount++;
           if (isStudyStatus && entryDidStudy && validUnderstanding) {
             understandingCounts[validUnderstanding] += 1;
           }
         }
+      }
+
+      // Execute Firestore writes in parallel chunks of 25
+      for (let w = 0; w < pendingWrites.length; w += 25) {
+        const chunk = pendingWrites.slice(w, w + 25);
+        await Promise.all(
+          chunk.map((op) =>
+            op.mode === 'set'
+              ? db.setDoc('dailyRegisters', op.docId, op.data)
+              : db.updateDoc('dailyRegisters', op.docId, op.data)
+          )
+        );
       }
 
       const understandingTotal =
@@ -5156,7 +5423,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         errors,
       });
     } catch (err: any) {
-      console.error('Batch mark attendance error:', err);
+      logServerRouteError('Batch mark attendance error', err);
       const formatted = formatServerFirestoreError(err, db, 'Failed to save whole cohort register');
       return res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
@@ -5207,7 +5474,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
 
       return res.json({ success: true, deletedRegisterId: registerId });
     } catch (err: any) {
-      console.error('Delete attendance entry error:', err);
+      logServerRouteError('Delete attendance entry error', err);
       const formatted = formatServerFirestoreError(err, db, 'Failed to delete register entry');
       return res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
@@ -5281,7 +5548,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         date: cleanDate || null,
       });
     } catch (err: any) {
-      console.error('Clear cohort register error:', err);
+      logServerRouteError('Clear cohort register error', err);
       const formatted = formatServerFirestoreError(err, db, 'Failed to clear cohort attendance register');
       return res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
@@ -5412,7 +5679,7 @@ export function createApiApp(options?: { isServerless?: boolean }): Express {
         mode: deletePermanently ? 'deleted' : 'removed_from_cohort',
       });
     } catch (err: any) {
-      console.error('Remove/delete learners in cohort error:', err);
+      logServerRouteError('Remove/delete learners in cohort error', err);
       const formatted = formatServerFirestoreError(err, db, 'Failed to remove or delete learners');
       return res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }

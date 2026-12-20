@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Cohort,
   CohortClass,
@@ -44,6 +44,18 @@ import {
   countUniqueCoveredTopicsFromRegisters,
   formatRegisterTopicsDisplay,
 } from '../../utils/syllabusCoverageUtils';
+import {
+  computeAprilAugustComparativeReport,
+  getEligibleAprilAugustCohorts,
+  pickDefaultAprilAugustPair,
+} from '../../utils/aprilAugustComparativeUtils';
+import {
+  generateAprilAugustComparativePDF,
+  exportAprilAugustComparativeToExcel,
+  exportAprilAugustComparativeToCSV,
+} from '../../services/comparativeReportExporter';
+import { AprilAugustComparativePanel } from './AprilAugustComparativePanel';
+import { ComprehensiveReportModal } from './ComprehensiveReportModal';
 import { SchoolLogo } from '../common/SchoolLogo';
 import {
   FileSpreadsheet,
@@ -55,17 +67,7 @@ import {
   Users,
 } from 'lucide-react';
 
-interface ReportsViewProps {
-  cohorts: Cohort[];
-  cohortLevels?: CohortLevel[];
-  cohortClasses?: CohortClass[];
-  weeklyTimetables?: WeeklyTimetableEntry[];
-  learners: Learner[];
-  registers: DailyRegister[];
-  studentReactions?: StudentReaction[];
-}
-
-type ReportType =
+export type ReportType =
   | 'daily_attendance'
   | 'weekly_attendance'
   | 'monthly_attendance'
@@ -75,7 +77,19 @@ type ReportType =
   | 'learner_understanding'
   | 'individual_progress'
   | 'support_needed'
-  | 'student_reactions';
+  | 'student_reactions'
+  | 'april_august_comparative';
+
+interface ReportsViewProps {
+  cohorts: Cohort[];
+  cohortLevels?: CohortLevel[];
+  cohortClasses?: CohortClass[];
+  weeklyTimetables?: WeeklyTimetableEntry[];
+  learners: Learner[];
+  registers: DailyRegister[];
+  studentReactions?: StudentReaction[];
+  initialReportType?: ReportType;
+}
 
 function shiftIsoDate(ymd: string, deltaDays: number): string {
   const ms = Date.parse(`${ymd}T00:00:00Z`);
@@ -103,6 +117,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   learners,
   registers,
   studentReactions = [],
+  initialReportType,
 }) => {
   const nairobiToday = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Africa/Nairobi',
@@ -111,13 +126,73 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     day: '2-digit',
   }).format(new Date());
 
-  const [selectedReport, setSelectedReport] = useState<ReportType>('weekly_attendance');
+  const nairobiYesterday = useMemo(() => shiftIsoDate(nairobiToday, -1), [nairobiToday]);
+
+  const [selectedReport, setSelectedReport] = useState<ReportType>(
+    initialReportType || 'weekly_attendance'
+  );
   const [selectedCohortId, setSelectedCohortId] = useState<string>(cohorts[0]?.id || 'all');
   const [selectedLearnerId, setSelectedLearnerId] = useState<string>(learners[0]?.id || '');
-  const [selectedDate, setSelectedDate] = useState<string>(nairobiToday);
-  const [weekStartDate, setWeekStartDate] = useState<string>(() => shiftIsoDate(nairobiToday, -6));
-  const [weekEndDate, setWeekEndDate] = useState<string>(nairobiToday);
+  const [selectedDate, setSelectedDate] = useState<string>(() => shiftIsoDate(nairobiToday, -1));
+  const [weekStartDate, setWeekStartDate] = useState<string>(() => shiftIsoDate(nairobiToday, -7));
+  const [weekEndDate, setWeekEndDate] = useState<string>(() => shiftIsoDate(nairobiToday, -1));
   const [weeklyPreviewTab, setWeeklyPreviewTab] = useState<'summary' | 'learners' | 'raw'>('summary');
+  const [aprAugBaselineId, setAprAugBaselineId] = useState<string>('');
+  const [aprAugComparisonId, setAprAugComparisonId] = useState<string>('');
+  const [isExportingComparativePdf, setIsExportingComparativePdf] = useState(false);
+  const [isExportingComparativeExcel, setIsExportingComparativeExcel] = useState(false);
+  const [showComprehensiveModal, setShowComprehensiveModal] = useState(false);
+
+  useEffect(() => {
+    if (initialReportType) {
+      setSelectedReport(initialReportType);
+    }
+  }, [initialReportType]);
+
+  const eligibleAprAug = useMemo(() => getEligibleAprilAugustCohorts(cohorts), [cohorts]);
+
+  useEffect(() => {
+    const defaults = pickDefaultAprilAugustPair(eligibleAprAug.eligibleCohorts);
+    if (
+      !aprAugBaselineId ||
+      !eligibleAprAug.eligibleCohorts.some((c) => c.id === aprAugBaselineId)
+    ) {
+      setAprAugBaselineId(defaults.baselineId);
+    }
+    if (
+      !aprAugComparisonId ||
+      !eligibleAprAug.eligibleCohorts.some((c) => c.id === aprAugComparisonId) ||
+      aprAugComparisonId === aprAugBaselineId
+    ) {
+      setAprAugComparisonId(defaults.comparisonId);
+    }
+  }, [eligibleAprAug.eligibleCohorts, aprAugBaselineId, aprAugComparisonId]);
+
+  const comparativeReport = useMemo(
+    () =>
+      computeAprilAugustComparativeReport({
+        cohorts,
+        cohortLevels,
+        cohortClasses,
+        weeklyTimetables,
+        learners,
+        registers,
+        studentReactions,
+        baselineCohortId: aprAugBaselineId || undefined,
+        comparisonCohortId: aprAugComparisonId || undefined,
+      }),
+    [
+      cohorts,
+      cohortLevels,
+      cohortClasses,
+      weeklyTimetables,
+      learners,
+      registers,
+      studentReactions,
+      aprAugBaselineId,
+      aprAugComparisonId,
+    ]
+  );
 
   const allCohortsPlaceholder: Cohort = {
     id: 'all',
@@ -153,15 +228,38 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     [registers, selectedCohortId, activeCohort]
   );
 
+  const cohortLoggedDatesDesc = useMemo(() => {
+    const set = new Set<string>();
+    cohortRegisters.forEach((r) => {
+      const d = String(r.date || '').trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(d) && d < nairobiToday) {
+        set.add(d);
+      }
+    });
+    return Array.from(set).sort((a, b) => b.localeCompare(a));
+  }, [cohortRegisters, nairobiToday]);
+
   const latestActiveWeekBounds = useMemo(() => {
-    const validDates = cohortRegisters
-      .map((r) => String(r.date || '').trim())
-      .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
-      .sort();
-    if (validDates.length === 0) return null;
-    const latestDate = validDates[validDates.length - 1];
-    return getMondayToSundayBounds(latestDate);
-  }, [cohortRegisters]);
+    if (cohortLoggedDatesDesc.length === 0) return null;
+    const latestDate = cohortLoggedDatesDesc[0];
+    const bounds = getMondayToSundayBounds(latestDate);
+    return {
+      startStr: bounds.startStr,
+      endStr: bounds.endStr > nairobiYesterday ? nairobiYesterday : bounds.endStr,
+    };
+  }, [cohortLoggedDatesDesc, nairobiYesterday]);
+
+  const lastSyncedCohortRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (cohortLoggedDatesDesc.length === 0) return;
+    if (lastSyncedCohortRef.current === selectedCohortId) return;
+    lastSyncedCohortRef.current = selectedCohortId;
+    setSelectedDate(cohortLoggedDatesDesc[0]);
+    if (latestActiveWeekBounds) {
+      setWeekStartDate(latestActiveWeekBounds.startStr);
+      setWeekEndDate(latestActiveWeekBounds.endStr);
+    }
+  }, [selectedCohortId, cohortLoggedDatesDesc, latestActiveWeekBounds]);
 
   const normalizedWeekBounds = useMemo(() => {
     const start = weekStartDate <= weekEndDate ? weekStartDate : weekEndDate;
@@ -236,8 +334,43 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     [selectedReport, reportData, reportContext, activeCohort]
   );
 
+  const handleExportComparativePDF = async () => {
+    setIsExportingComparativePdf(true);
+    try {
+      await generateAprilAugustComparativePDF(
+        comparativeReport,
+        `SDLR_April_to_August_Comparative_Report_${nairobiToday}`
+      );
+    } finally {
+      setIsExportingComparativePdf(false);
+    }
+  };
+
+  const handleExportComparativeExcel = async () => {
+    setIsExportingComparativeExcel(true);
+    try {
+      await exportAprilAugustComparativeToExcel(
+        comparativeReport,
+        `SDLR_April_to_August_Comparative_Report_${nairobiToday}`
+      );
+    } finally {
+      setIsExportingComparativeExcel(false);
+    }
+  };
+
+  const handleExportComparativeCSV = () => {
+    exportAprilAugustComparativeToCSV(
+      comparativeReport,
+      `SDLR_April_to_August_Comparative_Report_${nairobiToday}`
+    );
+  };
+
   // Export PDF Dispatcher
   const handleExportPDF = () => {
+    if (selectedReport === 'april_august_comparative') {
+      void handleExportComparativePDF();
+      return;
+    }
     switch (selectedReport) {
       case 'daily_attendance':
         generateDailyAttendancePDF(reportData, activeCohort, selectedDate, reportContext);
@@ -305,6 +438,10 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
 
   // Export Excel
   const handleExportExcel = () => {
+    if (selectedReport === 'april_august_comparative') {
+      void handleExportComparativeExcel();
+      return;
+    }
     if (selectedReport === 'student_reactions') {
       exportStudentReactionsToExcel(
         filteredReactions,
@@ -332,6 +469,10 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
 
   // Export CSV
   const handleExportCSV = () => {
+    if (selectedReport === 'april_august_comparative') {
+      handleExportComparativeCSV();
+      return;
+    }
     if (selectedReport === 'student_reactions') {
       exportStudentReactionsToCSV(
         filteredReactions,
@@ -405,6 +546,11 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       title: '10. Student Bootcamp Reactions',
       desc: 'Questionnaire responses: how the bootcamp was, how learners felt, names, grade, age & school.',
     },
+    {
+      id: 'april_august_comparative' as ReportType,
+      title: '11. April to August Comparative Analysis',
+      desc: 'Comprehensive graphs, learner retention, all learning areas covered & support needs (Nov/Dec Bootcamp excluded).',
+    },
   ];
 
   const getUnderstandingPillClass = (label: string) => {
@@ -443,12 +589,23 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         {/* Export Buttons */}
         <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2 shrink-0">
           <button
+            type="button"
+            onClick={() => setShowComprehensiveModal(true)}
+            className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-teal-700 hover:bg-teal-800 text-white font-bold rounded-xl text-sm inline-flex items-center justify-center space-x-1.5 transition shadow-xs whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <FileSpreadsheet className="w-4 h-4 text-amber-300 shrink-0" />
+            <span>Generate Comprehensive Report</span>
+          </button>
+
+          <button
             onClick={handleExportPDF}
             className="w-full sm:w-auto min-h-[44px] py-2.5 px-4 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-sm inline-flex items-center justify-center space-x-1.5 transition shadow-xs cursor-pointer"
           >
             <Printer className="w-4 h-4 text-amber-300 shrink-0" />
             <span>
-              {selectedReport === 'weekly_attendance'
+              {selectedReport === 'april_august_comparative'
+                ? 'Download Visual PDF'
+                : selectedReport === 'weekly_attendance'
                 ? 'Generate Weekly Summary PDF'
                 : selectedReport === 'student_reactions'
                 ? 'Download Student Reactions'
@@ -502,7 +659,22 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         })}
       </div>
 
-      {/* Filter Parameters */}
+      {/* Filter Parameters OR Full Comparative Analytics View */}
+      {selectedReport === 'april_august_comparative' ? (
+        <AprilAugustComparativePanel
+          report={comparativeReport}
+          baselineCohortId={aprAugBaselineId}
+          comparisonCohortId={aprAugComparisonId}
+          onChangeBaselineCohort={setAprAugBaselineId}
+          onChangeComparisonCohort={setAprAugComparisonId}
+          onExportPDF={handleExportComparativePDF}
+          onExportExcel={handleExportComparativeExcel}
+          onExportCSV={handleExportComparativeCSV}
+          isExportingPdf={isExportingComparativePdf}
+          isExportingExcel={isExportingComparativeExcel}
+        />
+      ) : (
+      <>
       <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs space-y-3 text-sm">
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
           <div>
@@ -530,10 +702,30 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
               </label>
               <input
                 type="date"
+                max={nairobiYesterday}
                 value={selectedDate}
                 onChange={(e) => setSelectedDate(e.target.value)}
-                className="w-full min-h-[44px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-base sm:text-sm font-bold text-slate-800 outline-none"
+                className="w-full min-h-[44px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-base sm:text-sm font-bold text-slate-800 outline-none tabular-nums-sdlr"
               />
+              {selectedReport === 'daily_attendance' && cohortLoggedDatesDesc.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                  <span className="text-[11px] font-bold text-slate-500">Logged dates:</span>
+                  {cohortLoggedDatesDesc.slice(0, 5).map((d) => (
+                    <button
+                      key={d}
+                      type="button"
+                      onClick={() => setSelectedDate(d)}
+                      className={`px-2 py-1 rounded-lg text-[11px] font-bold tabular-nums-sdlr transition cursor-pointer ${
+                        selectedDate === d
+                          ? 'bg-emerald-700 text-white'
+                          : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                      }`}
+                    >
+                      {d}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -545,9 +737,10 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                 </label>
                 <input
                   type="date"
+                  max={nairobiYesterday}
                   value={weekStartDate}
                   onChange={(e) => setWeekStartDate(e.target.value)}
-                  className="w-full min-h-[44px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-base sm:text-sm font-bold text-slate-800 outline-none"
+                  className="w-full min-h-[44px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-base sm:text-sm font-bold text-slate-800 outline-none tabular-nums-sdlr"
                 />
               </div>
               <div>
@@ -556,9 +749,10 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                 </label>
                 <input
                   type="date"
+                  max={nairobiYesterday}
                   value={weekEndDate}
                   onChange={(e) => setWeekEndDate(e.target.value)}
-                  className="w-full min-h-[44px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-base sm:text-sm font-bold text-slate-800 outline-none"
+                  className="w-full min-h-[44px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-base sm:text-sm font-bold text-slate-800 outline-none tabular-nums-sdlr"
                 />
               </div>
             </>
@@ -1119,6 +1313,26 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           </>
         )}
       </div>
+      </>
+      )}
+
+      <ComprehensiveReportModal
+        open={showComprehensiveModal}
+        onClose={() => setShowComprehensiveModal(false)}
+        cohorts={cohorts}
+        cohortLevels={cohortLevels}
+        cohortClasses={cohortClasses}
+        weeklyTimetables={weeklyTimetables}
+        learners={learners}
+        registers={registers}
+        studentReactions={studentReactions}
+        defaultScope={
+          selectedReport === 'april_august_comparative'
+            ? 'april_august'
+            : selectedCohortId || 'all'
+        }
+        onOpenAprilAugustView={() => setSelectedReport('april_august_comparative')}
+      />
     </div>
   );
 };

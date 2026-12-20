@@ -705,14 +705,18 @@ export const WeeklyTimetableView: React.FC<WeeklyTimetableViewProps> = ({
 
         <div className="min-h-[44px] flex items-center justify-between md:justify-end gap-3 text-sm bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2 tabular-nums-sdlr">
           <div>
-            <span className="text-slate-500 block text-xs font-bold uppercase">Today (EAT)</span>
-            <span className="font-extrabold text-slate-900">{nairobiToday}</span>
+            <span className="text-slate-500 block text-xs font-bold uppercase">Cohort Window</span>
+            <span className="font-extrabold text-slate-900">
+              {selectedCohort?.startDate && selectedCohort?.endDate
+                ? `${selectedCohort.startDate} to ${selectedCohort.endDate}`
+                : selectedCohort?.programme || 'Bootcamp'}
+            </span>
           </div>
           <div className="h-7 w-px bg-slate-200" />
           <div>
-            <span className="text-slate-500 block text-xs font-bold uppercase">Active Week</span>
+            <span className="text-slate-500 block text-xs font-bold uppercase">Weeks Planned</span>
             <span className="font-extrabold text-emerald-700">
-              {activeWeekEntry ? `Week ${activeWeekEntry.weekNumber}` : 'None matching today'}
+              {activeWeekEntry ? `Week ${activeWeekEntry.weekNumber}` : `${entries.length} Weeks`}
             </span>
           </div>
         </div>

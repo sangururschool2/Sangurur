@@ -161,15 +161,17 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
   const userModifiedTopicRef = useRef<boolean>(false);
 
   const [selectedDate, setSelectedDate] = useState<string>(() => {
-    const win = getCohortTrainingWindow(cohort, getNairobiTodayString());
+    const today = getNairobiTodayString();
+    const win = getCohortTrainingWindow(cohort, today);
     if (
       initialDate &&
+      initialDate < today &&
       initialDate <= win.maxAllowedRegisterDate &&
       (!win.startDate || initialDate >= win.startDate)
     ) {
       return initialDate;
     }
-    return win.hasEnded ? win.defaultPreviousRegisterDate : initialDate || getNairobiTodayString();
+    return win.defaultPreviousRegisterDate;
   });
   const [step, setStep] = useState<number>(1); // 1: Date & Attendance/Study Status, 2: Area & Topic, 3: Understanding, 4: Reflection, 5: Review
   const [status, setStatus] = useState<AttendanceStatus>('present');
@@ -236,17 +238,10 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
     };
   }, [onClose]);
 
-  const isToday = !cohortWindow.hasEnded && selectedDate === nairobiToday;
-
   // Lookup existing register for the currently selectedDate
   const existingForSelectedDate = useMemo(() => {
-    const match = allRegisters.find((r) => r.date === selectedDate);
-    if (match) return match;
-    if (!cohortWindow.hasEnded && selectedDate === nairobiToday && existingSubmission) {
-      return existingSubmission;
-    }
-    return null;
-  }, [allRegisters, selectedDate, nairobiToday, existingSubmission, cohortWindow.hasEnded]);
+    return allRegisters.find((r) => r.date === selectedDate) || null;
+  }, [allRegisters, selectedDate]);
 
   const effectiveCohortClass = cohortClass || apiResolvedClass || null;
   const effectiveCohortLevel = cohortLevel || apiResolvedLevel || null;
@@ -619,114 +614,15 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
     ? customTopicTitle.trim()
     : combinedSelectedItems.map((i) => i.topic.title).join('; ') || '';
 
-  // Strict Duplicate Lock ONLY when selectedDate is TODAY and today is already submitted
-  if (isToday && existingForSelectedDate) {
-    return (
-      <div
-        className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs overflow-y-auto flex items-end sm:items-center justify-center p-2 sm:p-4"
-        role="dialog"
-        aria-modal="true"
-      >
-        <div className="bg-white rounded-2xl max-w-md w-full p-5 sm:p-6 text-center shadow-2xl border border-slate-200 max-h-[92dvh] overflow-y-auto my-auto">
-          <div className="w-14 h-14 sm:w-16 sm:h-16 bg-emerald-100 text-emerald-700 rounded-full flex items-center justify-center mx-auto mb-3 sm:mb-4 ring-8 ring-emerald-50">
-            <CheckCircle className="w-8 h-8 sm:w-9 sm:h-9" />
-          </div>
-          <h3 className="text-lg sm:text-xl font-black text-slate-900">Today’s Register Completed!</h3>
-          <p className="text-sm font-semibold text-emerald-800 mt-2 bg-emerald-50 p-2.5 rounded-xl border border-emerald-200">
-            Your register for today ({nairobiToday}) has already been submitted.
-          </p>
-
-          <div className="mt-4 text-left bg-slate-50 p-3.5 sm:p-4 rounded-xl text-sm space-y-2 border border-slate-200">
-            <div className="flex flex-wrap justify-between gap-2">
-              <span className="text-slate-500">Date:</span>
-              <span className="font-bold text-slate-800">{existingForSelectedDate.date} (EAT)</span>
-            </div>
-            <div className="flex flex-wrap justify-between gap-2">
-              <span className="text-slate-500">Attendance:</span>
-              <span className="font-bold uppercase text-emerald-700">
-                {existingForSelectedDate.status}
-                {existingForSelectedDate.didStudy === false ? ' (Did Not Study)' : ''}
-              </span>
-            </div>
-            {existingForSelectedDate.didStudy === false ? (
-              <div className="flex flex-wrap justify-between gap-2">
-                <span className="text-slate-500">Reason:</span>
-                <span className="font-bold text-amber-800 break-words text-right">
-                  {existingForSelectedDate.nonStudyReason || 'Did not study'}
-                </span>
-              </div>
-            ) : (
-              <>
-                <div className="flex flex-wrap justify-between gap-2">
-                  <span className="text-slate-500">Area Learned:</span>
-                  <span className="font-bold text-slate-800 break-words text-right">
-                    {existingForSelectedDate.learningAreaTitle || '—'}
-                  </span>
-                </div>
-                <div className="flex flex-wrap justify-between gap-2">
-                  <span className="text-slate-500">Topic Covered:</span>
-                  <span className="font-bold text-slate-800 break-words text-right">
-                    {formatRegisterTopicsDisplay(existingForSelectedDate)}
-                  </span>
-                </div>
-                <div className="flex flex-wrap justify-between gap-2">
-                  <span className="text-slate-500">Understanding:</span>
-                  <span className="font-bold uppercase text-blue-700">
-                    {existingForSelectedDate.understandingLevel?.replace('_', ' ') || 'GOOD'}
-                  </span>
-                </div>
-              </>
-            )}
-          </div>
-
-          <div className="mt-5 space-y-2">
-            {onOpenSyllabusChecker && (
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onOpenSyllabusChecker();
-                }}
-                className="w-full min-h-[44px] py-2.5 px-4 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-200 font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition cursor-pointer"
-              >
-                <BookOpen className="w-4 h-4 text-emerald-700 shrink-0" />
-                <span>Check Syllabus Coverage / Update Understanding</span>
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedDate(nairobiYesterday);
-                setStep(1);
-                setErrorMessage(null);
-              }}
-              className="w-full min-h-[44px] py-2.5 px-4 bg-blue-50 hover:bg-blue-100 text-blue-900 border border-blue-200 font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition cursor-pointer"
-            >
-              <History className="w-4 h-4 text-blue-700 shrink-0" />
-              <span>Mark or Update a Previous Day</span>
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              className="w-full min-h-[44px] py-2.5 px-4 bg-slate-800 text-white font-bold rounded-xl text-sm hover:bg-slate-900 transition cursor-pointer"
-            >
-              Close & Return to Dashboard
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   const handleNextStep = () => {
     setErrorMessage(null);
 
     if (step === 1) {
-      if (!selectedDate || selectedDate > cohortWindow.maxAllowedRegisterDate) {
+      if (!selectedDate || selectedDate >= nairobiToday || selectedDate > cohortWindow.maxAllowedRegisterDate) {
         setErrorMessage(
           cohortWindow.hasEnded
-            ? `No register is available for today (${nairobiToday}) because ${cohort.name} ended on ${cohortWindow.endDate}. Please select a previous training date on or before ${cohortWindow.endDate}.`
-            : `Please select a valid date on or before ${nairobiToday}.`
+            ? `Training for ${cohort.name} ended on ${cohortWindow.endDate}. Please select a previous training date on or before ${cohortWindow.endDate}.`
+            : `Today's attendance marking (${nairobiToday}) is disabled. Please select a previous session date on or before ${cohortWindow.maxAllowedRegisterDate}.`
         );
         return;
       }
@@ -792,11 +688,11 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
   };
 
   const handleSubmit = async () => {
-    if (!selectedDate || selectedDate > cohortWindow.maxAllowedRegisterDate) {
+    if (!selectedDate || selectedDate >= nairobiToday || selectedDate > cohortWindow.maxAllowedRegisterDate) {
       setErrorMessage(
         cohortWindow.hasEnded
-          ? `No register is available for today (${nairobiToday}) because ${cohort.name} ended on ${cohortWindow.endDate}. Please select a previous date on or before ${cohortWindow.endDate}.`
-          : `Please select a valid date on or before ${nairobiToday}.`
+          ? `Training for ${cohort.name} ended on ${cohortWindow.endDate}. Please select a previous date on or before ${cohortWindow.endDate}.`
+          : `Today's attendance marking (${nairobiToday}) is disabled. Please select a previous session date on or before ${cohortWindow.maxAllowedRegisterDate}.`
       );
       return;
     }
@@ -913,16 +809,15 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
 
       // Direct Firestore fallback ONLY if server Admin SDK is unavailable (503) and learner is signed in to Firebase Auth
       if (res.status === 503 && auth.currentUser && auth.currentUser.uid === learner.id) {
+        if (selectedDate >= nairobiToday || selectedDate > cohortWindow.maxAllowedRegisterDate) {
+          throw new Error(`Today's attendance marking is disabled. Please select a previous session date.`);
+        }
         const docId = `reg_${cohort.id}_${learner.id}_${selectedDate}`;
-        const isPrevDay = selectedDate < nairobiToday;
         const savedRecord = await runTransaction(db, async (tx) => {
           const ref = doc(db, 'dailyRegisters', docId);
           const snap = await tx.get(ref);
           if (snap.exists()) {
             const existing = snap.data() as DailyRegister;
-            if (!isPrevDay) {
-              throw new Error('Your register for today has already been submitted.');
-            }
             if (existing.status === 'absent' || existing.status === 'excused') {
               throw new Error(
                 `A teacher marked you ${existing.status.toUpperCase()} on ${selectedDate}. Please contact your teacher to correct attendance.`
@@ -1015,7 +910,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
             </div>
             <div className="min-w-0">
               <h3 className="font-extrabold text-sm sm:text-base tracking-tight truncate">
-                {isToday ? 'Daily Digital Register' : `Previous Day Register (${selectedDate})`}
+                Previous Day Register ({selectedDate})
               </h3>
               <p className="text-emerald-100 text-xs truncate">
                 Sangurur Comprehensive School • {cohort.name} ({cohort.code}) • {detectedLevelDisplay}
@@ -1095,7 +990,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                 </div>
               </div>
 
-              {/* Register Date Picker (Today or Previous Day, or Previous Training Dates Only when ended) */}
+              {/* Register Date Picker (Previous Training Dates Only) */}
               <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-3.5 sm:p-4 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="text-xs font-bold text-blue-950 uppercase tracking-wider flex items-center space-x-1.5">
@@ -1103,7 +998,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                     <span>
                       {cohortWindow.hasEnded
                         ? `Select Previous Training Date (${cohortWindow.startDate || 'Start'} to ${cohortWindow.endDate})`
-                        : 'Select Register Date (Today or Previous Day)'}
+                        : `Select Previous Session Date (Up to ${cohortWindow.maxAllowedRegisterDate})`}
                     </span>
                   </label>
                   <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
@@ -1143,38 +1038,22 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                         )}
                       </>
                     ) : (
-                      <>
+                      (!cohortWindow.startDate || nairobiYesterday >= cohortWindow.startDate) && (
                         <button
                           type="button"
                           onClick={() => {
-                            setSelectedDate(nairobiToday);
+                            setSelectedDate(nairobiYesterday);
                             setErrorMessage(null);
                           }}
                           className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer ${
-                            selectedDate === nairobiToday
+                            selectedDate === nairobiYesterday
                               ? 'bg-blue-700 text-white border-blue-700'
                               : 'bg-white text-blue-800 border-blue-200 hover:bg-blue-100'
                           }`}
                         >
-                          Today ({nairobiToday})
+                          Yesterday ({nairobiYesterday})
                         </button>
-                        {(!cohortWindow.startDate || nairobiYesterday >= cohortWindow.startDate) && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedDate(nairobiYesterday);
-                              setErrorMessage(null);
-                            }}
-                            className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer ${
-                              selectedDate === nairobiYesterday
-                                ? 'bg-blue-700 text-white border-blue-700'
-                                : 'bg-white text-blue-800 border-blue-200 hover:bg-blue-100'
-                            }`}
-                          >
-                            Yesterday ({nairobiYesterday})
-                          </button>
-                        )}
-                      </>
+                      )
                     )}
                   </div>
                 </div>
@@ -1195,12 +1074,10 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                   />
                   <span className="text-xs text-blue-900 font-medium">
                     {cohortWindow.hasEnded
-                      ? `Training for ${cohort.name} ran from ${cohortWindow.startDate || 'start'} to ${cohortWindow.endDate}. There is no today register (${nairobiToday}); you can only mark or update previous training dates.`
-                      : isToday
-                      ? 'Submitting today’s attendance register (Africa/Nairobi).'
+                      ? `Training for ${cohort.name} ran from ${cohortWindow.startDate || 'start'} to ${cohortWindow.endDate}. Mark or update previous training dates.`
                       : existingForSelectedDate
                       ? `Updating previous day record (${selectedDate}) — you can log or update what area you learned and your understanding level.`
-                      : `Marking missed previous day register (${selectedDate}).`}
+                      : `Marking previous day register (${selectedDate}).`}
                   </span>
                 </div>
 
@@ -1675,7 +1552,7 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
                                             </span>
                                             {isAutoDayMatch && (
                                               <span className="text-[11px] font-extrabold uppercase tracking-wider text-white bg-emerald-700 px-2 py-0.5 rounded-md">
-                                                {isToday ? `Today's Lesson (${dayAlignment.weekday})` : `${dayAlignment.weekday} Lesson`}
+                                                {dayAlignment.weekday} Lesson
                                               </span>
                                             )}
                                           </div>
@@ -2026,14 +1903,12 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
               <div className="bg-emerald-50 border border-emerald-200 p-4 rounded-xl text-center">
                 <Sparkles className="w-8 h-8 text-emerald-600 mx-auto mb-1" />
                 <h4 className="font-extrabold text-slate-900 text-base">
-                  {existingForSelectedDate && !isToday
+                  {existingForSelectedDate
                     ? `Confirm Previous Day Update (${selectedDate})`
                     : `Review Your Register (${selectedDate})`}
                 </h4>
                 <p className="text-sm text-emerald-800">
-                  {isToday
-                    ? 'Please verify before final submission. Only one entry is allowed per day.'
-                    : 'This record will be saved under the selected previous date with full audit logging.'}
+                  This record will be saved under the selected previous date with full audit logging.
                 </p>
               </div>
 
@@ -2156,10 +2031,8 @@ export const DailyRegisterModal: React.FC<DailyRegisterModalProps> = ({
               <span>
                 {submitting
                   ? 'Saving Register...'
-                  : existingForSelectedDate && !isToday
+                  : existingForSelectedDate
                   ? `Update (${selectedDate})`
-                  : isToday
-                  ? 'Submit Today’s Register'
                   : `Submit (${selectedDate})`}
               </span>
               <CheckCircle className="w-4 h-4 text-emerald-200 shrink-0" />

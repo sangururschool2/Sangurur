@@ -132,20 +132,19 @@ export function getCohortTrainingWindow(
     }
   }
 
+  const yesterday = shiftIsoYmd(today, -1);
   const hasEnded = Boolean(endDate && endDate < today);
-  const maxAllowedRegisterDate = endDate && endDate < today ? endDate : today;
+  const maxAllowedRegisterDate =
+    endDate && endDate < yesterday ? endDate : yesterday;
 
   let defaultPreviousRegisterDate: string;
   if (hasEnded && endDate) {
-    defaultPreviousRegisterDate = endDate;
+    defaultPreviousRegisterDate =
+      endDate <= maxAllowedRegisterDate ? endDate : maxAllowedRegisterDate;
+  } else if (startDate && yesterday < startDate) {
+    defaultPreviousRegisterDate = maxAllowedRegisterDate;
   } else {
-    const yesterday = shiftIsoYmd(today, -1);
-    if (startDate && yesterday < startDate) {
-      defaultPreviousRegisterDate = today;
-    } else {
-      defaultPreviousRegisterDate =
-        yesterday <= maxAllowedRegisterDate ? yesterday : maxAllowedRegisterDate;
-    }
+    defaultPreviousRegisterDate = yesterday <= maxAllowedRegisterDate ? yesterday : maxAllowedRegisterDate;
   }
 
   return {
@@ -166,23 +165,24 @@ export function isPreviousHolidayCohort(cohort: Cohort, referenceDateYmd?: strin
 
 export function resolveHistoricalCohortDate(cohort: Cohort, nairobiToday: string): string {
   const window = getCohortTrainingWindow(cohort, nairobiToday);
-  if (window.endDate && window.endDate <= nairobiToday) {
+  const yesterday = shiftIsoYmd(nairobiToday, -1);
+  if (window.endDate && window.endDate < nairobiToday) {
     return window.endDate;
   }
-  if (window.startDate && window.startDate <= nairobiToday) {
-    return window.startDate;
+  if (window.startDate && window.startDate < nairobiToday) {
+    return window.startDate <= yesterday ? yesterday : window.startDate;
   }
   if (matchesHolidayKeyword(cohort, 'april')) {
     const yr = nairobiToday.slice(0, 4);
     const fallback = `${yr}-04-24`;
-    return fallback <= nairobiToday ? fallback : nairobiToday;
+    return fallback < nairobiToday ? fallback : yesterday;
   }
   if (matchesHolidayKeyword(cohort, 'august')) {
     const yr = nairobiToday.slice(0, 4);
     const fallback = `${yr}-08-28`;
-    return fallback <= nairobiToday ? fallback : nairobiToday;
+    return fallback < nairobiToday ? fallback : yesterday;
   }
-  return nairobiToday;
+  return yesterday;
 }
 
 export function inferHolidayTermForCohort(cohort: Pick<Cohort, 'name' | 'code' | 'description' | 'startDate'>): string {
@@ -563,7 +563,7 @@ export function computeLearnerRegisterDaysSummary(
       date: ymd,
       weekday,
       shortWeekday,
-      isToday: ymd === today,
+      isToday: false,
       isMarked: Boolean(existingReg),
       ...(existingReg ? { register: existingReg } : {}),
       ...(matchedWeek?.weekLabel ? { weekLabel: matchedWeek.weekLabel } : {}),

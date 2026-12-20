@@ -13,7 +13,7 @@ import { CurriculumLibraryView } from './components/teacher/CurriculumLibraryVie
 import { AttendanceRegisterView } from './components/teacher/AttendanceRegisterView';
 import { LearningProgressView } from './components/teacher/LearningProgressView';
 import { UnderstandingAnalyticsView } from './components/teacher/UnderstandingAnalyticsView';
-import { ReportsView } from './components/teacher/ReportsView';
+import { ReportsView, ReportType } from './components/teacher/ReportsView';
 import { SettingsView } from './components/teacher/SettingsView';
 import { WeeklyTimetableView } from './components/teacher/WeeklyTimetableView';
 
@@ -29,7 +29,9 @@ import {
   getTeachers,
   getStudentReactions,
   purgeLegacyDemoRecordsIfAdmin,
+  invalidateAllDataCaches,
 } from './services/dataService';
+import { firebaseProjectId, firestoreDatabaseId } from './services/firebase';
 import { isLearnerInCohort } from './utils/cohortUtils';
 import {
   Cohort,
@@ -42,10 +44,10 @@ import {
   Teacher,
   StudentReaction,
 } from './types';
-import { School, Loader2, AlertTriangle, RefreshCw } from 'lucide-react';
+import { School, Loader2, AlertTriangle, RefreshCw, ExternalLink } from 'lucide-react';
 
 const MainApplication: React.FC = () => {
-  const { role, teacherProfile, teacherToken, learnerProfile, loading } = useAuth();
+  const { role, teacherProfile, teacherToken, learnerProfile, firebaseUser, loading } = useAuth();
 
   // Active teacher tab & mobile drawer
   const [currentTab, setCurrentTab] = useState<TeacherTab>('dashboard');
@@ -73,6 +75,7 @@ const MainApplication: React.FC = () => {
   const [learnerCohortFilter, setLearnerCohortFilter] = useState<string>('all');
   const [learnerGenderFilter, setLearnerGenderFilter] = useState<string>('all');
   const [attendanceCohortFilter, setAttendanceCohortFilter] = useState<string>('all');
+  const [reportInitialType, setReportInitialType] = useState<ReportType | undefined>(undefined);
 
   // Learner first-time login modal state
   const [showFirstLoginModal, setShowFirstLoginModal] = useState<boolean>(false);
@@ -99,7 +102,14 @@ const MainApplication: React.FC = () => {
       try {
         if (!hasPurgedLegacyRef.current) {
           hasPurgedLegacyRef.current = true;
-          await purgeLegacyDemoRecordsIfAdmin();
+          try {
+            if (!localStorage.getItem('sdlr_legacy_purged_v1')) {
+              await purgeLegacyDemoRecordsIfAdmin();
+              localStorage.setItem('sdlr_legacy_purged_v1', '1');
+            }
+          } catch {
+            // Ignore localStorage restrictions
+          }
         }
         const hasSchoolWideAccess =
           teacherProfile.role === 'admin' ||
@@ -157,7 +167,7 @@ const MainApplication: React.FC = () => {
           setDataError({
             isQuotaExceeded: true,
             message:
-              'The Firestore database has reached its free daily read limit. Daily quotas reset automatically tomorrow, or you can upgrade the database plan in the Firebase Console.',
+              'The Firestore database has reached its free daily read limit (50,000 read units/day). Quotas reset automatically tomorrow at midnight Pacific Time, or you can upgrade the database plan in the Firebase Console.',
           });
         } else {
           console.error('Error loading initial SDLR data:', err);
@@ -174,6 +184,11 @@ const MainApplication: React.FC = () => {
 
     loadInFlightRef.current = run;
     return run;
+  };
+
+  const handleManualRefresh = () => {
+    invalidateAllDataCaches();
+    return loadSystemData();
   };
 
   const refreshWeeklyTimetables = async () => {
@@ -194,10 +209,10 @@ const MainApplication: React.FC = () => {
   };
 
   useEffect(() => {
-    if (role && role !== 'learner' && teacherProfile?.uid) {
+    if (role && role !== 'learner' && teacherProfile?.uid && firebaseUser?.uid) {
       loadSystemData();
     }
-  }, [role, teacherProfile?.uid]);
+  }, [role, teacherProfile?.uid, firebaseUser?.uid]);
 
   // Loading spinner
   if (loading) {
@@ -334,18 +349,40 @@ const MainApplication: React.FC = () => {
             <div className="mb-6 bg-amber-50 border border-amber-300 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
               <div className="flex items-start space-x-3">
                 <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
-                <div className="text-sm text-amber-950 space-y-1">
+                <div className="text-sm text-amber-950 space-y-1.5">
                   <p className="font-extrabold">
                     {dataError.isQuotaExceeded
                       ? 'Firestore Daily Free Read Quota Reached'
                       : 'Database Connection Notice'}
                   </p>
                   <p className="text-amber-900">{dataError.message}</p>
+                  {dataError.isQuotaExceeded && (
+                    <div className="flex flex-wrap items-center gap-3 pt-1">
+                      <a
+                        href={`https://console.firebase.google.com/project/${firebaseProjectId}/firestore/databases/${firestoreDatabaseId}/data?openUpgradeDialog=true`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-900 hover:bg-amber-950 text-white text-xs font-bold transition"
+                      >
+                        <span>Upgrade Database Plan</span>
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
+                      <a
+                        href="https://firebase.google.com/pricing#cloud-firestore"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-xs font-bold text-amber-900 underline underline-offset-2 hover:text-amber-950"
+                      >
+                        <span>Firestore Pricing Details</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                  )}
                 </div>
               </div>
               <button
                 type="button"
-                onClick={loadSystemData}
+                onClick={handleManualRefresh}
                 disabled={dataLoading}
                 className="py-2 px-3.5 bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white rounded-xl text-xs font-bold inline-flex items-center space-x-1.5 shrink-0 self-start sm:self-auto transition"
               >
@@ -367,6 +404,7 @@ const MainApplication: React.FC = () => {
                   cohorts={cohorts}
                   cohortLevels={cohortLevels}
                   cohortClasses={cohortClasses}
+                  weeklyTimetables={weeklyTimetables}
                   learners={learners}
                   registers={registers}
                   studentReactions={studentReactions}
@@ -381,6 +419,10 @@ const MainApplication: React.FC = () => {
                   onSelectGenderFilter={handleSelectGenderFilterFromDashboard}
                   onOpenCohortRegistry={handleOpenCohortRegistry}
                   onOpenCohortRegister={handleOpenCohortRegister}
+                  onOpenAprilAugustReport={() => {
+                    setReportInitialType('april_august_comparative');
+                    setCurrentTab('reports');
+                  }}
                 />
               )}
 
@@ -492,6 +534,7 @@ const MainApplication: React.FC = () => {
                   learners={learners}
                   registers={registers}
                   studentReactions={studentReactions}
+                  initialReportType={reportInitialType}
                 />
               )}
 

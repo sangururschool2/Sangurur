@@ -228,7 +228,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const data = await readApiJson(res);
         if (!cancelled && sessionVersionRef.current === startGen && data.teacher) {
           if (data.firebaseCustomToken && !auth.currentUser) {
-            signInWithCustomToken(auth, data.firebaseCustomToken).catch(() => {});
+            await signInWithCustomToken(auth, data.firebaseCustomToken).catch(() => {});
+            if (cancelled || sessionVersionRef.current !== startGen) return;
           }
           const nextToken = data.token || saved.token;
           const nextExpiresAt = data.expiresAt || saved.expiresAt;
@@ -319,7 +320,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           }
         } catch (err) {
           if (sessionVersionRef.current !== startGen) return;
-          console.error('Error fetching teacher profile:', err);
+          const msg = err instanceof Error ? err.message : String(err || '');
+          if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('Quota')) {
+            console.warn('Teacher profile sync skipped due to Firestore quota limit.');
+          } else {
+            console.error('Error fetching teacher profile:', err);
+          }
           const isBootstrapAdmin =
             user.email === 'sangururschool10@gmail.com' ||
             user.email === 'sangururschool2@gmail.com';

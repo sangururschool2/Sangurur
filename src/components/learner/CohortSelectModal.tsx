@@ -140,7 +140,7 @@ export const CohortSelectModal: React.FC<CohortSelectModalProps> = ({ onSelected
 
         <div className="p-4 sm:p-6 space-y-4 overflow-y-auto flex-1 min-h-0">
           <div className="text-sm text-slate-600">
-            Welcome back, <strong className="text-slate-900">{learnerProfile?.fullName}</strong>. Please confirm the cohort and class you are registering for today:
+            Welcome back, <strong className="text-slate-900">{learnerProfile?.fullName}</strong>. Please confirm your assigned cohort and class:
           </div>
 
           {error && (

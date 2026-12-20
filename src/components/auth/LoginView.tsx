@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext';
+import { firebaseProjectId, firestoreDatabaseId } from '../../services/firebase';
 import { SchoolLogo } from '../common/SchoolLogo';
 import {
   Lock,
@@ -10,6 +11,7 @@ import {
   AlertCircle,
   Eye,
   EyeOff,
+  ExternalLink,
 } from 'lucide-react';
 
 interface LoginViewProps {
@@ -207,12 +209,56 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLearnerLoginSuccess }) =
           </div>
 
           <div className="relative z-10 px-4 py-4 sm:px-6 sm:py-5 bg-white/85 backdrop-blur-[3px]">
-            {error && (
-              <div className="mb-3 p-2.5 bg-rose-50/95 border border-rose-200 rounded-xl flex items-start space-x-2 text-sm text-rose-800">
-                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                <span className="flex-1 break-words">{error}</span>
-              </div>
-            )}
+            {error && (() => {
+              const isQuotaErr =
+                error.includes('Quota') ||
+                error.includes('RESOURCE_EXHAUSTED') ||
+                error.includes('FIRESTORE_QUOTA_EXCEEDED') ||
+                error.includes('free daily read');
+              if (isQuotaErr) {
+                return (
+                  <div className="mb-3 p-3 bg-amber-50/95 border border-amber-300 rounded-xl text-xs text-amber-950 space-y-2">
+                    <div className="flex items-start space-x-2">
+                      <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                      <div className="space-y-1 flex-1">
+                        <p className="font-extrabold text-amber-950">
+                          Firestore Daily Free Read Quota Reached
+                        </p>
+                        <p className="text-amber-900">
+                          The database has reached its free daily read limit (50,000 read units/day). Quotas reset automatically tomorrow at midnight Pacific Time, or you can upgrade the database plan in the Firebase Console.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 pl-6">
+                      <a
+                        href={`https://console.firebase.google.com/project/${firebaseProjectId}/firestore/databases/${firestoreDatabaseId}/data?openUpgradeDialog=true`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-900 hover:bg-amber-950 text-white font-bold transition"
+                      >
+                        <span>Upgrade Database Plan</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                      <a
+                        href="https://firebase.google.com/pricing#cloud-firestore"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 font-bold text-amber-900 underline underline-offset-2 hover:text-amber-950"
+                      >
+                        <span>Firestore Pricing Details</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                  </div>
+                );
+              }
+              return (
+                <div className="mb-3 p-2.5 bg-rose-50/95 border border-rose-200 rounded-xl flex items-start space-x-2 text-sm text-rose-800">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span className="flex-1 break-words">{error}</span>
+                </div>
+              );
+            })()}
 
             {/* LEARNER LOGIN FORM */}
             {activePortal === 'learner' && (

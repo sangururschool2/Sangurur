@@ -16,6 +16,7 @@ import {
   query,
   where,
   orderBy,
+  limit,
 } from 'firebase/firestore';
 import { teacherFetch } from '../utils/authHeaders';
 import {
@@ -92,17 +93,101 @@ function stripUndefinedDeep<T>(value: T): T {
   return value;
 }
 
-// ----------------- TEACHERS -----------------
+// ----------------- TEACHERS & TARGETED TTL CACHES -----------------
 const REFERENCE_CACHE_TTL_MS = 5 * 60 * 1000;
-let teachersCache: { data: Teacher[]; fetchedAt: number } | null = null;
-let curriculaCache: { data: Curriculum[]; fetchedAt: number } | null = null;
+const DATA_CACHE_TTL_MS = 2 * 60 * 1000;
+
+interface CacheEntry<T> {
+  data: T;
+  fetchedAt: number;
+}
+
+let teachersCache: CacheEntry<Teacher[]> | null = null;
+let curriculaCache: CacheEntry<Curriculum[]> | null = null;
+let hasCheckedSeedCurricula = false;
+let schoolSettingsCache: CacheEntry<SchoolSetting> | null = null;
+let auditLogsCache: CacheEntry<AuditLog[]> | null = null;
+
+const cohortsCache = new Map<string, CacheEntry<Cohort[]>>();
+const learnersCache = new Map<string, CacheEntry<Learner[]>>();
+const cohortLevelsCache = new Map<string, CacheEntry<CohortLevel[]>>();
+const cohortClassesCache = new Map<string, CacheEntry<CohortClass[]>>();
+const dailyRegistersCache = new Map<string, CacheEntry<DailyRegister[]>>();
+const masteryCertsCache = new Map<string, CacheEntry<MasteryCertification[]>>();
+const weeklyTimetablesCache = new Map<string, CacheEntry<WeeklyTimetableEntry[]>>();
+const studentReactionsCache = new Map<string, CacheEntry<StudentReaction[]>>();
+
+function readFreshMapCache<T>(map: Map<string, CacheEntry<T>>, key: string, ttl = DATA_CACHE_TTL_MS): T | null {
+  const entry = map.get(key);
+  if (entry && Date.now() - entry.fetchedAt < ttl) {
+    return entry.data;
+  }
+  return null;
+}
+
+function makeScopeKey(parts: Record<string, unknown>): string {
+  return JSON.stringify(
+    Object.keys(parts)
+      .sort()
+      .reduce<Record<string, unknown>>((acc, k) => {
+        const v = parts[k];
+        if (v !== undefined) acc[k] = Array.isArray(v) ? [...v].sort() : v;
+        return acc;
+      }, {})
+  );
+}
+
+export function invalidateCohortsCache(): void {
+  cohortsCache.clear();
+}
+export function invalidateLearnersCache(): void {
+  learnersCache.clear();
+}
+export function invalidateCohortLevelsCache(): void {
+  cohortLevelsCache.clear();
+}
+export function invalidateCohortClassesCache(): void {
+  cohortClassesCache.clear();
+}
+export function invalidateDailyRegistersCache(): void {
+  dailyRegistersCache.clear();
+}
+export function invalidateMasteryCertificationsCache(): void {
+  masteryCertsCache.clear();
+}
+export function invalidateWeeklyTimetablesCache(): void {
+  weeklyTimetablesCache.clear();
+}
+export function invalidateSchoolSettingsCache(): void {
+  schoolSettingsCache = null;
+}
+export function invalidateAuditLogsCache(): void {
+  auditLogsCache = null;
+}
+export function invalidateStudentReactionsCache(): void {
+  studentReactionsCache.clear();
+}
+export function invalidateAllDataCaches(): void {
+  teachersCache = null;
+  curriculaCache = null;
+  schoolSettingsCache = null;
+  auditLogsCache = null;
+  cohortsCache.clear();
+  learnersCache.clear();
+  cohortLevelsCache.clear();
+  cohortClassesCache.clear();
+  dailyRegistersCache.clear();
+  masteryCertsCache.clear();
+  weeklyTimetablesCache.clear();
+  studentReactionsCache.clear();
+}
 
 export async function getTeachers(): Promise<Teacher[]> {
   if (teachersCache && Date.now() - teachersCache.fetchedAt < REFERENCE_CACHE_TTL_MS) {
     return teachersCache.data;
   }
   try {
-    const snap = await getDocs(collection(db, 'teachers'));
+    const snap = await getDocs(query(collection(db, 'teachers'), limit(200)));
     const list = snap.docs.map((d) => ({ ...d.data(), uid: d.id } as Teacher));
     teachersCache = { data: list, fetchedAt: Date.now() };
     return list;
@@ -142,16 +227,22 @@ export async function getCohorts(
   teacherUid?: string,
   hasSchoolWideAccess: boolean = true
 ): Promise<Cohort[]> {
+  const cacheKey = makeScopeKey({ teacherUid: hasSchoolWideAccess ? 'ALL' : teacherUid, hasSchoolWideAccess });
+  const cached = readFreshMapCache(cohortsCache, cacheKey);
+  if (cached) return cached;
+
   try {
     const q =
       !hasSchoolWideAccess && teacherUid
-        ? query(collection(db, 'cohorts'), where('teacherId', '==', teacherUid))
-        : query(collection(db, 'cohorts'), orderBy('createdAt', 'desc'));
+        ? query(collection(db, 'cohorts'), where('teacherId', '==', teacherUid), limit(200))
+        : query(collection(db, 'cohorts'), orderBy('createdAt', 'desc'), limit(200));
     const snap = await getDocs(q);
-    return snap.docs
+    const list = snap.docs
       .filter((d) => !LEGACY_DEMO_COHORT_IDS.has(d.id))
       .map((d) => ({ ...d.data(), id: d.id } as Cohort))
       .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+    cohortsCache.set(cacheKey, { data: list, fetchedAt: Date.now() });
+    return list;
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, 'cohorts');
     return [];
@@ -169,6 +260,7 @@ export async function createCohort(cohortData: Omit<Cohort, 'id' | 'createdAt'>)
 
   try {
     await setDoc(doc(db, 'cohorts', docId), newCohort);
+    invalidateCohortsCache();
     return newCohort;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `cohorts/${docId}`);
@@ -186,6 +278,7 @@ export async function updateCohort(cohortId: string, updates: Partial<Cohort>): 
         updatedAt: new Date().toISOString(),
       })
     );
+    invalidateCohortsCache();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `cohorts/${cohortId}`);
     throw error;
@@ -205,19 +298,19 @@ export async function deleteCohort(
     // 1. Delete dependent child documents BEFORE deleting the parent cohort document
     // so Firestore security rules evaluating ownsCohort(cohortId) succeed for every child.
     const [classesSnap, levelsSnap, timetablesSnap, membersSnap, learnersSnap] = await Promise.all([
-      getDocs(query(collection(db, 'cohortClasses'), where('cohortId', '==', cohortId))),
-      getDocs(query(collection(db, 'cohortLevels'), where('cohortId', '==', cohortId))),
-      getDocs(query(collection(db, 'weeklyTimetables'), where('cohortId', '==', cohortId))),
-      getDocs(query(collection(db, 'cohortMembers'), where('cohortId', '==', cohortId))),
-      getDocs(query(collection(db, 'learners'), where('assignedCohortIds', 'array-contains', cohortId))),
+      getDocs(query(collection(db, 'cohortClasses'), where('cohortId', '==', cohortId), limit(500))),
+      getDocs(query(collection(db, 'cohortLevels'), where('cohortId', '==', cohortId), limit(200))),
+      getDocs(query(collection(db, 'weeklyTimetables'), where('cohortId', '==', cohortId), limit(500))),
+      getDocs(query(collection(db, 'cohortMembers'), where('cohortId', '==', cohortId), limit(2000))),
+      getDocs(query(collection(db, 'learners'), where('assignedCohortIds', 'array-contains', cohortId), limit(2000))),
     ]);
 
     let deletedRegistersCount = 0;
     if (options?.deleteRegisters) {
       const [regByIdSnap, regByCodeSnap] = await Promise.all([
-        getDocs(query(collection(db, 'dailyRegisters'), where('cohortId', '==', cohortId))).catch(() => null),
+        getDocs(query(collection(db, 'dailyRegisters'), where('cohortId', '==', cohortId), limit(5000))).catch(() => null),
         cohortCode
-          ? getDocs(query(collection(db, 'dailyRegisters'), where('cohortCode', '==', cohortCode))).catch(() => null)
+          ? getDocs(query(collection(db, 'dailyRegisters'), where('cohortCode', '==', cohortCode), limit(5000))).catch(() => null)
           : Promise.resolve(null),
       ]);
       const regRefsMap = new Map<string, (typeof classesSnap.docs)[number]['ref']>();
@@ -281,6 +374,14 @@ export async function deleteCohort(
 
     // 3. Delete the parent cohort document
     await deleteDoc(doc(db, 'cohorts', cohortId));
+    invalidateCohortsCache();
+    invalidateCohortClassesCache();
+    invalidateCohortLevelsCache();
+    invalidateWeeklyTimetablesCache();
+    invalidateLearnersCache();
+    if (options?.deleteRegisters) {
+      invalidateDailyRegistersCache();
+    }
 
     // 4. Record audit trail
     await logAuditEvent({
@@ -314,6 +415,10 @@ export async function getCohortById(cohortId: string): Promise<Cohort | null> {
 
 // ----------------- LEARNERS & MEMBERSHIPS -----------------
 export async function getLearners(scopedCohortIds?: string[]): Promise<Learner[]> {
+  const cacheKey = makeScopeKey({ scopedCohortIds: Array.isArray(scopedCohortIds) ? scopedCohortIds : 'ALL' });
+  const cached = readFreshMapCache(learnersCache, cacheKey);
+  if (cached) return cached;
+
   try {
     const membersPromise = (async () => {
       try {
@@ -321,14 +426,14 @@ export async function getLearners(scopedCohortIds?: string[]): Promise<Learner[]
           if (scopedCohortIds.length === 0) return [];
           const perCohort = await Promise.all(
             scopedCohortIds.map((cid) =>
-              getDocs(query(collection(db, 'cohortMembers'), where('cohortId', '==', cid))).catch(
+              getDocs(query(collection(db, 'cohortMembers'), where('cohortId', '==', cid), limit(1500))).catch(
                 () => null
               )
             )
           );
           return perCohort.flatMap((s) => (s ? s.docs : []));
         }
-        const memSnap = await getDocs(collection(db, 'cohortMembers')).catch(() => null);
+        const memSnap = await getDocs(query(collection(db, 'cohortMembers'), limit(3000))).catch(() => null);
         return memSnap ? memSnap.docs : [];
       } catch {
         return [];
@@ -336,7 +441,7 @@ export async function getLearners(scopedCohortIds?: string[]): Promise<Learner[]
     })();
 
     const [snap, memberDocs] = await Promise.all([
-      getDocs(collection(db, 'learners')),
+      getDocs(query(collection(db, 'learners'), limit(2000))),
       membersPromise,
     ]);
 
@@ -353,7 +458,7 @@ export async function getLearners(scopedCohortIds?: string[]): Promise<Learner[]
       memberCohortsByLearnerId.get(lrId)!.add(cId);
     }
 
-    return snap.docs
+    const list = snap.docs
       .filter((d) => !LEGACY_DEMO_LEARNER_IDS.has(d.id))
       .map((d) => {
         const data = d.data() as Record<string, any>;
@@ -370,6 +475,8 @@ export async function getLearners(scopedCohortIds?: string[]): Promise<Learner[]
           assignedCohortIds: mergedCohorts,
         } as Learner;
       });
+    learnersCache.set(cacheKey, { data: list, fetchedAt: Date.now() });
+    return list;
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, 'learners');
     return [];
@@ -378,7 +485,7 @@ export async function getLearners(scopedCohortIds?: string[]): Promise<Learner[]
 
 export async function getLearnersByCohort(cohortId: string): Promise<Learner[]> {
   try {
-    const memQuery = query(collection(db, 'cohortMembers'), where('cohortId', '==', cohortId));
+    const memQuery = query(collection(db, 'cohortMembers'), where('cohortId', '==', cohortId), limit(1500));
     const memSnap = await getDocs(memQuery);
     const learnerIds = memSnap.docs.map((d) => d.data().learnerId);
 
@@ -416,25 +523,35 @@ export async function getCohortLevels(filters?: {
   cohortId?: string;
   cohortIds?: string[];
 }): Promise<CohortLevel[]> {
+  const cacheKey = makeScopeKey({ cohortId: filters?.cohortId, cohortIds: filters?.cohortIds });
+  const cached = readFreshMapCache(cohortLevelsCache, cacheKey);
+  if (cached) return cached;
+
   try {
     const colRef = collection(db, 'cohortLevels');
     if (filters?.cohortIds && !filters.cohortId) {
       if (filters.cohortIds.length === 0) return [];
       const perCohort = await Promise.all(
         filters.cohortIds.map(async (cid) => {
-          const snap = await getDocs(query(colRef, where('cohortId', '==', cid)));
+          const snap = await getDocs(query(colRef, where('cohortId', '==', cid), limit(100)));
           return snap.docs.map((d) => ({ ...d.data(), id: d.id } as CohortLevel));
         })
       );
-      return perCohort
+      const list = perCohort
         .flat()
         .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
+      cohortLevelsCache.set(cacheKey, { data: list, fetchedAt: Date.now() });
+      return list;
     }
-    const q = filters?.cohortId ? query(colRef, where('cohortId', '==', filters.cohortId)) : colRef;
+    const q = filters?.cohortId
+      ? query(colRef, where('cohortId', '==', filters.cohortId), limit(100))
+      : query(colRef, limit(500));
     const snap = await getDocs(q);
-    return snap.docs
+    const list = snap.docs
       .map((d) => ({ ...d.data(), id: d.id } as CohortLevel))
       .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
+    cohortLevelsCache.set(cacheKey, { data: list, fetchedAt: Date.now() });
+    return list;
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, 'cohortLevels');
     return [];
@@ -457,6 +574,7 @@ export async function createCohortLevel(
   });
   try {
     await setDoc(doc(db, 'cohortLevels', docId), newLevel);
+    invalidateCohortLevelsCache();
     return newLevel;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `cohortLevels/${docId}`);
@@ -476,6 +594,7 @@ export async function updateCohortLevel(
         updatedAt: new Date().toISOString(),
       })
     );
+    invalidateCohortLevelsCache();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `cohortLevels/${levelId}`);
     throw error;
@@ -485,6 +604,7 @@ export async function updateCohortLevel(
 export async function deleteCohortLevel(levelId: string): Promise<void> {
   try {
     await deleteDoc(doc(db, 'cohortLevels', levelId));
+    invalidateCohortLevelsCache();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `cohortLevels/${levelId}`);
     throw error;
@@ -496,31 +616,43 @@ export async function getCohortClasses(filters?: {
   cohortIds?: string[];
   levelId?: string;
 }): Promise<CohortClass[]> {
+  const cacheKey = makeScopeKey({
+    cohortId: filters?.cohortId,
+    cohortIds: filters?.cohortIds,
+    levelId: filters?.levelId,
+  });
+  const cached = readFreshMapCache(cohortClassesCache, cacheKey);
+  if (cached) return cached;
+
   try {
     const colRef = collection(db, 'cohortClasses');
     if (filters?.cohortIds && !filters.cohortId) {
       if (filters.cohortIds.length === 0) return [];
       const perCohort = await Promise.all(
         filters.cohortIds.map(async (cid) => {
-          const snap = await getDocs(query(colRef, where('cohortId', '==', cid)));
+          const snap = await getDocs(query(colRef, where('cohortId', '==', cid), limit(150)));
           return snap.docs.map((d) => ({ ...d.data(), id: d.id } as CohortClass));
         })
       );
-      return perCohort
+      const list = perCohort
         .flat()
         .filter((c) => !filters.levelId || c.levelId === filters.levelId)
         .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
+      cohortClassesCache.set(cacheKey, { data: list, fetchedAt: Date.now() });
+      return list;
     }
     const q = filters?.cohortId
-      ? query(colRef, where('cohortId', '==', filters.cohortId))
+      ? query(colRef, where('cohortId', '==', filters.cohortId), limit(150))
       : filters?.levelId
-      ? query(colRef, where('levelId', '==', filters.levelId))
-      : colRef;
+      ? query(colRef, where('levelId', '==', filters.levelId), limit(150))
+      : query(colRef, limit(500));
     const snap = await getDocs(q);
-    return snap.docs
+    const list = snap.docs
       .map((d) => ({ ...d.data(), id: d.id } as CohortClass))
       .filter((c) => !filters?.levelId || c.levelId === filters.levelId)
       .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
+    cohortClassesCache.set(cacheKey, { data: list, fetchedAt: Date.now() });
+    return list;
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, 'cohortClasses');
     return [];
@@ -546,6 +678,7 @@ export async function createCohortClass(
   });
   try {
     await setDoc(doc(db, 'cohortClasses', docId), newClass);
+    invalidateCohortClassesCache();
     return newClass;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `cohortClasses/${docId}`);
@@ -566,6 +699,7 @@ export async function updateCohortClass(
         updatedAt: new Date().toISOString(),
       })
     );
+    invalidateCohortClassesCache();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `cohortClasses/${classId}`);
     throw error;
@@ -575,6 +709,7 @@ export async function updateCohortClass(
 export async function deleteCohortClass(classId: string): Promise<void> {
   try {
     await deleteDoc(doc(db, 'cohortClasses', classId));
+    invalidateCohortClassesCache();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `cohortClasses/${classId}`);
     throw error;
@@ -632,6 +767,7 @@ export async function assignLearnerToCohort(
     }
 
     await updateDoc(doc(db, 'learners', learner.id), stripUndefinedDeep(learnerUpdates));
+    invalidateLearnersCache();
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, 'cohortMembers');
     throw error;
@@ -652,6 +788,7 @@ export async function removeLearnerFromCohort(cohortId: string, learnerId: strin
         updatedAt: new Date().toISOString(),
       });
     }
+    invalidateLearnersCache();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `cohortMembers/mem_${cohortId}_${learnerId}`);
     throw error;
@@ -664,9 +801,12 @@ export async function getCurricula(): Promise<Curriculum[]> {
     return curriculaCache.data;
   }
   try {
-    const snap = await getDocs(collection(db, 'curricula'));
+    const snap = await getDocs(query(collection(db, 'curricula'), limit(100)));
     if (snap.empty) {
-      await seedCurriculaIfEmpty();
+      if (!hasCheckedSeedCurricula && auth.currentUser) {
+        hasCheckedSeedCurricula = true;
+        await seedCurriculaIfEmpty();
+      }
       curriculaCache = { data: PREDEFINED_CURRICULA, fetchedAt: Date.now() };
       return PREDEFINED_CURRICULA;
     }
@@ -675,7 +815,8 @@ export async function getCurricula(): Promise<Curriculum[]> {
     const missingPredefined = PREDEFINED_CURRICULA.filter((c) => !existingIds.has(c.id));
 
     if (missingPredefined.length > 0) {
-      if (auth.currentUser) {
+      if (!hasCheckedSeedCurricula && auth.currentUser) {
+        hasCheckedSeedCurricula = true;
         for (const curr of missingPredefined) {
           try {
             await setDoc(doc(db, 'curricula', curr.id), stripUndefinedDeep(curr));
@@ -689,6 +830,7 @@ export async function getCurricula(): Promise<Curriculum[]> {
       return merged;
     }
 
+    hasCheckedSeedCurricula = true;
     // Ensure the built-in Upper/Junior/Senior template appears early for quick selection
     const sorted = existingList.sort((a, b) => {
       if (a.id === UPPER_JUNIOR_SENIOR_CURRICULUM_ID) return -1;
@@ -762,6 +904,15 @@ export async function getDailyRegisters(filters?: {
   date?: string;
   learnerDocId?: string;
 }): Promise<DailyRegister[]> {
+  const cacheKey = makeScopeKey({
+    cohortId: filters?.cohortId,
+    cohortIds: filters?.cohortIds,
+    date: filters?.date,
+    learnerDocId: filters?.learnerDocId,
+  });
+  const cached = readFreshMapCache(dailyRegistersCache, cacheKey);
+  if (cached) return cached;
+
   try {
     if (filters?.cohortIds && !filters.cohortId) {
       if (filters.cohortIds.length === 0) {
@@ -776,6 +927,7 @@ export async function getDailyRegisters(filters?: {
           if (filters.learnerDocId) {
             q = query(q, where('learnerDocId', '==', filters.learnerDocId));
           }
+          q = query(q, limit(3000));
           const snap = await getDocs(q);
           return snap.docs
             .filter(
@@ -788,9 +940,11 @@ export async function getDailyRegisters(filters?: {
       );
       const deduped = new Map<string, DailyRegister>();
       perCohort.flat().forEach((r) => deduped.set(r.id, r));
-      return Array.from(deduped.values()).sort((a, b) =>
+      const list = Array.from(deduped.values()).sort((a, b) =>
         (b.timestamp || '').localeCompare(a.timestamp || '')
       );
+      dailyRegistersCache.set(cacheKey, { data: list, fetchedAt: Date.now() });
+      return list;
     }
 
     let q = query(collection(db, 'dailyRegisters'));
@@ -804,6 +958,7 @@ export async function getDailyRegisters(filters?: {
     if (filters?.learnerDocId) {
       q = query(q, where('learnerDocId', '==', filters.learnerDocId));
     }
+    q = query(q, limit(5000));
 
     const snap = await getDocs(q);
     const results = snap.docs
@@ -812,9 +967,11 @@ export async function getDailyRegisters(filters?: {
           !LEGACY_DEMO_REGISTER_IDS.has(d.id) &&
           !LEGACY_DEMO_LEARNER_IDS.has(d.data().learnerDocId)
       )
-      .map((d) => ({ ...d.data(), id: d.id } as DailyRegister));
+      .map((d) => ({ ...d.data(), id: d.id } as DailyRegister))
+      .sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
 
-    return results.sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''));
+    dailyRegistersCache.set(cacheKey, { data: results, fetchedAt: Date.now() });
+    return results;
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, 'dailyRegisters');
     return [];
@@ -846,6 +1003,7 @@ export async function verifyDailyRegister(
 
     const data = await res.json().catch(() => ({}));
     if (res.ok) {
+      invalidateDailyRegistersCache();
       return;
     }
 
@@ -871,6 +1029,7 @@ export async function verifyDailyRegister(
       reviewedBy: teacherId,
       reviewedAt: new Date().toISOString(),
     });
+    invalidateDailyRegistersCache();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `dailyRegisters/${registerId}`);
     throw error;
@@ -916,6 +1075,7 @@ export async function correctAttendance(
 
     const data = await res.json().catch(() => ({}));
     if (res.ok) {
+      invalidateDailyRegistersCache();
       return;
     }
 
@@ -966,6 +1126,7 @@ export async function correctAttendance(
     }
 
     await updateDoc(ref, updatePayload);
+    invalidateDailyRegistersCache();
 
     await logAuditEvent({
       actorId: teacherId,
@@ -995,6 +1156,7 @@ export async function logTeacherAttendanceEntry(
     status: AttendanceStatus;
     didStudy?: boolean;
     nonStudyReason?: string | null;
+    understandingLevel?: UnderstandingLevel | null;
     teacherId: string;
     teacherName: string;
     reason?: string;
@@ -1012,6 +1174,7 @@ export async function logTeacherAttendanceEntry(
 
     const data = await res.json().catch(() => ({}));
     if (res.ok && data.register) {
+      invalidateDailyRegistersCache();
       return data.register as DailyRegister;
     }
 
@@ -1038,9 +1201,20 @@ export async function logTeacherAttendanceEntry(
   const cleanNonStudyReason = isNonStudy
     ? String(entry.nonStudyReason || entry.reason || '').trim().slice(0, 256)
     : undefined;
+  const rawUnderstanding = String(entry.understandingLevel || '').trim();
+  const validUnderstanding: UnderstandingLevel | undefined = ['excellent', 'good', 'fair', 'needs_support'].includes(
+    rawUnderstanding
+  )
+    ? (rawUnderstanding as UnderstandingLevel)
+    : undefined;
 
   if (isNonStudy && !cleanNonStudyReason) {
     throw new Error('Please state the reason why the learner did not study.');
+  }
+
+  const nairobiToday = getNairobiTodayYmd();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(entry.date) || entry.date >= nairobiToday) {
+    throw new Error(`Today's attendance marking (${nairobiToday}) is disabled. Please choose a previous session date before ${nairobiToday}.`);
   }
 
   try {
@@ -1059,10 +1233,10 @@ export async function logTeacherAttendanceEntry(
         getDoc(doc(db, 'cohortMembers', `mem_${entry.cohortId}_${entry.learnerDocId}`)).catch(() => null),
         getDoc(doc(db, 'cohorts', entry.cohortId)).catch(() => null),
         isStudyStatus && !isNonStudy
-          ? getDocs(query(collection(db, 'weeklyTimetables'), where('cohortId', '==', entry.cohortId))).catch(() => null)
+          ? getDocs(query(collection(db, 'weeklyTimetables'), where('cohortId', '==', entry.cohortId), limit(200))).catch(() => null)
           : Promise.resolve(null),
-        getDocs(query(collection(db, 'cohortLevels'), where('cohortId', '==', entry.cohortId))).catch(() => null),
-        getDocs(query(collection(db, 'cohortClasses'), where('cohortId', '==', entry.cohortId))).catch(() => null),
+        getDocs(query(collection(db, 'cohortLevels'), where('cohortId', '==', entry.cohortId), limit(100))).catch(() => null),
+        getDocs(query(collection(db, 'cohortClasses'), where('cohortId', '==', entry.cohortId), limit(150))).catch(() => null),
       ]);
       const learnerData = learnerSnap?.exists() ? ({ ...learnerSnap.data(), id: entry.learnerDocId } as Learner) : null;
       const membership = memSnap?.exists() ? (memSnap.data() as any) : null;
@@ -1085,15 +1259,32 @@ export async function logTeacherAttendanceEntry(
         if (isStudyStatus && !isNonStudy) {
           const aligned = retrieveDayTimetableLesson({ entries: alignedEntries, dateYmd: entry.date });
           if (aligned.primarySlot) {
-            autoMeta.topicId = aligned.primarySlot.id || undefined;
-            autoMeta.topicTitle = aligned.primarySlot.topicTitle?.slice(0, 128) || undefined;
-            autoMeta.learningAreaTitle = aligned.primarySlot.learningArea?.slice(0, 128) || undefined;
-            autoMeta.topicDescription = aligned.primarySlot.practicalActivity?.slice(0, 512) || undefined;
+            const slotTopicId = String(aligned.primarySlot.curriculumTopicId || aligned.primarySlot.id || '').slice(0, 128) || undefined;
+            const slotTopicTitle = aligned.primarySlot.topicTitle?.slice(0, 128) || undefined;
+            const slotAreaTitle = aligned.primarySlot.learningArea?.slice(0, 128) || undefined;
+            const slotDesc = aligned.primarySlot.practicalActivity?.slice(0, 512) || undefined;
+            autoMeta.topicId = slotTopicId;
+            autoMeta.topicTitle = slotTopicTitle;
+            autoMeta.learningAreaTitle = slotAreaTitle;
+            autoMeta.topicDescription = slotDesc;
             if (aligned.matchedWeek) {
               autoMeta.moduleId = aligned.matchedWeek.id;
               autoMeta.moduleTitle = `Week ${aligned.matchedWeek.weekNumber || 1}: ${aligned.primarySlot.dayOfWeek || aligned.weekday}${
                 aligned.primarySlot.timeSlot ? ` (${aligned.primarySlot.timeSlot})` : ''
               }`.slice(0, 128);
+            }
+            if (slotTopicId && slotTopicTitle) {
+              autoMeta.coveredTopics = [
+                {
+                  topicId: slotTopicId,
+                  topicTitle: slotTopicTitle,
+                  learningAreaTitle: slotAreaTitle,
+                  moduleId: autoMeta.moduleId,
+                  moduleTitle: autoMeta.moduleTitle,
+                  topicDescription: slotDesc,
+                  understandingLevel: validUnderstanding ?? null,
+                },
+              ];
             }
           }
         }
@@ -1111,10 +1302,11 @@ export async function logTeacherAttendanceEntry(
       learnerId: entry.learnerId,
       learnerName: entry.learnerName,
       date: entry.date,
-      timestamp: new Date().toISOString(),
+      timestamp: `${entry.date}T08:00:00+03:00`,
       status: entry.status,
       didStudy: isStudyStatus ? !isNonStudy : undefined,
       nonStudyReason: isStudyStatus && isNonStudy ? cleanNonStudyReason : undefined,
+      understandingLevel: isStudyStatus && !isNonStudy ? validUnderstanding : undefined,
       verificationStatus: 'verified',
       teacherNote:
         entry.reason ||
@@ -1125,6 +1317,7 @@ export async function logTeacherAttendanceEntry(
     });
 
     await setDoc(docRef, register);
+    invalidateDailyRegistersCache();
 
     await logAuditEvent({
       actorId: entry.teacherId,
@@ -1163,21 +1356,29 @@ export async function getMasteryCertifications(
   cohortId?: string,
   cohortIds?: string[]
 ): Promise<MasteryCertification[]> {
+  const cacheKey = makeScopeKey({ cohortId, cohortIds });
+  const cached = readFreshMapCache(masteryCertsCache, cacheKey);
+  if (cached) return cached;
+
   try {
     const colRef = collection(db, 'masteryCertifications');
     if (cohortIds && !cohortId) {
       if (cohortIds.length === 0) return [];
       const perCohort = await Promise.all(
         cohortIds.map(async (cid) => {
-          const snap = await getDocs(query(colRef, where('cohortId', '==', cid)));
+          const snap = await getDocs(query(colRef, where('cohortId', '==', cid), limit(500)));
           return snap.docs.map((d) => ({ ...d.data(), id: d.id } as MasteryCertification));
         })
       );
-      return perCohort.flat();
+      const list = perCohort.flat();
+      masteryCertsCache.set(cacheKey, { data: list, fetchedAt: Date.now() });
+      return list;
     }
-    const q = cohortId ? query(colRef, where('cohortId', '==', cohortId)) : colRef;
+    const q = cohortId ? query(colRef, where('cohortId', '==', cohortId), limit(500)) : query(colRef, limit(2000));
     const snap = await getDocs(q);
-    return snap.docs.map((d) => ({ ...d.data(), id: d.id } as MasteryCertification));
+    const list = snap.docs.map((d) => ({ ...d.data(), id: d.id } as MasteryCertification));
+    masteryCertsCache.set(cacheKey, { data: list, fetchedAt: Date.now() });
+    return list;
   } catch (error) {
     console.warn('Could not load mastery certifications:', error);
     return [];
@@ -1205,6 +1406,7 @@ export async function setMasteryCertification(params: {
 
   try {
     await setDoc(doc(db, 'masteryCertifications', certId), record);
+    invalidateMasteryCertificationsCache();
     await logAuditEvent({
       actorId: params.teacherId,
       actorName: params.teacherName,
@@ -1243,7 +1445,7 @@ export async function sendTeacherFeedback(
 
 export async function getFeedbackForLearner(learnerDocId: string): Promise<TeacherFeedback[]> {
   try {
-    const q = query(collection(db, 'teacherFeedback'), where('learnerDocId', '==', learnerDocId));
+    const q = query(collection(db, 'teacherFeedback'), where('learnerDocId', '==', learnerDocId), limit(200));
     const snap = await getDocs(q);
     return snap.docs.map((d) => ({ ...d.data(), id: d.id } as TeacherFeedback));
   } catch (error) {
@@ -1263,16 +1465,23 @@ export async function logAuditEvent(log: Omit<AuditLog, 'id' | 'timestamp'>): Pr
 
   try {
     await setDoc(doc(db, 'auditLogs', docId), item);
+    invalidateAuditLogsCache();
   } catch (error) {
     console.warn('Audit log write error:', error);
   }
 }
 
 export async function getAuditLogs(): Promise<AuditLog[]> {
+  if (auditLogsCache && Date.now() - auditLogsCache.fetchedAt < DATA_CACHE_TTL_MS) {
+    return auditLogsCache.data;
+  }
   try {
-    const snap = await getDocs(collection(db, 'auditLogs'));
+    const snap = await getDocs(
+      query(collection(db, 'auditLogs'), orderBy('timestamp', 'desc'), limit(50))
+    );
     const logs = snap.docs.map((d) => ({ ...d.data(), id: d.id } as AuditLog));
-    return logs.sort((a, b) => b.timestamp.localeCompare(a.timestamp)).slice(0, 50);
+    auditLogsCache = { data: logs, fetchedAt: Date.now() };
+    return logs;
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, 'auditLogs');
     return [];
@@ -1281,6 +1490,10 @@ export async function getAuditLogs(): Promise<AuditLog[]> {
 
 // ----------------- SCHOOL SETTINGS -----------------
 export async function getSchoolSettings(): Promise<SchoolSetting> {
+  if (schoolSettingsCache && Date.now() - schoolSettingsCache.fetchedAt < REFERENCE_CACHE_TTL_MS) {
+    return schoolSettingsCache.data;
+  }
+
   const defaultSettings: SchoolSetting = {
     id: 'school_config',
     schoolName: 'Sangurur Comprehensive School',
@@ -1297,16 +1510,20 @@ export async function getSchoolSettings(): Promise<SchoolSetting> {
     const snap = await getDoc(configRef);
     if (!snap.exists()) {
       await setDoc(configRef, defaultSettings);
+      schoolSettingsCache = { data: defaultSettings, fetchedAt: Date.now() };
       return defaultSettings;
     }
     const existing = snap.data() as SchoolSetting;
     if ((existing.schoolMotto || '').trim().toUpperCase() === 'STRIVE TO RISE') {
       await updateDoc(configRef, { schoolMotto: 'THINK, CODE, CHANGE THE WORLD' });
-      return { ...existing, schoolMotto: 'THINK, CODE, CHANGE THE WORLD' };
+      const updated = { ...existing, schoolMotto: 'THINK, CODE, CHANGE THE WORLD' };
+      schoolSettingsCache = { data: updated, fetchedAt: Date.now() };
+      return updated;
     }
+    schoolSettingsCache = { data: existing, fetchedAt: Date.now() };
     return existing;
   } catch (e) {
-    return defaultSettings;
+    return schoolSettingsCache?.data || defaultSettings;
   }
 }
 
@@ -1316,6 +1533,7 @@ export async function updateSchoolSettings(
 ): Promise<void> {
   try {
     await updateDoc(doc(db, 'schoolSettings', 'school_config'), stripUndefinedDeep(updates));
+    invalidateSchoolSettingsCache();
     await logAuditEvent({
       actorId: actor?.uid || 'teacher_staff',
       actorName: actor?.fullName || 'School Administrator',
@@ -1346,6 +1564,14 @@ export async function getWeeklyTimetables(filters?: {
   cohortIds?: string[];
   classId?: string;
 }): Promise<WeeklyTimetableEntry[]> {
+  const cacheKey = makeScopeKey({
+    cohortId: filters?.cohortId,
+    cohortIds: filters?.cohortIds,
+    classId: filters?.classId,
+  });
+  const cached = readFreshMapCache(weeklyTimetablesCache, cacheKey);
+  if (cached) return cached;
+
   try {
     const colRef = collection(db, 'weeklyTimetables');
     let items: WeeklyTimetableEntry[] = [];
@@ -1354,13 +1580,15 @@ export async function getWeeklyTimetables(filters?: {
       if (filters.cohortIds.length === 0) return [];
       const perCohort = await Promise.all(
         filters.cohortIds.map(async (cid) => {
-          const snap = await getDocs(query(colRef, where('cohortId', '==', cid)));
+          const snap = await getDocs(query(colRef, where('cohortId', '==', cid), limit(150)));
           return snap.docs.map((d) => ({ ...d.data(), id: d.id } as WeeklyTimetableEntry));
         })
       );
       items = perCohort.flat();
     } else {
-      const q = filters?.cohortId ? query(colRef, where('cohortId', '==', filters.cohortId)) : colRef;
+      const q = filters?.cohortId
+        ? query(colRef, where('cohortId', '==', filters.cohortId), limit(150))
+        : query(colRef, limit(500));
       const snap = await getDocs(q);
       items = snap.docs.map((d) => ({ ...d.data(), id: d.id } as WeeklyTimetableEntry));
     }
@@ -1369,10 +1597,12 @@ export async function getWeeklyTimetables(filters?: {
       items = items.filter((item) => item.classId === filters.classId);
     }
 
-    return items.sort((a, b) => {
+    const sorted = items.sort((a, b) => {
       if (a.startDate !== b.startDate) return a.startDate.localeCompare(b.startDate);
       return (a.weekNumber || 0) - (b.weekNumber || 0);
     });
+    weeklyTimetablesCache.set(cacheKey, { data: sorted, fetchedAt: Date.now() });
+    return sorted;
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, 'weeklyTimetables');
     return [];
@@ -1405,6 +1635,7 @@ export async function createWeeklyTimetableEntry(
 
   try {
     await setDoc(doc(db, 'weeklyTimetables', docId), newEntry);
+    invalidateWeeklyTimetablesCache();
     return newEntry;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `weeklyTimetables/${docId}`);
@@ -1425,6 +1656,7 @@ export async function updateWeeklyTimetableEntry(
         updatedAt: new Date().toISOString(),
       })
     );
+    invalidateWeeklyTimetablesCache();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `weeklyTimetables/${entryId}`);
     throw error;
@@ -1434,6 +1666,7 @@ export async function updateWeeklyTimetableEntry(
 export async function deleteWeeklyTimetableEntry(entryId: string): Promise<void> {
   try {
     await deleteDoc(doc(db, 'weeklyTimetables', entryId));
+    invalidateWeeklyTimetablesCache();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `weeklyTimetables/${entryId}`);
     throw error;
@@ -1558,10 +1791,9 @@ async function hashPasswordBrowser(password: string, salt: string): Promise<stri
 }
 
 async function getNextLearnerDigitalIdsDirect(count: number): Promise<string[]> {
-  const snap = await getDocs(collection(db, 'learners'));
+  const existing = await getLearners();
   let maxSeq = 0;
-  snap.docs.forEach((d) => {
-    const data = d.data();
+  existing.forEach((data) => {
     const idStr = String(data.digitalId || data.learnerId || data.username || '');
     const match = idStr.match(/^SG-LRN-2026-(\d+)$/i) || idStr.match(/(\d+)$/);
     if (match) {
@@ -1634,47 +1866,12 @@ export async function createLearnerDirect(params: {
     const rawCustomId = params.customDigitalId ? params.customDigitalId.trim() : '';
     const normalizedCustomId = normalizeDigitalIdLookup(rawCustomId);
 
-    const [allCohortsSnap, allLearnersSnap, allCohortMembersSnap] = await Promise.all([
-      getDocs(collection(db, 'cohorts')),
-      getDocs(collection(db, 'learners')),
-      getDocs(collection(db, 'cohortMembers')).catch(() => null),
+    const [cohortsListRaw, existingLearnersListRaw] = await Promise.all([
+      getCohorts(params.teacherId, true),
+      getLearners(),
     ]);
-
-    const cohortsList: MatchableCohort[] = allCohortsSnap.docs.map((c) => ({
-      id: c.id,
-      ...(c.data() as Record<string, any>),
-    }));
-
-    const memberCohortsByLearnerId = new Map<string, Set<string>>();
-    if (allCohortMembersSnap) {
-      for (const memDoc of allCohortMembersSnap.docs) {
-        const mem = memDoc.data() as Record<string, any>;
-        if (mem.status === 'removed') continue;
-        const lrId = String(mem.learnerId || '').trim();
-        const cId = String(mem.cohortId || '').trim();
-        if (!lrId || !cId) continue;
-        if (!memberCohortsByLearnerId.has(lrId)) {
-          memberCohortsByLearnerId.set(lrId, new Set<string>());
-        }
-        memberCohortsByLearnerId.get(lrId)!.add(cId);
-      }
-    }
-
-    const existingLearnersList: Array<MatchableLearner & Record<string, any>> = allLearnersSnap.docs.map((l) => {
-      const data = l.data() as Record<string, any>;
-      const docCohorts = Array.isArray(data.assignedCohortIds)
-        ? data.assignedCohortIds.filter(Boolean).map((c: any) => String(c))
-        : [];
-      const memCohorts = memberCohortsByLearnerId.get(l.id);
-      const mergedCohorts = memCohorts
-        ? Array.from(new Set([...docCohorts, ...Array.from(memCohorts)]))
-        : docCohorts;
-      return {
-        id: l.id,
-        ...data,
-        assignedCohortIds: mergedCohorts,
-      };
-    }) as any;
+    const cohortsList: MatchableCohort[] = cohortsListRaw as any;
+    const existingLearnersList: Array<MatchableLearner & Record<string, any>> = existingLearnersListRaw as any;
 
     const matchResult = findMatchingExistingLearner({
       incoming: {
@@ -1709,10 +1906,7 @@ export async function createLearnerDirect(params: {
     const extraCohortIdsToEnroll = targetCohortIds.filter((cid) => cid !== String(params.cohortId).trim());
     let allClassesForExtraCohorts: CohortClass[] = [];
     if (extraCohortIdsToEnroll.length > 0) {
-      const clsSnap = await getDocs(collection(db, 'cohortClasses')).catch(() => null);
-      if (clsSnap) {
-        allClassesForExtraCohorts = clsSnap.docs.map((d) => ({ ...d.data(), id: d.id } as CohortClass));
-      }
+      allClassesForExtraCohorts = await getCohortClasses({ cohortIds: extraCohortIdsToEnroll }).catch(() => []);
     }
 
     if (matchResult.matchedLearner) {
@@ -1804,6 +1998,7 @@ export async function createLearnerDirect(params: {
         });
       }
 
+      invalidateLearnersCache();
       await logAuditEvent({
         actorId: params.teacherId,
         actorName: params.teacherName,
@@ -1904,6 +2099,7 @@ export async function createLearnerDirect(params: {
       });
     }
 
+    invalidateLearnersCache();
     await logAuditEvent({
       actorId: params.teacherId,
       actorName: params.teacherName,
@@ -1990,48 +2186,14 @@ export async function bulkImportLearnersDirect(params: {
       throw new Error('No valid learner rows found in upload.');
     }
 
-    const [allCohortsSnap, allLearnersSnap, allCohortMembersSnap] = await Promise.all([
-      getDocs(collection(db, 'cohorts')),
-      getDocs(collection(db, 'learners')),
-      getDocs(collection(db, 'cohortMembers')),
+    const [cohortsListRaw, workingLearnersRaw] = await Promise.all([
+      getCohorts(params.teacherId, true),
+      getLearners(),
     ]);
 
-    const cohortsList: MatchableCohort[] = allCohortsSnap.docs.map((c) => ({
-      id: c.id,
-      ...(c.data() as Record<string, any>),
-    }));
-
-    // Hydrate active cohortMembers into assignedCohortIds so checks against the
-    // Nov/Dec Bootcamp student registry (and April/August) are always complete.
-    const memberCohortsByLearnerId = new Map<string, Set<string>>();
-    for (const memDoc of allCohortMembersSnap.docs) {
-      const mem = memDoc.data() as Record<string, any>;
-      if (mem.status === 'removed') continue;
-      const lrId = String(mem.learnerId || '').trim();
-      const cId = String(mem.cohortId || '').trim();
-      if (!lrId || !cId) continue;
-      if (!memberCohortsByLearnerId.has(lrId)) {
-        memberCohortsByLearnerId.set(lrId, new Set<string>());
-      }
-      memberCohortsByLearnerId.get(lrId)!.add(cId);
-    }
-
+    const cohortsList: MatchableCohort[] = cohortsListRaw as any;
     type WorkingLearner = MatchableLearner & Record<string, any> & { __pendingNewIndex?: number };
-    const workingLearners: WorkingLearner[] = allLearnersSnap.docs.map((l) => {
-      const data = l.data() as Record<string, any>;
-      const docCohorts = Array.isArray(data.assignedCohortIds)
-        ? data.assignedCohortIds.filter(Boolean).map((c: any) => String(c))
-        : [];
-      const memCohorts = memberCohortsByLearnerId.get(l.id);
-      const mergedCohorts = memCohorts
-        ? Array.from(new Set([...docCohorts, ...Array.from(memCohorts)]))
-        : docCohorts;
-      return {
-        id: l.id,
-        ...data,
-        assignedCohortIds: mergedCohorts,
-      };
-    }) as any;
+    const workingLearners: WorkingLearner[] = workingLearnersRaw.map((l) => ({ ...l })) as any;
 
     type PlannedOp =
       | {
@@ -2305,6 +2467,7 @@ export async function bulkImportLearnersDirect(params: {
     const novDecMatchedCount = updatedList.filter((u: any) => Boolean(u.inNovDecRegistry)).length;
     const novDecCohort = cohortsList.find((c) => isCohortNovDec(c)) || null;
 
+    invalidateLearnersCache();
     await logAuditEvent({
       actorId: params.teacherId,
       actorName: params.teacherName,
@@ -2553,6 +2716,7 @@ export async function updateLearnerDirect(params: {
       }
     }
 
+    invalidateLearnersCache();
     await logAuditEvent({
       actorId: params.teacherId,
       actorName: params.teacherName,
@@ -2598,10 +2762,10 @@ export async function deleteLearnerDirect(params: {
     const existingLearner = snap.data() as Record<string, any>;
 
     const [memberSnap, regSnap, fbSnap, certSnap] = await Promise.all([
-      getDocs(query(collection(db, 'cohortMembers'), where('learnerId', '==', params.learnerId))).catch(() => null),
-      getDocs(query(collection(db, 'dailyRegisters'), where('learnerDocId', '==', params.learnerId))).catch(() => null),
-      getDocs(query(collection(db, 'teacherFeedback'), where('learnerDocId', '==', params.learnerId))).catch(() => null),
-      getDocs(query(collection(db, 'masteryCertifications'), where('learnerId', '==', params.learnerId))).catch(() => null),
+      getDocs(query(collection(db, 'cohortMembers'), where('learnerId', '==', params.learnerId), limit(100))).catch(() => null),
+      getDocs(query(collection(db, 'dailyRegisters'), where('learnerDocId', '==', params.learnerId), limit(1000))).catch(() => null),
+      getDocs(query(collection(db, 'teacherFeedback'), where('learnerDocId', '==', params.learnerId), limit(500))).catch(() => null),
+      getDocs(query(collection(db, 'masteryCertifications'), where('learnerId', '==', params.learnerId), limit(500))).catch(() => null),
     ]);
 
     const cleanupOps: Promise<void>[] = [];
@@ -2612,6 +2776,9 @@ export async function deleteLearnerDirect(params: {
     await Promise.all(cleanupOps);
 
     await deleteDoc(learnerRef);
+    invalidateLearnersCache();
+    invalidateDailyRegistersCache();
+    invalidateMasteryCertificationsCache();
 
     await logAuditEvent({
       actorId: params.teacherId,
@@ -2663,16 +2830,15 @@ export async function bulkUploadHistoricalAttendanceDirect(params: {
   }
 
   try {
-    const [cohortsSnap, learnersSnap] = await Promise.all([
-      getDocs(collection(db, 'cohorts')),
-      getDocs(collection(db, 'learners')),
+    const [cohortsList, learnersList] = await Promise.all([
+      getCohorts(params.teacherId, true),
+      getLearners(),
     ]);
 
     const cohortsById = new Map<string, Cohort>();
     const cohortsByCode = new Map<string, Cohort>();
-    cohortsSnap.docs.forEach((d) => {
-      const c = { ...d.data(), id: d.id } as Cohort;
-      cohortsById.set(d.id, c);
+    cohortsList.forEach((c) => {
+      cohortsById.set(c.id, c);
       if (c.code) cohortsByCode.set(String(c.code).trim().toUpperCase(), c);
     });
 
@@ -2681,7 +2847,6 @@ export async function bulkUploadHistoricalAttendanceDirect(params: {
       throw new Error('Selected target cohort was not found.');
     }
 
-    const learnersList = learnersSnap.docs.map((d) => ({ ...d.data(), id: d.id } as Learner));
     const learnersByDigitalId = new Map<string, Learner>();
     learnersList.forEach((l) => {
       [l.digitalId, l.learnerId, l.username, l.id].filter(Boolean).forEach((k) => {
@@ -2709,8 +2874,8 @@ export async function bulkUploadHistoricalAttendanceDirect(params: {
         errors.push(`Row ${rowNum}: Invalid date "${dateStr}". Expected YYYY-MM-DD.`);
         continue;
       }
-      if (dateStr > nairobiToday) {
-        errors.push(`Row ${rowNum}: Date ${dateStr} is in the future (today is ${nairobiToday}).`);
+      if (dateStr >= nairobiToday) {
+        errors.push(`Row ${rowNum}: Today (${nairobiToday}) and future dates are disabled. Only previous session dates before ${nairobiToday} can be uploaded.`);
         continue;
       }
 
@@ -2832,6 +2997,7 @@ export async function bulkUploadHistoricalAttendanceDirect(params: {
 
     const sortedDates = Array.from(uploadedDates).sort();
     if (createdCount > 0 || updatedCount > 0) {
+      invalidateDailyRegistersCache();
       await logAuditEvent({
         actorId: params.teacherId,
         actorName: params.teacherName,
@@ -2921,6 +3087,7 @@ export async function markBatchAttendance(
 
     const data = await res.json().catch(() => ({}));
     if (res.ok && data.success) {
+      invalidateDailyRegistersCache();
       return {
         createdCount: Number(data.createdCount || 0),
         updatedCount: Number(data.updatedCount || 0),
@@ -2952,8 +3119,8 @@ export async function markBatchAttendance(
   }
 
   const nairobiToday = getNairobiTodayYmd();
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(params.date) || params.date > nairobiToday) {
-    throw new Error(`Register date must be a valid date on or before ${nairobiToday}.`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(params.date) || params.date >= nairobiToday) {
+    throw new Error(`Today's attendance marking (${nairobiToday}) is disabled. Register date must be a valid previous date before ${nairobiToday}.`);
   }
 
   const cleanTopic = params.topicTitle ? params.topicTitle.trim().slice(0, 128) : null;
@@ -2975,14 +3142,51 @@ export async function markBatchAttendance(
   const errors: string[] = [];
 
   try {
-    const [cohortSnap, memberSnap, ttSnap, levelSnap, classSnap] = await Promise.all([
+    const [cohortSnap, learnersSnap, memberSnap, ttSnap, levelSnap, classSnap, existingRegsSnap] = await Promise.all([
       getDoc(doc(db, 'cohorts', params.cohortId)).catch(() => null),
-      getDocs(query(collection(db, 'cohortMembers'), where('cohortId', '==', params.cohortId))).catch(() => null),
-      getDocs(query(collection(db, 'weeklyTimetables'), where('cohortId', '==', params.cohortId))).catch(() => null),
-      getDocs(query(collection(db, 'cohortLevels'), where('cohortId', '==', params.cohortId))).catch(() => null),
-      getDocs(query(collection(db, 'cohortClasses'), where('cohortId', '==', params.cohortId))).catch(() => null),
+      getDocs(query(collection(db, 'learners'), where('assignedCohortIds', 'array-contains', params.cohortId), limit(1500))).catch(() => null),
+      getDocs(query(collection(db, 'cohortMembers'), where('cohortId', '==', params.cohortId), limit(1500))).catch(() => null),
+      getDocs(query(collection(db, 'weeklyTimetables'), where('cohortId', '==', params.cohortId), limit(200))).catch(() => null),
+      getDocs(query(collection(db, 'cohortLevels'), where('cohortId', '==', params.cohortId), limit(100))).catch(() => null),
+      getDocs(query(collection(db, 'cohortClasses'), where('cohortId', '==', params.cohortId), limit(150))).catch(() => null),
+      getDocs(
+        query(
+          collection(db, 'dailyRegisters'),
+          where('cohortId', '==', params.cohortId),
+          where('date', '==', params.date),
+          limit(1500)
+        )
+      ).catch(() => null),
     ]);
     const cohortObj = cohortSnap?.exists() ? ({ ...cohortSnap.data(), id: params.cohortId } as Cohort) : null;
+    const learnersById = new Map<string, Learner>();
+    learnersSnap?.docs.forEach((d) => {
+      learnersById.set(d.id, { ...(d.data() as any), id: d.id } as Learner);
+    });
+    const missingLearnerIds = Array.from(
+      new Set(params.entries.map((e) => e.learnerDocId).filter((id) => id && !learnersById.has(id)))
+    );
+    if (missingLearnerIds.length > 0) {
+      const extraSnaps = await Promise.all(
+        missingLearnerIds.map((id) => getDoc(doc(db, 'learners', id)).catch(() => null))
+      );
+      extraSnaps.forEach((s) => {
+        if (s?.exists()) {
+          learnersById.set(s.id, { ...(s.data() as any), id: s.id } as Learner);
+        }
+      });
+    }
+
+    const existingByDocId = new Map<string, DailyRegister>();
+    const existingByLearnerId = new Map<string, DailyRegister>();
+    existingRegsSnap?.docs.forEach((d) => {
+      const data = { ...(d.data() as any), id: d.id } as DailyRegister;
+      existingByDocId.set(d.id, data);
+      if (data.learnerDocId) {
+        existingByLearnerId.set(String(data.learnerDocId), data);
+      }
+    });
+
     const memberByLearnerId = new Map<string, any>();
     memberSnap?.docs.forEach((d) => {
       const md = d.data() || {};
@@ -2993,6 +3197,9 @@ export async function markBatchAttendance(
     const allTtEntries = ttSnap ? ttSnap.docs.map((d) => ({ ...d.data(), id: d.id } as WeeklyTimetableEntry)) : [];
     const cohortLevelsList = levelSnap ? levelSnap.docs.map((d) => ({ ...d.data(), id: d.id } as CohortLevel)) : [];
     const cohortClassesList = classSnap ? classSnap.docs.map((d) => ({ ...d.data(), id: d.id } as CohortClass)) : [];
+
+    type BatchOp = { mode: 'set' | 'update'; docId: string; data: Record<string, any> };
+    const batchOps: BatchOp[] = [];
 
     for (const item of params.entries) {
       const isStudyStatus = item.status === 'present' || item.status === 'late';
@@ -3013,8 +3220,7 @@ export async function markBatchAttendance(
         continue;
       }
 
-      const learnerSnap = await getDoc(doc(db, 'learners', item.learnerDocId)).catch(() => null);
-      const learnerData = learnerSnap?.exists() ? ({ ...learnerSnap.data(), id: item.learnerDocId } as Learner) : null;
+      const learnerData = learnersById.get(item.learnerDocId) || null;
       const membership = memberByLearnerId.get(item.learnerDocId) || null;
       const { entries: learnerTtEntries, resolution } = filterTimetableEntriesForLearner({
         entries: allTtEntries,
@@ -3034,21 +3240,19 @@ export async function markBatchAttendance(
         resolution.resolvedClass?.name || membership?.className || learnerData?.className || resolution.tierLabel || undefined;
       const useAutoSlot = isStudyStatus && entryDidStudy && !cleanTopic && Boolean(autoSlot);
 
-      const docId = `reg_${params.cohortId}_${item.learnerDocId}_${params.date}`;
-      const regRef = doc(db, 'dailyRegisters', docId);
-      const existingSnap = await getDoc(regRef);
+      const defaultDocId = `reg_${params.cohortId}_${item.learnerDocId}_${params.date}`;
+      const existingData = existingByDocId.get(defaultDocId) || existingByLearnerId.get(item.learnerDocId) || null;
       const noteText = item.teacherNote
         ? item.teacherNote.trim().slice(0, 1024)
         : !entryDidStudy
         ? `Teacher marked ${item.status} — Did not study (${entryNonStudyReason})`
         : `Teacher marked ${item.status} (Batch Roll Call)`;
 
-      if (existingSnap.exists()) {
+      if (existingData) {
         if (mode === 'skip') {
           skippedCount++;
           continue;
         }
-        const existingData = existingSnap.data() as DailyRegister;
         const prevHistory = Array.isArray(existingData.correctionHistory)
           ? existingData.correctionHistory
           : [];
@@ -3066,52 +3270,53 @@ export async function markBatchAttendance(
             ? validUnderstanding ?? existingData.understandingLevel ?? null
             : null;
 
-        await updateDoc(regRef, {
-          cohortId: params.cohortId,
-          cohortCode: params.cohortCode || 'COHORT',
-          levelId: existingData.levelId ?? resolvedLevelId ?? null,
-          levelName: existingData.levelName ?? resolvedLevelName ?? null,
-          classId: existingData.classId ?? resolvedClassId ?? null,
-          className: existingData.className ?? resolvedClassName ?? null,
-          learnerDocId: item.learnerDocId,
-          learnerId: item.learnerId,
-          learnerName: item.learnerName,
-          date: params.date,
-          status: item.status,
-          didStudy: isStudyStatus ? entryDidStudy : null,
-          nonStudyReason: isStudyStatus && !entryDidStudy ? entryNonStudyReason ?? null : null,
-          verificationStatus: 'corrected',
-          topicId:
-            isStudyStatus && !entryDidStudy
-              ? null
-              : existingData.topicId ?? (useAutoSlot ? autoSlot!.id || null : null),
-          topicTitle:
-            isStudyStatus && !entryDidStudy
-              ? null
-              : cleanTopic ?? existingData.topicTitle ?? (useAutoSlot ? autoSlot!.topicTitle?.slice(0, 128) || null : null),
-          learningAreaTitle:
-            isStudyStatus && !entryDidStudy
-              ? null
-              : existingData.learningAreaTitle ?? (useAutoSlot ? autoSlot!.learningArea?.slice(0, 128) || null : null),
-          topicDescription:
-            isStudyStatus && !entryDidStudy
-              ? null
-              : existingData.topicDescription ?? (useAutoSlot ? autoSlot!.practicalActivity?.slice(0, 512) || null : null),
-          understandingLevel: resolvedUnderstanding,
-          teacherNote: noteText,
-          reviewedBy: params.teacherId,
-          reviewedAt: nowIso,
-          correctionHistory: [...prevHistory, correctionEntry],
+        // Only update fields allowed by isValidTeacherRegisterUpdate in firestore.rules
+        batchOps.push({
+          mode: 'update',
+          docId: existingData.id,
+          data: {
+            cohortCode: params.cohortCode || 'COHORT',
+            learnerId: item.learnerId,
+            learnerName: item.learnerName,
+            status: item.status,
+            didStudy: isStudyStatus ? entryDidStudy : null,
+            nonStudyReason: isStudyStatus && !entryDidStudy ? entryNonStudyReason ?? null : null,
+            verificationStatus: 'corrected',
+            topicTitle:
+              isStudyStatus && !entryDidStudy
+                ? null
+                : cleanTopic ?? existingData.topicTitle ?? (useAutoSlot ? autoSlot!.topicTitle?.slice(0, 128) || null : null),
+            understandingLevel: resolvedUnderstanding,
+            teacherNote: noteText,
+            reviewedBy: params.teacherId,
+            reviewedAt: nowIso,
+            correctionHistory: [...prevHistory, correctionEntry],
+          },
         });
         updatedCount++;
         if (isStudyStatus && entryDidStudy && validUnderstanding) {
           understandingCounts[validUnderstanding] += 1;
         }
       } else {
-        await setDoc(
-          regRef,
-          stripUndefinedDeep<DailyRegister>({
-            id: docId,
+        const slotTopicId = useAutoSlot ? String(autoSlot!.curriculumTopicId || autoSlot!.id || '').slice(0, 128) || undefined : undefined;
+        const slotTopicTitle = useAutoSlot ? autoSlot!.topicTitle?.slice(0, 128) || undefined : undefined;
+        const slotAreaTitle = useAutoSlot ? autoSlot!.learningArea?.slice(0, 128) || undefined : undefined;
+        const slotDesc = useAutoSlot ? autoSlot!.practicalActivity?.slice(0, 512) || undefined : undefined;
+        const slotModuleId = useAutoSlot && alignedDay.matchedWeek ? alignedDay.matchedWeek.id : undefined;
+        const slotModuleTitle =
+          useAutoSlot && alignedDay.matchedWeek
+            ? `Week ${alignedDay.matchedWeek.weekNumber || 1}: ${autoSlot!.dayOfWeek || alignedDay.weekday}${
+                autoSlot!.timeSlot ? ` (${autoSlot!.timeSlot})` : ''
+              }`.slice(0, 128)
+            : undefined;
+        const resolvedUnderstanding =
+          isStudyStatus && entryDidStudy ? validUnderstanding ?? undefined : undefined;
+
+        batchOps.push({
+          mode: 'set',
+          docId: defaultDocId,
+          data: stripUndefinedDeep<DailyRegister>({
+            id: defaultDocId,
             cohortId: params.cohortId,
             cohortCode: params.cohortCode || 'COHORT',
             levelId: resolvedLevelId,
@@ -3127,33 +3332,52 @@ export async function markBatchAttendance(
             didStudy: isStudyStatus ? entryDidStudy : undefined,
             nonStudyReason: isStudyStatus && !entryDidStudy ? entryNonStudyReason : undefined,
             verificationStatus: 'verified',
-            topicId: useAutoSlot ? autoSlot!.id || undefined : undefined,
-            topicTitle:
-              isStudyStatus && !entryDidStudy
-                ? undefined
-                : cleanTopic ?? (useAutoSlot ? autoSlot!.topicTitle?.slice(0, 128) || undefined : undefined),
-            learningAreaTitle: useAutoSlot ? autoSlot!.learningArea?.slice(0, 128) || undefined : undefined,
-            topicDescription: useAutoSlot ? autoSlot!.practicalActivity?.slice(0, 512) || undefined : undefined,
-            understandingLevel:
-              isStudyStatus && entryDidStudy ? validUnderstanding ?? undefined : undefined,
-            moduleId: useAutoSlot && alignedDay.matchedWeek ? alignedDay.matchedWeek.id : undefined,
-            moduleTitle:
-              useAutoSlot && alignedDay.matchedWeek
-                ? `Week ${alignedDay.matchedWeek.weekNumber || 1}: ${autoSlot!.dayOfWeek || alignedDay.weekday}${
-                    autoSlot!.timeSlot ? ` (${autoSlot!.timeSlot})` : ''
-                  }`.slice(0, 128)
+            topicId: slotTopicId,
+            topicTitle: isStudyStatus && !entryDidStudy ? undefined : cleanTopic ?? slotTopicTitle,
+            learningAreaTitle: slotAreaTitle,
+            topicDescription: slotDesc,
+            coveredTopics:
+              useAutoSlot && slotTopicId && slotTopicTitle
+                ? [
+                    {
+                      topicId: slotTopicId,
+                      topicTitle: slotTopicTitle,
+                      learningAreaTitle: slotAreaTitle,
+                      moduleId: slotModuleId,
+                      moduleTitle: slotModuleTitle,
+                      topicDescription: slotDesc,
+                      understandingLevel: resolvedUnderstanding ?? null,
+                    },
+                  ]
                 : undefined,
+            understandingLevel: resolvedUnderstanding,
+            moduleId: slotModuleId,
+            moduleTitle: slotModuleTitle,
             teacherNote: noteText,
             reviewedBy: params.teacherId,
             reviewedAt: nowIso,
             correctionHistory: [],
-          })
-        );
+          }) as Record<string, any>,
+        });
         createdCount++;
         if (isStudyStatus && entryDidStudy && validUnderstanding) {
           understandingCounts[validUnderstanding] += 1;
         }
       }
+    }
+
+    for (let w = 0; w < batchOps.length; w += 400) {
+      const wb = writeBatch(db);
+      const chunk = batchOps.slice(w, w + 400);
+      chunk.forEach((op) => {
+        const ref = doc(db, 'dailyRegisters', op.docId);
+        if (op.mode === 'set') {
+          wb.set(ref, op.data);
+        } else {
+          wb.update(ref, op.data);
+        }
+      });
+      await wb.commit();
     }
 
     const understandingTotal =
@@ -3167,6 +3391,7 @@ export async function markBatchAttendance(
         : '';
 
     if (createdCount > 0 || updatedCount > 0) {
+      invalidateDailyRegistersCache();
       await logAuditEvent({
         actorId: params.teacherId,
         actorName: params.teacherName,
@@ -3210,6 +3435,7 @@ export async function deleteDailyRegister(
     });
     const data = await res.json().catch(() => ({}));
     if (res.ok && data.success) {
+      invalidateDailyRegistersCache();
       return;
     }
     if (isAdminSdkUnavailableResponse(res.status, data) && auth.currentUser) {
@@ -3231,6 +3457,7 @@ export async function deleteDailyRegister(
 
   try {
     await deleteDoc(doc(db, 'dailyRegisters', params.register.id));
+    invalidateDailyRegistersCache();
     await logAuditEvent({
       actorId: params.teacherId,
       actorName: params.teacherName,
@@ -3271,6 +3498,7 @@ export async function clearCohortAttendanceRegister(
     });
     const data = await res.json().catch(() => ({}));
     if (res.ok && data.success) {
+      invalidateDailyRegistersCache();
       return { deletedCount: Number(data.deletedCount || 0) };
     }
     if (isAdminSdkUnavailableResponse(res.status, data) && auth.currentUser) {
@@ -3292,9 +3520,9 @@ export async function clearCohortAttendanceRegister(
 
   try {
     const [byIdSnap, byCodeSnap] = await Promise.all([
-      getDocs(query(collection(db, 'dailyRegisters'), where('cohortId', '==', params.cohortId))).catch(() => null),
+      getDocs(query(collection(db, 'dailyRegisters'), where('cohortId', '==', params.cohortId), limit(5000))).catch(() => null),
       params.cohortCode
-        ? getDocs(query(collection(db, 'dailyRegisters'), where('cohortCode', '==', params.cohortCode))).catch(() => null)
+        ? getDocs(query(collection(db, 'dailyRegisters'), where('cohortCode', '==', params.cohortCode), limit(5000))).catch(() => null)
         : Promise.resolve(null),
     ]);
 
@@ -3311,6 +3539,7 @@ export async function clearCohortAttendanceRegister(
     collect(byCodeSnap);
 
     await Promise.all(Array.from(refMap.values()).map((ref) => deleteDoc(ref)));
+    invalidateDailyRegistersCache();
 
     await logAuditEvent({
       actorId: params.teacherId,
@@ -3362,6 +3591,11 @@ export async function removeOrDeleteLearnersInCohort(
     });
     const data = await res.json().catch(() => ({}));
     if (res.ok && data.success) {
+      invalidateLearnersCache();
+      if (params.deletePermanently) {
+        invalidateDailyRegistersCache();
+        invalidateMasteryCertificationsCache();
+      }
       return {
         processedCount: Number(data.processedCount || uniqueIds.length),
         mode: data.mode === 'deleted' ? 'deleted' : 'removed_from_cohort',
@@ -3400,8 +3634,8 @@ export async function removeOrDeleteLearnersInCohort(
     }
 
     const [classesSnap, levelsSnap] = await Promise.all([
-      getDocs(query(collection(db, 'cohortClasses'), where('cohortId', '==', params.cohortId))).catch(() => null),
-      getDocs(query(collection(db, 'cohortLevels'), where('cohortId', '==', params.cohortId))).catch(() => null),
+      getDocs(query(collection(db, 'cohortClasses'), where('cohortId', '==', params.cohortId), limit(150))).catch(() => null),
+      getDocs(query(collection(db, 'cohortLevels'), where('cohortId', '==', params.cohortId), limit(100))).catch(() => null),
     ]);
     const cohortClassIds = new Set(classesSnap?.docs.map((c) => c.id) || []);
     const cohortLevelIds = new Set(levelsSnap?.docs.map((l) => l.id) || []);
@@ -3418,7 +3652,8 @@ export async function removeOrDeleteLearnersInCohort(
         query(
           collection(db, 'cohortMembers'),
           where('cohortId', '==', params.cohortId),
-          where('learnerId', '==', lid)
+          where('learnerId', '==', lid),
+          limit(20)
         )
       ).catch(() => null);
       if (extraMemSnap) {
@@ -3448,6 +3683,7 @@ export async function removeOrDeleteLearnersInCohort(
       }
     }
 
+    invalidateLearnersCache();
     await logAuditEvent({
       actorId: params.teacherId,
       actorName: params.teacherName,
@@ -3524,6 +3760,7 @@ export async function mergeDuplicateSchoolsInFirestore(params: {
         ? ` (+${params.mergedGroupSummaries.length - 8} more)`
         : '';
 
+    invalidateLearnersCache();
     await logAuditEvent({
       actorId: params.teacherId,
       actorName: params.teacherName,
@@ -3576,19 +3813,16 @@ export async function assignLearnersToCohortsDirect(params: {
       }
     }
 
-    const classesSnap = await getDocs(collection(db, 'cohortClasses')).catch(() => null);
+    const classesList = await getCohortClasses({ cohortIds }).catch(() => []);
     const classesByCohort = new Map<string, CohortClass[]>();
     let explicitClassObj: CohortClass | null = null;
-    if (classesSnap) {
-      for (const d of classesSnap.docs) {
-        const cls = { ...d.data(), id: d.id } as CohortClass;
-        const cid = String(cls.cohortId || '').trim();
-        if (!cid) continue;
-        if (!classesByCohort.has(cid)) classesByCohort.set(cid, []);
-        classesByCohort.get(cid)!.push(cls);
-        if (params.classId && cls.id === params.classId) {
-          explicitClassObj = cls;
-        }
+    for (const cls of classesList) {
+      const cid = String(cls.cohortId || '').trim();
+      if (!cid) continue;
+      if (!classesByCohort.has(cid)) classesByCohort.set(cid, []);
+      classesByCohort.get(cid)!.push(cls);
+      if (params.classId && cls.id === params.classId) {
+        explicitClassObj = cls;
       }
     }
 
@@ -3699,6 +3933,7 @@ export async function assignLearnersToCohortsDirect(params: {
       updatedCount++;
     }
 
+    invalidateLearnersCache();
     await logAuditEvent({
       actorId: params.teacherId,
       actorName: params.teacherName,
@@ -3746,6 +3981,7 @@ export async function assignLearnersToCohorts(
     });
     const data = await res.json().catch(() => ({}));
     if (res.ok && data.success) {
+      invalidateLearnersCache();
       return { updatedCount: Number(data.updatedCount || params.learnerIds.length) };
     }
     if (isAdminSdkUnavailableResponse(res.status, data) && auth.currentUser) {
@@ -3770,6 +4006,10 @@ export async function getStudentReactions(filters?: {
   cohortIds?: string[];
   teacherToken?: string | null;
 }): Promise<StudentReaction[]> {
+  const cacheKey = makeScopeKey({ cohortId: filters?.cohortId, cohortIds: filters?.cohortIds });
+  const cached = readFreshMapCache(studentReactionsCache, cacheKey);
+  if (cached) return cached;
+
   let shouldFallbackToFirestore = false;
 
   try {
@@ -3783,11 +4023,12 @@ export async function getStudentReactions(filters?: {
     const data = await res.json().catch(() => ({}));
     if (res.ok && data.success && Array.isArray(data.reactions)) {
       const items = data.reactions as StudentReaction[];
-      if (filters?.cohortIds && !filters.cohortId) {
-        const allowed = new Set(filters.cohortIds);
-        return items.filter((r) => allowed.has(r.cohortId));
-      }
-      return items;
+      const result =
+        filters?.cohortIds && !filters.cohortId
+          ? items.filter((r) => new Set(filters.cohortIds).has(r.cohortId))
+          : items;
+      studentReactionsCache.set(cacheKey, { data: result, fetchedAt: Date.now() });
+      return result;
     }
     if (isAdminSdkUnavailableResponse(res.status, data) && auth.currentUser) {
       shouldFallbackToFirestore = true;
@@ -3818,24 +4059,26 @@ export async function getStudentReactions(filters?: {
       if (filters.cohortIds.length === 0) return [];
       const perCohort = await Promise.all(
         filters.cohortIds.map(async (cid) => {
-          const snap = await getDocs(query(colRef, where('cohortId', '==', cid)));
+          const snap = await getDocs(query(colRef, where('cohortId', '==', cid), limit(500)));
           return snap.docs.map((d) => ({ ...d.data(), id: d.id } as StudentReaction));
         })
       );
       items = perCohort.flat();
     } else {
       const q = filters?.cohortId
-        ? query(colRef, where('cohortId', '==', filters.cohortId))
-        : colRef;
+        ? query(colRef, where('cohortId', '==', filters.cohortId), limit(500))
+        : query(colRef, limit(1000));
       const snap = await getDocs(q);
       items = snap.docs.map((d) => ({ ...d.data(), id: d.id } as StudentReaction));
     }
 
-    return items.sort((a, b) =>
+    const sorted = items.sort((a, b) =>
       String(b.updatedAt || b.submittedAt || '').localeCompare(
         String(a.updatedAt || a.submittedAt || '')
       )
     );
+    studentReactionsCache.set(cacheKey, { data: sorted, fetchedAt: Date.now() });
+    return sorted;
   } catch (error) {
     console.warn('Unable to load student reactions from Firestore:', error);
     return [];

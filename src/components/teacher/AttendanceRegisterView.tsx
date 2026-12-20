@@ -17,6 +17,7 @@ import {
   markBatchAttendance,
   deleteDailyRegister,
   clearCohortAttendanceRegister,
+  invalidateDailyRegistersCache,
 } from '../../services/dataService';
 import {
   exportRegistersToExcel,
@@ -34,7 +35,13 @@ import {
   resolveHistoricalCohortDate,
   getCohortTrainingWindow,
 } from '../../utils/cohortUtils';
-import { formatRegisterTopicsDisplay } from '../../utils/syllabusCoverageUtils';
+import {
+  formatRegisterTopicsDisplay,
+} from '../../utils/syllabusCoverageUtils';
+import {
+  filterTimetableEntriesForLearner,
+  retrieveDayTimetableLesson,
+} from '../../utils/timetableAlignUtils';
 import { SchoolLogo } from '../common/SchoolLogo';
 import { useAuth } from '../../context/AuthContext';
 import { auth } from '../../services/firebase';
@@ -72,7 +79,7 @@ const TEACHER_NON_STUDY_REASONS = [
 
 type BatchChoice = AttendanceStatus | 'present_no_study' | '';
 type CorrectionChoice = AttendanceStatus | 'present_no_study';
-type ManualChoice = 'present_no_study' | 'absent' | 'excused';
+type ManualChoice = 'present' | 'present_no_study' | 'late' | 'absent' | 'excused';
 type UnderstandingCountsMap = Record<UnderstandingLevel, number>;
 
 const EMPTY_UNDERSTANDING_COUNTS: UnderstandingCountsMap = {
@@ -193,7 +200,12 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
     day: '2-digit',
   }).format(new Date());
 
-  const [selectedDate, setSelectedDate] = useState<string>(nairobiToday);
+  const nairobiYesterday = useMemo(() => {
+    const [y, m, d] = nairobiToday.split('-').map(Number);
+    return new Date(Date.UTC(y, m - 1, d - 1)).toISOString().slice(0, 10);
+  }, [nairobiToday]);
+
+  const [selectedDate, setSelectedDate] = useState<string>('');
   const [selectedCohortId, setSelectedCohortId] = useState<string>(initialCohortFilter || 'all');
   const [selectedStatus, setSelectedStatus] = useState<string>('all');
   const [searchTerm, setSearchTerm] = useState<string>('');
@@ -228,19 +240,18 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
       });
   }, [cohortSummaries, learners, registers, nairobiToday]);
 
+  const [registerViewMode, setRegisterViewMode] = useState<'aligned' | 'logs'>(() =>
+    initialCohortFilter && initialCohortFilter !== 'all' ? 'aligned' : 'logs'
+  );
+  const [inlineMarkingLearnerId, setInlineMarkingLearnerId] = useState<string | null>(null);
+
   const selectCohortRegister = useCallback(
     (nextCohortId: string) => {
       setSelectedCohortId(nextCohortId);
-      if (nextCohortId === 'all') return;
-      const targetCohort = cohorts.find((c) => c.id === nextCohortId);
-      if (!targetCohort) return;
-      const cohortRegs = registers.filter((r) => doesRegisterBelongToCohort(r, targetCohort));
-      const hasTodayEntry = cohortRegs.some((r) => r.date === nairobiToday);
-      if (!hasTodayEntry && cohortRegs.length > 0) {
-        setSelectedDate('');
-      }
+      setSelectedDate('');
+      setRegisterViewMode(nextCohortId === 'all' ? 'logs' : 'aligned');
     },
-    [cohorts, registers, nairobiToday]
+    []
   );
 
   useEffect(() => {
@@ -261,12 +272,13 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
   const [actionError, setActionError] = useState<string | null>(null);
   const [correctionError, setCorrectionError] = useState<string | null>(null);
 
-  // Manual Single-Entry Logging Modal (Present - Did Not Study / Absent / Excused)
+  // Manual Single-Entry Logging Modal (Present / Present - Did Not Study / Late / Absent / Excused)
   const [showManualModal, setShowManualModal] = useState(false);
   const [manualCohortId, setManualCohortId] = useState(cohorts[0]?.id || '');
-  const [manualDate, setManualDate] = useState(nairobiToday);
+  const [manualDate, setManualDate] = useState(nairobiYesterday);
   const [manualLearnerId, setManualLearnerId] = useState('');
-  const [manualStatus, setManualStatus] = useState<ManualChoice>('absent');
+  const [manualStatus, setManualStatus] = useState<ManualChoice>('present');
+  const [manualUnderstanding, setManualUnderstanding] = useState<UnderstandingLevel | ''>('');
   const [manualNonStudyChip, setManualNonStudyChip] = useState<string>('Power blackout');
   const [manualNonStudyReason, setManualNonStudyReason] = useState<string>('Power blackout');
   const [manualReason, setManualReason] = useState('');
@@ -276,7 +288,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
   // Batch Roll-Call ("Mark Whole Register") Modal
   const [showBatchModal, setShowBatchModal] = useState(false);
   const [batchCohortId, setBatchCohortId] = useState(cohorts[0]?.id || '');
-  const [batchDate, setBatchDate] = useState(nairobiToday);
+  const [batchDate, setBatchDate] = useState(nairobiYesterday);
   const [batchTopic, setBatchTopic] = useState('');
   const [batchConflictMode, setBatchConflictMode] = useState<'skip' | 'overwrite'>('skip');
   const [batchSearch, setBatchSearch] = useState('');
@@ -330,6 +342,21 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
     [selectedCohortId, orderedCohorts]
   );
 
+  const activeCohortWindow = useMemo(
+    () => (activeCohort ? getCohortTrainingWindow(activeCohort, nairobiToday) : null),
+    [activeCohort, nairobiToday]
+  );
+
+  const manualTargetCohort = useMemo(
+    () => orderedCohorts.find((c) => c.id === manualCohortId) || orderedCohorts[0] || null,
+    [orderedCohorts, manualCohortId]
+  );
+
+  const manualCohortWindow = useMemo(
+    () => (manualTargetCohort ? getCohortTrainingWindow(manualTargetCohort, nairobiToday) : null),
+    [manualTargetCohort, nairobiToday]
+  );
+
   const cohortScopedRegisters = useMemo(() => {
     if (selectedCohortId === 'all') return registers;
     if (activeCohort) {
@@ -346,11 +373,131 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
     return Array.from(dates).sort((a, b) => b.localeCompare(a));
   }, [cohortScopedRegisters]);
 
+  // Effective date used for Daily Cohort Alignment & 1-Click Cohort Marking
+  const alignedSessionDate = useMemo(() => {
+    if (selectedDate && /^\d{4}-\d{2}-\d{2}$/.test(selectedDate) && selectedDate < nairobiToday) {
+      return selectedDate;
+    }
+    if (activeCohort) {
+      return cohortLoggedDates[0] || activeCohortWindow?.defaultPreviousRegisterDate || nairobiYesterday;
+    }
+    return cohortLoggedDates[0] || nairobiYesterday;
+  }, [selectedDate, nairobiToday, activeCohort, cohortLoggedDates, activeCohortWindow, nairobiYesterday]);
+
+  // Aligned Daily Roster for the selected cohort on alignedSessionDate
+  const alignedCohortRoster = useMemo(() => {
+    if (!activeCohort) return [];
+    const cohortTimetables = weeklyTimetables.filter((w) => w.cohortId === activeCohort.id);
+    const cohortLevelsScoped = cohortLevels.filter((l) => l.cohortId === activeCohort.id);
+    const cohortClassesScoped = cohortClasses.filter((c) => c.cohortId === activeCohort.id);
+    const enrolled = learners
+      .filter((l) => isLearnerInCohort(l, activeCohort))
+      .sort((a, b) => (a.fullName || '').localeCompare(b.fullName || ''));
+
+    const regByLearnerKey = new Map<string, DailyRegister>();
+    cohortScopedRegisters.forEach((r) => {
+      if (r.date !== alignedSessionDate) return;
+      if (r.learnerDocId) regByLearnerKey.set(r.learnerDocId, r);
+      if (r.learnerId) regByLearnerKey.set(r.learnerId, r);
+    });
+
+    return enrolled.map((learner) => {
+      const reg =
+        regByLearnerKey.get(learner.id) ||
+        (learner.digitalId ? regByLearnerKey.get(learner.digitalId) : undefined) ||
+        (learner.learnerId ? regByLearnerKey.get(learner.learnerId) : undefined) ||
+        null;
+
+      const { entries: alignedTtEntries, resolution } = filterTimetableEntriesForLearner({
+        entries: cohortTimetables,
+        learner,
+        cohort: activeCohort,
+        levels: cohortLevelsScoped,
+        classes: cohortClassesScoped,
+      });
+      const dayLesson = retrieveDayTimetableLesson({
+        entries: alignedTtEntries,
+        dateYmd: alignedSessionDate,
+      });
+
+      return {
+        learner,
+        register: reg,
+        classLabel:
+          reg?.className ||
+          resolution.resolvedClass?.name ||
+          learner.className ||
+          resolution.tierLabel ||
+          learner.grade ||
+          'General',
+        levelLabel:
+          reg?.levelName ||
+          resolution.resolvedLevel?.name ||
+          learner.levelName ||
+          '',
+        scheduledArea:
+          reg?.learningAreaTitle || dayLesson.primarySlot?.learningArea || '',
+        scheduledTopic:
+          reg ? formatRegisterTopicsDisplay(reg) : dayLesson.primarySlot?.topicTitle || 'Scheduled Bootcamp Session',
+      };
+    });
+  }, [
+    activeCohort,
+    weeklyTimetables,
+    cohortLevels,
+    cohortClasses,
+    learners,
+    cohortScopedRegisters,
+    alignedSessionDate,
+  ]);
+
+  const filteredAlignedRoster = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    return alignedCohortRoster.filter((row) => {
+      const reg = row.register;
+      const matchesStatus =
+        selectedStatus === 'all'
+          ? true
+          : selectedStatus === 'unmarked'
+          ? !reg
+          : selectedStatus === 'present_no_study'
+          ? reg?.status === 'present' && reg?.didStudy === false
+          : reg?.status === selectedStatus;
+      const matchesSearch =
+        !q ||
+        (row.learner.fullName || '').toLowerCase().includes(q) ||
+        (row.learner.digitalId || '').toLowerCase().includes(q) ||
+        (row.learner.learnerId || '').toLowerCase().includes(q) ||
+        row.classLabel.toLowerCase().includes(q);
+      return matchesStatus && matchesSearch;
+    });
+  }, [alignedCohortRoster, selectedStatus, searchTerm]);
+
+  const alignedRosterSummary = useMemo(() => {
+    const total = alignedCohortRoster.length;
+    const marked = alignedCohortRoster.filter((r) => Boolean(r.register)).length;
+    const unmarkedLearners = alignedCohortRoster.filter((r) => !r.register).map((r) => r.learner);
+    const present = alignedCohortRoster.filter((r) => r.register?.status === 'present').length;
+    const late = alignedCohortRoster.filter((r) => r.register?.status === 'late').length;
+    const absent = alignedCohortRoster.filter((r) => r.register?.status === 'absent').length;
+    const excused = alignedCohortRoster.filter((r) => r.register?.status === 'excused').length;
+    return {
+      total,
+      marked,
+      unmarkedCount: unmarkedLearners.length,
+      unmarkedLearners,
+      present,
+      late,
+      absent,
+      excused,
+    };
+  }, [alignedCohortRoster]);
+
   // Filter registers
   const filteredRegisters = cohortScopedRegisters.filter((r) => {
     const matchesDate = !selectedDate || r.date === selectedDate;
     const matchesStatus =
-      selectedStatus === 'all'
+      selectedStatus === 'all' || selectedStatus === 'unmarked'
         ? true
         : selectedStatus === 'present_no_study'
         ? r.status === 'present' && r.didStudy === false
@@ -546,7 +693,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
     }
   };
 
-  // Submit single-learner manual entry (Present - Did Not Study / Absent / Excused)
+  // Submit single-learner manual entry (Present / Present - Did Not Study / Late / Absent / Excused)
   const handleManualSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const cohort = cohorts.find((c) => c.id === manualCohortId);
@@ -556,13 +703,23 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
       setManualError('Please select both a valid cohort and learner.');
       return;
     }
-    const targetDate = manualDate || nairobiToday;
-    if (targetDate > nairobiToday) {
-      setManualError(`Register date cannot be in the future (today is ${nairobiToday}).`);
+    const cohortWin = getCohortTrainingWindow(cohort, nairobiToday);
+    const targetDate = manualDate || cohortWin.defaultPreviousRegisterDate;
+    if (targetDate >= nairobiToday) {
+      setManualError(`Today's attendance marking (${nairobiToday}) is disabled. Please choose a previous date before ${nairobiToday}.`);
+      return;
+    }
+    if (cohortWin.startDate && targetDate < cohortWin.startDate) {
+      setManualError(`Date ${targetDate} is before ${cohort.name}'s start date (${cohortWin.startDate}).`);
+      return;
+    }
+    if (cohortWin.endDate && targetDate > cohortWin.maxAllowedRegisterDate) {
+      setManualError(`Date ${targetDate} is after ${cohort.name}'s training end date (${cohortWin.maxAllowedRegisterDate}).`);
       return;
     }
 
     const isNoStudy = manualStatus === 'present_no_study';
+    const isStudyingStatus = manualStatus === 'present' || manualStatus === 'late';
     const statedNoStudyReason = manualNonStudyReason.trim();
     if (isNoStudy && !statedNoStudyReason) {
       setManualError('Please state why the learner was present but did not study (e.g. Power blackout or other reason).');
@@ -581,8 +738,9 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
           learnerName: learner.fullName,
           date: targetDate,
           status: isNoStudy ? 'present' : manualStatus,
-          didStudy: isNoStudy ? false : undefined,
+          didStudy: isNoStudy ? false : isStudyingStatus ? true : undefined,
           nonStudyReason: isNoStudy ? statedNoStudyReason : null,
+          understandingLevel: isStudyingStatus && manualUnderstanding ? manualUnderstanding : null,
           teacherId: currentTeacherId,
           teacherName: currentTeacherName,
           reason:
@@ -594,11 +752,17 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
         teacherToken
       );
       await onRefresh();
+      setSelectedCohortId(cohort.id);
+      setSelectedDate(targetDate);
       setShowManualModal(false);
       setManualReason('');
       setManualLearnerId('');
+      setManualUnderstanding('');
       setManualNonStudyChip('Power blackout');
       setManualNonStudyReason('Power blackout');
+      setBatchSuccessBanner(
+        `Recorded ${learner.fullName} (${isNoStudy ? 'Present — Did Not Study' : manualStatus}) for ${cohort.name} on ${targetDate}.`
+      );
     } catch (err: any) {
       setManualError(err.message || 'Error logging entry');
     } finally {
@@ -770,12 +934,11 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
   const handleOpenBatchModal = () => {
     const defaultId = selectedCohortId !== 'all' ? selectedCohortId : orderedCohorts[0]?.id || '';
     const targetCohortObj = orderedCohorts.find((c) => c.id === defaultId);
-    const defaultDate =
-      targetCohortObj && isPreviousHolidayCohort(targetCohortObj, nairobiToday)
-        ? resolveHistoricalCohortDate(targetCohortObj, nairobiToday)
-        : selectedDate && selectedDate <= nairobiToday
-        ? selectedDate
-        : nairobiToday;
+    const defaultDate = targetCohortObj
+      ? getCohortTrainingWindow(targetCohortObj, nairobiToday).defaultPreviousRegisterDate
+      : selectedDate && selectedDate < nairobiToday
+      ? selectedDate
+      : nairobiYesterday;
     setBatchCohortId(defaultId);
     setBatchDate(defaultDate);
     setBatchTopic('');
@@ -808,7 +971,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
         learnerName: l.fullName,
         status: 'present' as AttendanceStatus,
         didStudy: true,
-        teacherNote: 'Previous holiday cohort register — All Present (1-tap)',
+        teacherNote: `Marked Present — ${cohort.name} register (${targetDate})`,
       }));
 
       let createdTotal = 0;
@@ -822,7 +985,6 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
             cohortCode: cohort.code,
             cohortName: cohort.name,
             date: targetDate,
-            topicTitle: `${cohort.name} — Previous Holiday Register`,
             conflictMode: 'skip',
             entries: chunk,
             teacherId: currentTeacherId,
@@ -837,8 +999,9 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
       await onRefresh();
       setSelectedCohortId(cohort.id);
       setSelectedDate(targetDate);
+      setRegisterViewMode('aligned');
       setBatchSuccessBanner(
-        `${cohort.name}: Marked all ${createdTotal} learner${createdTotal === 1 ? '' : 's'} Present (${targetDate}) in one tap` +
+        `${cohort.name}: Marked ${createdTotal} learner${createdTotal === 1 ? '' : 's'} Present (${targetDate}) in one click` +
           (skippedTotal > 0 ? ` (${skippedTotal} already recorded)` : '') +
           '.'
       );
@@ -848,6 +1011,46 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
       );
     } finally {
       setMarkingAllCohortId(null);
+    }
+  };
+
+  const handleInlineQuickMark = async (
+    cohort: Cohort,
+    learner: Learner,
+    status: AttendanceStatus,
+    targetDate: string
+  ) => {
+    if (inlineMarkingLearnerId || markingAllCohortId) return;
+    setActionError(null);
+    setBatchSuccessBanner(null);
+    setInlineMarkingLearnerId(learner.id);
+    try {
+      const isStudying = status === 'present' || status === 'late';
+      await logTeacherAttendanceEntry(
+        {
+          cohortId: cohort.id,
+          cohortCode: cohort.code,
+          learnerDocId: learner.id,
+          learnerId: learner.digitalId || learner.learnerId || learner.id,
+          learnerName: learner.fullName,
+          date: targetDate,
+          status,
+          didStudy: isStudying ? true : undefined,
+          teacherId: currentTeacherId,
+          teacherName: currentTeacherName,
+          reason: `Teacher marked ${status} on ${targetDate}`,
+        },
+        teacherToken
+      );
+      await onRefresh();
+      setSelectedDate(targetDate);
+      setBatchSuccessBanner(
+        `Marked ${learner.fullName} as ${status.toUpperCase()} for ${cohort.name} (${targetDate}).`
+      );
+    } catch (err: any) {
+      setActionError(err?.message || `Failed to mark ${learner.fullName}.`);
+    } finally {
+      setInlineMarkingLearnerId(null);
     }
   };
 
@@ -918,8 +1121,8 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
       setBatchError('Please select a target cohort.');
       return;
     }
-    if (!batchDate || batchDate > nairobiToday) {
-      setBatchError(`Please choose a valid register date on or before ${nairobiToday}.`);
+    if (!batchDate || batchDate >= nairobiToday) {
+      setBatchError(`Today's attendance marking (${nairobiToday}) is disabled. Please choose a previous register date before ${nairobiToday}.`);
       return;
     }
 
@@ -991,35 +1194,46 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
     setBatchError(null);
     setBatchSubmitting(true);
     try {
-      const res = await markBatchAttendance(
-        {
-          cohortId: batchTargetCohort.id,
-          cohortCode: batchTargetCohort.code,
-          cohortName: batchTargetCohort.name,
-          date: batchDate,
-          topicTitle: batchTopic.trim() || undefined,
-          conflictMode: batchConflictMode,
-          defaultNonStudyReason: defaultNoStudyReason || undefined,
-          entries: entriesToSave,
-          teacherId: currentTeacherId,
-          teacherName: currentTeacherName,
-        },
-        teacherToken
-      );
+      let createdTotal = 0;
+      let updatedTotal = 0;
+      let skippedTotal = 0;
+      const chunkSize = 400;
+      for (let i = 0; i < entriesToSave.length; i += chunkSize) {
+        const chunk = entriesToSave.slice(i, i + chunkSize);
+        const res = await markBatchAttendance(
+          {
+            cohortId: batchTargetCohort.id,
+            cohortCode: batchTargetCohort.code,
+            cohortName: batchTargetCohort.name,
+            date: batchDate,
+            topicTitle: batchTopic.trim() || undefined,
+            conflictMode: batchConflictMode,
+            defaultNonStudyReason: defaultNoStudyReason || undefined,
+            entries: chunk,
+            teacherId: currentTeacherId,
+            teacherName: currentTeacherName,
+          },
+          teacherToken
+        );
+        createdTotal += res.createdCount;
+        updatedTotal += res.updatedCount;
+        skippedTotal += res.skippedCount;
+      }
 
       const understandingBannerSuffix =
         totalEnteredUnderstandingCount > 0
-          ? ` • Understanding recorded: ${batchUnderstandingCounts.excellent} Excellent, ${batchUnderstandingCounts.good} Good, ${batchUnderstandingCounts.fair} Fair, ${batchUnderstandingCounts.needs_support} Needs Support`
+          ? ` · Understanding recorded: ${batchUnderstandingCounts.excellent} Excellent, ${batchUnderstandingCounts.good} Good, ${batchUnderstandingCounts.fair} Fair, ${batchUnderstandingCounts.needs_support} Needs Support`
           : '';
 
       await onRefresh();
       setSelectedCohortId(batchTargetCohort.id);
       setSelectedDate(batchDate);
+      setRegisterViewMode('aligned');
       setShowBatchModal(false);
       setBatchSuccessBanner(
-        `Saved register for ${batchTargetCohort.name} (${batchDate}): ${res.createdCount} recorded` +
-          (res.updatedCount > 0 ? `, ${res.updatedCount} updated` : '') +
-          (res.skippedCount > 0 ? `, ${res.skippedCount} skipped` : '') +
+        `Saved register for ${batchTargetCohort.name} (${batchDate}): ${createdTotal} recorded` +
+          (updatedTotal > 0 ? `, ${updatedTotal} updated` : '') +
+          (skippedTotal > 0 ? `, ${skippedTotal} skipped` : '') +
           understandingBannerSuffix +
           '.'
       );
@@ -1078,8 +1292,8 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
       const cohortLearners = learners;
       const annotated = rows.map((r) => {
         const errs = [...r.errors];
-        if (r.date && /^\d{4}-\d{2}-\d{2}$/.test(r.date) && r.date > nairobiToday) {
-          errs.push(`Future date ${r.date} cannot exceed today (${nairobiToday})`);
+        if (r.date && /^\d{4}-\d{2}-\d{2}$/.test(r.date) && r.date >= nairobiToday) {
+          errs.push(`Date ${r.date} is not allowed (today ${nairobiToday} and future dates are disabled)`);
         }
         const byId = r.learnerId
           ? cohortLearners.find(
@@ -1196,6 +1410,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
       });
 
       const uploadedDates = data.uploadedDates || [];
+      invalidateDailyRegistersCache();
       await onRefresh();
       if (uploadedDates.length === 1) {
         setSelectedDate(uploadedDates[0]);
@@ -1215,33 +1430,54 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
   return (
     <div className="space-y-6">
       {/* Top Header Card */}
-      <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+      <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="flex items-start space-x-3.5 min-w-0">
           <div className="bg-white p-0.5 rounded-xl border border-slate-200 shrink-0 hidden sm:block">
             <SchoolLogo className="w-12 h-12" />
           </div>
           <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="px-2.5 py-0.5 text-xs font-bold rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
-                Live Attendance Register
-              </span>
-              <span className="text-xs text-slate-500 font-medium">Sangurur Comprehensive School</span>
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 font-semibold">
+              <span className="text-emerald-800 font-bold">Attendance Register</span>
+              <span aria-hidden="true">·</span>
+              <span>Sangurur Comprehensive School</span>
             </div>
-            <h2 className="text-xl font-extrabold text-slate-900 tracking-tight mt-1">
-              Daily Attendance & Session Verification
+            <h2 className="text-xl font-extrabold text-slate-900 tracking-tight mt-0.5">
+              Daily Attendance &amp; Session Verification
             </h2>
             <p className="text-sm text-slate-500">
-              Monitor learner self-submissions, certify entries, mark absences, and correct attendance with full audit trails.
+              Mark individual learners or an entire cohort in one click, align daily attendance with scheduled topics, and review audit logs.
             </p>
           </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:flex lg:flex-wrap items-center gap-2 shrink-0">
+          {activeCohort && alignedRosterSummary.unmarkedCount > 0 && (
+            <button
+              type="button"
+              onClick={() =>
+                handleOneTapMarkAllPresent(
+                  activeCohort,
+                  alignedRosterSummary.unmarkedLearners,
+                  alignedSessionDate
+                )
+              }
+              disabled={Boolean(markingAllCohortId)}
+              className="w-full lg:w-auto min-h-[44px] py-2 px-4 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm inline-flex items-center justify-center space-x-1.5 transition cursor-pointer whitespace-nowrap shrink-0 tabular-nums-sdlr"
+            >
+              <CheckCircle className="w-4 h-4 shrink-0" />
+              <span>
+                {markingAllCohortId === activeCohort.id
+                  ? 'Marking Cohort...'
+                  : `Mark Entire Cohort Present (${alignedRosterSummary.unmarkedCount})`}
+              </span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={handleOpenBatchModal}
             disabled={orderedCohorts.length === 0}
-            className="w-full lg:w-auto min-h-[44px] py-2 px-3.5 bg-teal-700 hover:bg-teal-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition shadow-xs cursor-pointer"
+            className="w-full lg:w-auto min-h-[44px] py-2 px-3.5 bg-teal-700 hover:bg-teal-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
           >
             <CheckSquare className="w-4 h-4 shrink-0" />
             <span>Mark Whole Register</span>
@@ -1250,7 +1486,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
           <button
             type="button"
             onClick={handleOpenUploadModal}
-            className="w-full lg:w-auto min-h-[44px] py-2 px-3.5 bg-blue-700 hover:bg-blue-800 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition shadow-xs cursor-pointer"
+            className="w-full lg:w-auto min-h-[44px] py-2 px-3.5 bg-blue-700 hover:bg-blue-800 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
           >
             <Upload className="w-4 h-4 shrink-0" />
             <span>Upload Previous Register</span>
@@ -1259,29 +1495,39 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
           <button
             type="button"
             onClick={() => {
-              setManualCohortId(
-                selectedCohortId !== 'all' ? selectedCohortId : orderedCohorts[0]?.id || ''
-              );
-              setManualDate(selectedDate && selectedDate <= nairobiToday ? selectedDate : nairobiToday);
+              const targetCohortId =
+                selectedCohortId !== 'all' ? selectedCohortId : orderedCohorts[0]?.id || '';
+              const targetCohort = orderedCohorts.find((c) => c.id === targetCohortId);
+              const win = targetCohort ? getCohortTrainingWindow(targetCohort, nairobiToday) : null;
+              const defaultDt =
+                selectedDate &&
+                selectedDate < nairobiToday &&
+                (!win?.startDate || selectedDate >= win.startDate) &&
+                (!win?.maxAllowedRegisterDate || selectedDate <= win.maxAllowedRegisterDate)
+                  ? selectedDate
+                  : win?.defaultPreviousRegisterDate || nairobiYesterday;
+              setManualCohortId(targetCohortId);
+              setManualDate(defaultDt);
               setManualLearnerId('');
-              setManualStatus('absent');
+              setManualStatus('present');
+              setManualUnderstanding('');
               setManualNonStudyChip('Power blackout');
               setManualNonStudyReason('Power blackout');
               setManualReason('');
               setManualError(null);
               setShowManualModal(true);
             }}
-            className="w-full lg:w-auto min-h-[44px] py-2 px-3.5 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition shadow-xs cursor-pointer"
+            className="w-full lg:w-auto min-h-[44px] py-2 px-3.5 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
           >
             <UserX className="w-4 h-4 shrink-0" />
-            <span>Mark Entry / Absent</span>
+            <span>Mark Single Learner</span>
           </button>
 
           <button
             type="button"
             onClick={handleExportPDF}
             disabled={filteredRegisters.length === 0}
-            className="w-full lg:w-auto min-h-[44px] py-2 px-3.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition shadow-xs cursor-pointer"
+            className="w-full lg:w-auto min-h-[44px] py-2 px-3.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
           >
             <Printer className="w-4 h-4 text-amber-300 shrink-0" />
             <span>Daily PDF Report</span>
@@ -1291,7 +1537,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
             type="button"
             onClick={handleExportExcel}
             disabled={filteredRegisters.length === 0}
-            className="w-full lg:w-auto min-h-[44px] py-2 px-3.5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition shadow-xs cursor-pointer"
+            className="w-full lg:w-auto min-h-[44px] py-2 px-3.5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
           >
             <FileSpreadsheet className="w-4 h-4 shrink-0" />
             <span>Export Excel</span>
@@ -1300,7 +1546,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
       </div>
 
       {batchSuccessBanner && (
-        <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl text-sm text-emerald-900 flex items-center justify-between gap-2 shadow-2xs">
+        <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl text-sm text-emerald-900 flex items-center justify-between gap-2">
           <div className="flex items-center space-x-2">
             <CheckCircle className="w-4 h-4 text-emerald-700 shrink-0" />
             <span className="font-semibold">{batchSuccessBanner}</span>
@@ -1316,9 +1562,9 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
         </div>
       )}
 
-      {/* Separate Cohort Registers Switcher */}
+      {/* Separate Cohort Registers Switcher & 1-Click Cohort Marking */}
       {cohortSummaries.length > 0 && (
-        <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-slate-200 shadow-xs space-y-3">
+        <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-slate-200 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center space-x-2">
               <CalendarDays className="w-4 h-4 text-emerald-700 shrink-0" />
@@ -1328,13 +1574,13 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs text-slate-500 hidden sm:inline">
-                Each cohort maintains an independent attendance register
+                Each cohort maintains an independent daily attendance register
               </span>
               {registers.length > 0 && orderedCohorts.length > 0 && (
                 <button
                   type="button"
                   onClick={handleOpenDeleteRegistryModal}
-                  className="min-h-[36px] px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 text-xs font-bold inline-flex items-center space-x-1.5 transition cursor-pointer"
+                  className="min-h-[36px] px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 text-xs font-bold inline-flex items-center space-x-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
                 >
                   <Trash2 className="w-3.5 h-3.5 text-rose-700 shrink-0" />
                   <span>
@@ -1351,13 +1597,13 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
               onClick={() => selectCohortRegister('all')}
               className={`min-h-[44px] px-3.5 py-2 rounded-xl border text-left transition shrink-0 cursor-pointer ${
                 selectedCohortId === 'all'
-                  ? 'bg-slate-900 border-slate-900 text-white shadow-xs'
+                  ? 'bg-slate-900 border-slate-900 text-white'
                   : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
               }`}
             >
-              <span className="block text-xs font-extrabold">All Cohort Registers</span>
+              <span className="block text-xs font-extrabold whitespace-nowrap">All Cohort Registers</span>
               <span
-                className={`text-xs tabular-nums-sdlr ${
+                className={`text-xs tabular-nums-sdlr whitespace-nowrap ${
                   selectedCohortId === 'all' ? 'text-slate-300' : 'text-slate-500'
                 }`}
               >
@@ -1374,7 +1620,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                   onClick={() => selectCohortRegister(s.cohort.id)}
                   className={`min-h-[44px] px-3.5 py-2 rounded-xl border text-left transition shrink-0 cursor-pointer ${
                     isSelected
-                      ? 'bg-emerald-700 border-emerald-700 text-white shadow-xs'
+                      ? 'bg-emerald-700 border-emerald-700 text-white'
                       : 'bg-white border-slate-200 text-slate-800 hover:border-emerald-300 hover:bg-emerald-50/40'
                   }`}
                 >
@@ -1386,22 +1632,97 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                       isSelected ? 'text-emerald-100' : 'text-slate-500'
                     }`}
                   >
-                    {s.attendedLearnersCount} Attended • {s.totalEntriesCount} Entries
+                    {s.attendedLearnersCount}/{s.enrolledCount || s.attendedLearnersCount} Attended · {s.totalEntriesCount} Entries
                   </span>
                 </button>
               );
             })}
           </div>
 
-          {/* 1-Tap Mark All Present for Previous Holiday Cohorts (April & August — No Daily Register) */}
-          {previousHolidayActions.length > 0 && (
+          {/* Single-Click Whole Cohort Action Bar for Active Selected Cohort */}
+          {activeCohort && (
+            <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-emerald-900">
+                  <span className="font-extrabold text-emerald-950">
+                    {activeCohort.name} ({activeCohort.code})
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono tabular-nums-sdlr">
+                    Session Date: {alignedSessionDate}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="tabular-nums-sdlr">
+                    {alignedRosterSummary.marked} of {alignedRosterSummary.total} Marked
+                  </span>
+                </div>
+                <p className="text-xs text-emerald-800">
+                  {alignedRosterSummary.total === 0
+                    ? 'No learners are enrolled in this cohort yet.'
+                    : alignedRosterSummary.unmarkedCount === 0
+                    ? `All ${alignedRosterSummary.total} enrolled learners are marked for ${alignedSessionDate}.`
+                    : `${alignedRosterSummary.unmarkedCount} enrolled learner${alignedRosterSummary.unmarkedCount === 1 ? ' is' : 's are'} unmarked for ${alignedSessionDate}. Click once to mark all remaining learners Present and align their scheduled topic.`}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <input
+                  type="date"
+                  aria-label="Cohort daily session date"
+                  min={activeCohortWindow?.startDate || undefined}
+                  max={activeCohortWindow?.maxAllowedRegisterDate || nairobiYesterday}
+                  value={alignedSessionDate}
+                  onChange={(e) => {
+                    setSelectedDate(e.target.value);
+                    setRegisterViewMode('aligned');
+                  }}
+                  className="min-h-[40px] px-2.5 py-1.5 bg-white border border-emerald-300 rounded-xl text-xs font-mono font-bold text-slate-900 outline-none focus:ring-2 focus:ring-emerald-600 tabular-nums-sdlr"
+                />
+
+                <button
+                  type="button"
+                  disabled={
+                    Boolean(markingAllCohortId) ||
+                    alignedRosterSummary.total === 0 ||
+                    alignedRosterSummary.unmarkedCount === 0
+                  }
+                  onClick={() =>
+                    handleOneTapMarkAllPresent(
+                      activeCohort,
+                      alignedRosterSummary.unmarkedLearners,
+                      alignedSessionDate
+                    )
+                  }
+                  className={`min-h-[40px] px-4 py-2 rounded-xl text-xs font-extrabold inline-flex items-center space-x-1.5 transition cursor-pointer whitespace-nowrap shrink-0 tabular-nums-sdlr ${
+                    alignedRosterSummary.total > 0 && alignedRosterSummary.unmarkedCount === 0
+                      ? 'bg-emerald-100 text-emerald-900 border border-emerald-300 cursor-default'
+                      : 'bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white'
+                  }`}
+                >
+                  <CheckCircle className="w-4 h-4 shrink-0" />
+                  <span>
+                    {markingAllCohortId === activeCohort.id
+                      ? 'Marking Cohort...'
+                      : alignedRosterSummary.total === 0
+                      ? 'No Learners Enrolled'
+                      : alignedRosterSummary.unmarkedCount === 0
+                      ? `All ${alignedRosterSummary.total} Present ✓`
+                      : `Mark Entire Cohort Present (${alignedRosterSummary.unmarkedCount})`}
+                  </span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* 1-Click Quick Register Bar for Ended / Holiday Cohorts when viewing All Cohorts */}
+          {!activeCohort && previousHolidayActions.length > 0 && (
             <div className="bg-teal-50/80 border border-teal-200 rounded-xl p-3 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
               <div className="min-w-0">
                 <p className="text-xs font-extrabold uppercase tracking-wider text-teal-950">
-                  Previous Holiday Registers (April &amp; August — One-Tap All Present)
+                  One-Click Entire Cohort Register
                 </p>
                 <p className="text-xs text-teal-800 mt-0.5">
-                  Since April and August cohorts had no daily roll call, tap once to mark all enrolled learners Present.
+                  Click once to mark every unmarked learner in a cohort Present and auto-align daily timetable topics.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1422,7 +1743,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                           item.targetDate
                         )
                       }
-                      className={`min-h-[44px] w-full sm:w-auto justify-center text-center px-3.5 py-2 rounded-xl text-xs font-extrabold inline-flex items-center space-x-1.5 transition shadow-2xs cursor-pointer ${
+                      className={`min-h-[40px] w-full sm:w-auto justify-center text-center px-3.5 py-2 rounded-xl text-xs font-extrabold inline-flex items-center space-x-1.5 transition cursor-pointer whitespace-nowrap shrink-0 tabular-nums-sdlr ${
                         allMarked
                           ? 'bg-emerald-100 text-emerald-900 border border-emerald-300 cursor-default'
                           : totalEnrolled === 0
@@ -1438,7 +1759,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                           ? `${item.cohort.name}: No Learners`
                           : allMarked
                           ? `${item.cohort.name}: All ${totalEnrolled} Present ✓`
-                          : `Mark All ${item.cohort.name} Present (${unmarkedCount})`}
+                          : `Mark Entire ${item.cohort.name} Present (${unmarkedCount})`}
                       </span>
                     </button>
                   );
@@ -1452,37 +1773,51 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
             <div className="bg-emerald-50/80 border border-emerald-200 rounded-xl px-3 py-2">
               <span className="text-xs font-bold text-emerald-800 block">Attended</span>
               <strong className="text-base font-black text-emerald-950">
-                {activeRegisterStats.uniqueAttended}
+                {activeCohort && registerViewMode === 'aligned'
+                  ? alignedRosterSummary.present + alignedRosterSummary.late
+                  : activeRegisterStats.uniqueAttended}
               </strong>
             </div>
             <div className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
               <span className="text-xs font-bold text-slate-600 block">Present</span>
               <strong className="text-base font-black text-slate-900">
-                {activeRegisterStats.present}
+                {activeCohort && registerViewMode === 'aligned'
+                  ? alignedRosterSummary.present
+                  : activeRegisterStats.present}
               </strong>
             </div>
             <div className="bg-amber-50/80 border border-amber-200 rounded-xl px-3 py-2">
               <span className="text-xs font-bold text-amber-800 block">Late</span>
               <strong className="text-base font-black text-amber-950">
-                {activeRegisterStats.late}
+                {activeCohort && registerViewMode === 'aligned'
+                  ? alignedRosterSummary.late
+                  : activeRegisterStats.late}
               </strong>
             </div>
             <div className="bg-rose-50/80 border border-rose-200 rounded-xl px-3 py-2">
               <span className="text-xs font-bold text-rose-800 block">Absent</span>
               <strong className="text-base font-black text-rose-950">
-                {activeRegisterStats.absent}
+                {activeCohort && registerViewMode === 'aligned'
+                  ? alignedRosterSummary.absent
+                  : activeRegisterStats.absent}
               </strong>
             </div>
             <div className="bg-indigo-50/80 border border-indigo-200 rounded-xl px-3 py-2">
               <span className="text-xs font-bold text-indigo-800 block">Excused</span>
               <strong className="text-base font-black text-indigo-950">
-                {activeRegisterStats.excused}
+                {activeCohort && registerViewMode === 'aligned'
+                  ? alignedRosterSummary.excused
+                  : activeRegisterStats.excused}
               </strong>
             </div>
             <div className="bg-amber-50/50 border border-amber-200 rounded-xl px-3 py-2">
-              <span className="text-xs font-bold text-amber-800 block">Pending</span>
+              <span className="text-xs font-bold text-amber-800 block">
+                {activeCohort && registerViewMode === 'aligned' ? 'Unmarked' : 'Pending'}
+              </span>
               <strong className="text-base font-black text-amber-900">
-                {activeRegisterStats.pending}
+                {activeCohort && registerViewMode === 'aligned'
+                  ? alignedRosterSummary.unmarkedCount
+                  : activeRegisterStats.pending}
               </strong>
             </div>
           </div>
@@ -1492,9 +1827,12 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
               <span className="text-xs font-bold text-slate-500 mr-1">Logged Session Dates:</span>
               <button
                 type="button"
-                onClick={() => setSelectedDate('')}
+                onClick={() => {
+                  setSelectedDate('');
+                  setRegisterViewMode('logs');
+                }}
                 className={`min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-bold border transition cursor-pointer ${
-                  selectedDate === ''
+                  selectedDate === '' && registerViewMode === 'logs'
                     ? 'bg-slate-900 text-white border-slate-900'
                     : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
                 }`}
@@ -1507,7 +1845,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                   type="button"
                   onClick={() => setSelectedDate(dt)}
                   className={`min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-mono font-bold border transition cursor-pointer tabular-nums-sdlr ${
-                    selectedDate === dt
+                    (registerViewMode === 'aligned' ? alignedSessionDate : selectedDate) === dt
                       ? 'bg-emerald-700 text-white border-emerald-700'
                       : 'bg-white text-slate-700 border-slate-200 hover:border-emerald-300'
                   }`}
@@ -1538,26 +1876,38 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
       )}
 
       {/* Filter Bar: Date, Cohort, Status, Search */}
-      <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 text-sm">
+      <div className="bg-white p-4 rounded-2xl border border-slate-200 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 text-sm">
         {/* Date Filter */}
         <div>
           <div className="flex items-center justify-between mb-1">
             <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider">
               Register Date:
             </label>
-            <button
-              type="button"
-              onClick={() => setSelectedDate(selectedDate ? '' : nairobiToday)}
-              className="text-xs font-bold text-emerald-700 hover:underline py-1 cursor-pointer"
-            >
-              {selectedDate ? 'Show All Dates' : 'Filter Today'}
-            </button>
+            {selectedDate ? (
+              <button
+                type="button"
+                onClick={() => setSelectedDate('')}
+                className="text-xs font-bold text-emerald-700 hover:underline py-1 cursor-pointer"
+              >
+                Show All Dates
+              </button>
+            ) : cohortLoggedDates.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => setSelectedDate(cohortLoggedDates[0])}
+                className="text-xs font-bold text-emerald-700 hover:underline py-1 cursor-pointer"
+              >
+                Latest Date
+              </button>
+            ) : null}
           </div>
           <input
             type="date"
+            min={activeCohortWindow?.startDate || undefined}
+            max={activeCohortWindow?.maxAllowedRegisterDate || nairobiYesterday}
             value={selectedDate}
             onChange={(e) => setSelectedDate(e.target.value)}
-            className="w-full min-h-[44px] p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-slate-800 outline-none focus:ring-2 focus:ring-emerald-600"
+            className="w-full min-h-[44px] p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-bold text-slate-800 outline-none focus:ring-2 focus:ring-emerald-600 tabular-nums-sdlr"
           />
         </div>
 
@@ -1591,6 +1941,9 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
             className="w-full min-h-[44px] p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-semibold text-slate-700 outline-none focus:ring-2 focus:ring-emerald-600"
           >
             <option value="all">All Statuses</option>
+            {activeCohort && registerViewMode === 'aligned' && (
+              <option value="unmarked">Unmarked Only</option>
+            )}
             <option value="present">Present</option>
             <option value="present_no_study">Present (Did Not Study)</option>
             <option value="late">Late</option>
@@ -1617,22 +1970,332 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
         </div>
       </div>
 
-      {/* Attendance Table */}
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-        <div className="p-4 border-b border-slate-200 flex flex-wrap justify-between items-center gap-2 bg-slate-50/60">
-          <span className="text-sm font-bold text-slate-700 tabular-nums-sdlr">
-            {filteredRegisters.length} Attendance Entries Logged
-          </span>
+      {/* Attendance Table (Aligned Daily Cohort Roster OR Logged Entries) */}
+      <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+        <div className="p-4 border-b border-slate-200 flex flex-wrap justify-between items-center gap-3 bg-slate-50/60">
+          <div className="flex flex-wrap items-center gap-3">
+            {activeCohort && (
+              <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-xl">
+                <button
+                  type="button"
+                  onClick={() => setRegisterViewMode('aligned')}
+                  className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0 ${
+                    registerViewMode === 'aligned'
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Daily Cohort Roster ({alignedCohortRoster.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRegisterViewMode('logs')}
+                  className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer whitespace-nowrap shrink-0 ${
+                    registerViewMode === 'logs'
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Register Log Entries ({filteredRegisters.length})
+                </button>
+              </div>
+            )}
+            <span className="text-sm font-bold text-slate-700 tabular-nums-sdlr">
+              {activeCohort && registerViewMode === 'aligned'
+                ? `${alignedSessionDate} · ${alignedRosterSummary.marked}/${alignedRosterSummary.total} Marked`
+                : `${filteredRegisters.length} Attendance Entries Logged`}
+            </span>
+          </div>
           <span className="text-xs text-slate-500">
             Africa/Nairobi (EAT) Timestamps
           </span>
         </div>
 
-        {filteredRegisters.length === 0 ? (
+        {activeCohort && registerViewMode === 'aligned' ? (
+          filteredAlignedRoster.length === 0 ? (
+            <div className="p-10 text-center text-sm text-slate-500 space-y-2">
+              <Users className="w-10 h-10 text-slate-300 mx-auto" />
+              <p className="font-bold text-slate-700">
+                {alignedCohortRoster.length === 0
+                  ? `No learners are enrolled in ${activeCohort.name} yet`
+                  : 'No learners match your filter'}
+              </p>
+              <p>
+                {alignedCohortRoster.length === 0
+                  ? 'Assign or register learners into this cohort from Learner Management first.'
+                  : 'Clear your search or status filter to view all enrolled learners.'}
+              </p>
+            </div>
+          ) : (
+            <>
+              {/* Aligned Daily Roster — Mobile */}
+              <div className="md:hidden divide-y divide-slate-100">
+                {filteredAlignedRoster.map((row) => {
+                  const reg = row.register;
+                  const isMarking = inlineMarkingLearnerId === row.learner.id;
+                  return (
+                    <div key={row.learner.id} className="p-4 space-y-2.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="font-extrabold text-slate-900 text-sm break-words">
+                            {row.learner.fullName}
+                          </p>
+                          <p className="text-xs text-slate-500 font-mono break-all">
+                            {row.learner.digitalId || row.learner.learnerId} ·{' '}
+                            <span className="font-sans font-semibold text-slate-700">
+                              {row.classLabel}
+                            </span>
+                          </p>
+                        </div>
+                        <span
+                          className={`text-xs font-extrabold uppercase shrink-0 ${
+                            !reg
+                              ? 'text-slate-500'
+                              : reg.status === 'present'
+                              ? 'text-emerald-700'
+                              : reg.status === 'late'
+                              ? 'text-amber-700'
+                              : reg.status === 'absent'
+                              ? 'text-rose-700'
+                              : 'text-indigo-700'
+                          }`}
+                        >
+                          {!reg
+                            ? 'Unmarked'
+                            : reg.didStudy === false
+                            ? 'Present (No Study)'
+                            : reg.status}
+                        </span>
+                      </div>
+
+                      <div className="bg-slate-50 rounded-xl p-2.5 border border-slate-200/80 text-xs space-y-1">
+                        {row.scheduledArea && (
+                          <span className="block font-bold text-emerald-700">
+                            {row.scheduledArea}
+                          </span>
+                        )}
+                        <p className="font-semibold text-slate-800">{row.scheduledTopic}</p>
+                      </div>
+
+                      {!reg ? (
+                        <div className="grid grid-cols-4 gap-1.5">
+                          {(['present', 'late', 'absent', 'excused'] as AttendanceStatus[]).map(
+                            (st) => (
+                              <button
+                                key={st}
+                                type="button"
+                                disabled={isMarking || Boolean(markingAllCohortId)}
+                                onClick={() =>
+                                  handleInlineQuickMark(
+                                    activeCohort,
+                                    row.learner,
+                                    st,
+                                    alignedSessionDate
+                                  )
+                                }
+                                className={`min-h-[38px] px-2 py-1.5 rounded-lg border text-xs font-bold capitalize transition cursor-pointer disabled:opacity-50 ${
+                                  st === 'present'
+                                    ? 'bg-emerald-50 hover:bg-emerald-700 text-emerald-800 hover:text-white border-emerald-200'
+                                    : st === 'late'
+                                    ? 'bg-amber-50 hover:bg-amber-600 text-amber-800 hover:text-white border-amber-200'
+                                    : st === 'absent'
+                                    ? 'bg-rose-50 hover:bg-rose-700 text-rose-800 hover:text-white border-rose-200'
+                                    : 'bg-indigo-50 hover:bg-indigo-700 text-indigo-800 hover:text-white border-indigo-200'
+                                }`}
+                              >
+                                {isMarking ? '...' : st}
+                              </button>
+                            )
+                          )}
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap gap-2">
+                          {reg.verificationStatus === 'pending_verification' && (
+                            <button
+                              type="button"
+                              onClick={() => handleVerify(reg)}
+                              className="flex-1 min-h-[38px] py-1.5 px-3 bg-emerald-100 hover:bg-emerald-200 text-emerald-800 font-bold rounded-xl text-xs transition cursor-pointer"
+                            >
+                              Verify
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleOpenCorrection(reg)}
+                            className="flex-1 min-h-[38px] py-1.5 px-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition cursor-pointer"
+                          >
+                            Correct
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteReg(reg)}
+                            disabled={deletingRegId === reg.id}
+                            className="min-h-[38px] py-1.5 px-3 bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 rounded-xl text-xs font-bold transition cursor-pointer"
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Aligned Daily Roster — Desktop Table */}
+              <div className="hidden md:block sdlr-scroll-x">
+                <table className="w-full min-w-[920px] text-left text-sm">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold text-xs uppercase tracking-wider">
+                    <tr>
+                      <th className="py-3 px-4">#</th>
+                      <th className="py-3 px-4">Learner</th>
+                      <th className="py-3 px-4">Class / Level</th>
+                      <th className="py-3 px-4">Aligned Session Topic ({alignedSessionDate})</th>
+                      <th className="py-3 px-4">Status</th>
+                      <th className="py-3 px-4">Understanding</th>
+                      <th className="py-3 px-4 text-right">Quick Mark / Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-slate-700">
+                    {filteredAlignedRoster.map((row, idx) => {
+                      const reg = row.register;
+                      const isMarking = inlineMarkingLearnerId === row.learner.id;
+                      return (
+                        <tr key={row.learner.id} className="hover:bg-slate-50/80 transition">
+                          <td className="py-3 px-4 text-slate-400 tabular-nums-sdlr">{idx + 1}</td>
+                          <td className="py-3 px-4">
+                            <strong className="text-slate-900 block">{row.learner.fullName}</strong>
+                            <span className="text-xs text-slate-500 font-mono">
+                              {row.learner.digitalId || row.learner.learnerId}
+                              {row.learner.grade ? ` · ${row.learner.grade}` : ''}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4">
+                            <span className="font-semibold text-slate-800 block">{row.classLabel}</span>
+                            {row.levelLabel && row.levelLabel !== row.classLabel && (
+                              <span className="text-xs text-slate-500">{row.levelLabel}</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 max-w-[260px]">
+                            {row.scheduledArea && (
+                              <span className="block text-xs font-bold text-emerald-700">
+                                {row.scheduledArea}
+                              </span>
+                            )}
+                            <span className="truncate block font-medium text-slate-900" title={row.scheduledTopic}>
+                              {row.scheduledTopic}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            {!reg ? (
+                              <span className="text-xs font-bold text-slate-500">Unmarked</span>
+                            ) : (
+                              <div>
+                                <span
+                                  className={`text-xs font-extrabold uppercase ${
+                                    reg.status === 'present'
+                                      ? 'text-emerald-700'
+                                      : reg.status === 'late'
+                                      ? 'text-amber-700'
+                                      : reg.status === 'absent'
+                                      ? 'text-rose-700'
+                                      : 'text-indigo-700'
+                                  }`}
+                                >
+                                  {reg.status}
+                                </span>
+                                {reg.didStudy === false && (
+                                  <span className="block text-xs font-semibold text-amber-800">
+                                    Did Not Study
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-4">
+                            {reg?.didStudy === false ? (
+                              <span className="text-xs text-slate-400">N/A</span>
+                            ) : reg?.understandingLevel ? (
+                              <span className="font-bold text-blue-700 uppercase text-xs">
+                                {reg.understandingLevel.replace('_', ' ')}
+                              </span>
+                            ) : (
+                              <span className="text-xs text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            {!reg ? (
+                              <div className="inline-flex items-center gap-1">
+                                {(['present', 'late', 'absent', 'excused'] as AttendanceStatus[]).map(
+                                  (st) => (
+                                    <button
+                                      key={st}
+                                      type="button"
+                                      disabled={isMarking || Boolean(markingAllCohortId)}
+                                      onClick={() =>
+                                        handleInlineQuickMark(
+                                          activeCohort,
+                                          row.learner,
+                                          st,
+                                          alignedSessionDate
+                                        )
+                                      }
+                                      className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-bold capitalize transition cursor-pointer disabled:opacity-50 ${
+                                        st === 'present'
+                                          ? 'bg-emerald-50 hover:bg-emerald-700 text-emerald-800 hover:text-white border-emerald-200'
+                                          : st === 'late'
+                                          ? 'bg-amber-50 hover:bg-amber-600 text-amber-800 hover:text-white border-amber-200'
+                                          : st === 'absent'
+                                          ? 'bg-rose-50 hover:bg-rose-700 text-rose-800 hover:text-white border-rose-200'
+                                          : 'bg-indigo-50 hover:bg-indigo-700 text-indigo-800 hover:text-white border-indigo-200'
+                                      }`}
+                                    >
+                                      {isMarking ? '...' : st}
+                                    </button>
+                                  )
+                                )}
+                              </div>
+                            ) : (
+                              <div className="inline-flex items-center gap-1">
+                                {reg.verificationStatus === 'pending_verification' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleVerify(reg)}
+                                    className="min-h-[34px] py-1 px-2.5 bg-emerald-100 hover:bg-emerald-200 text-emerald-800 font-bold rounded-lg text-xs transition cursor-pointer"
+                                  >
+                                    Verify
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenCorrection(reg)}
+                                  className="min-h-[34px] py-1 px-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold transition cursor-pointer"
+                                >
+                                  Correct
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteReg(reg)}
+                                  disabled={deletingRegId === reg.id}
+                                  className="min-h-[34px] py-1 px-2.5 bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 rounded-lg text-xs font-semibold transition cursor-pointer"
+                                >
+                                  Delete
+                                </button>
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )
+        ) : filteredRegisters.length === 0 ? (
           <div className="p-10 text-center text-sm text-slate-500 space-y-2">
             <ClipboardCheck className="w-10 h-10 text-slate-300 mx-auto" />
             <p className="font-bold text-slate-700">No registers match your filter</p>
-            <p>Select another date or click "Mark Absent / Excused" to record attendance manually.</p>
+            <p>Select another date, switch to Daily Cohort Roster, or click &ldquo;Mark Single Learner&rdquo; to record attendance.</p>
           </div>
         ) : (
           <>
@@ -2004,14 +2667,14 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
         )}
       </ResponsiveModal>
 
-      {/* MANUAL SINGLE-LEARNER REGISTER MODAL (PRESENT NO STUDY / ABSENT / EXCUSED) */}
+      {/* MANUAL SINGLE-LEARNER REGISTER MODAL (PRESENT / NO STUDY / LATE / ABSENT / EXCUSED) */}
       <ResponsiveModal
         open={showManualModal}
         onClose={() => setShowManualModal(false)}
         maxWidthClass="max-w-lg"
         headerVariant="amber"
         title="Record Learner Attendance Entry"
-        subtitle="Mark Present (Did Not Study), Absent, or Excused"
+        subtitle="Mark Present, Late, Absent, Excused, or Present (Did Not Study)"
       >
         <form onSubmit={handleManualSubmit} className="p-4 sm:p-6 space-y-4">
           {manualError && (
@@ -2029,8 +2692,15 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
               <select
                 value={manualCohortId}
                 onChange={(e) => {
-                  setManualCohortId(e.target.value);
+                  const nextId = e.target.value;
+                  setManualCohortId(nextId);
                   setManualLearnerId('');
+                  const nextCohort = orderedCohorts.find((c) => c.id === nextId);
+                  if (nextCohort) {
+                    setManualDate(
+                      getCohortTrainingWindow(nextCohort, nairobiToday).defaultPreviousRegisterDate
+                    );
+                  }
                 }}
                 className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-amber-600 outline-none"
               >
@@ -2049,10 +2719,11 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
               <input
                 type="date"
                 required
-                max={nairobiToday}
+                min={manualCohortWindow?.startDate || undefined}
+                max={manualCohortWindow?.maxAllowedRegisterDate || nairobiYesterday}
                 value={manualDate}
                 onChange={(e) => setManualDate(e.target.value)}
-                className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-bold focus:ring-2 focus:ring-amber-600 outline-none"
+                className="w-full min-h-[44px] p-2.5 bg-white border border-slate-300 rounded-xl text-sm font-bold focus:ring-2 focus:ring-amber-600 outline-none tabular-nums-sdlr"
               />
             </div>
           </div>
@@ -2073,6 +2744,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                   const targetCohort = cohorts.find((c) => c.id === manualCohortId);
                   return targetCohort ? isLearnerInCohort(l, targetCohort) : true;
                 })
+                .sort((a, b) => (a.fullName || '').localeCompare(b.fullName || ''))
                 .map((lr) => (
                   <option key={lr.id} value={lr.id}>
                     {lr.fullName} ({lr.digitalId || lr.learnerId})
@@ -2083,9 +2755,31 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
 
           <div>
             <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
-              Attendance & Study Status *
+              Attendance &amp; Study Status *
             </label>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => setManualStatus('present')}
+                className={`min-h-[44px] py-2 px-3 rounded-xl border text-xs font-bold transition cursor-pointer ${
+                  manualStatus === 'present'
+                    ? 'bg-emerald-700 border-emerald-700 text-white'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                Present (Studied)
+              </button>
+              <button
+                type="button"
+                onClick={() => setManualStatus('late')}
+                className={`min-h-[44px] py-2 px-3 rounded-xl border text-xs font-bold transition cursor-pointer ${
+                  manualStatus === 'late'
+                    ? 'bg-blue-700 border-blue-700 text-white'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                Late
+              </button>
               <button
                 type="button"
                 onClick={() => setManualStatus('present_no_study')}
@@ -2095,7 +2789,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                     : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                 }`}
               >
-                Present — Did Not Study
+                Present (No Study)
               </button>
               <button
                 type="button"
@@ -2121,6 +2815,35 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
               </button>
             </div>
           </div>
+
+          {(manualStatus === 'present' || manualStatus === 'late') && (
+            <div>
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                Understanding Level (Optional)
+              </label>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                {UNDERSTANDING_LEVEL_OPTIONS.map((opt) => {
+                  const active = manualUnderstanding === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() =>
+                        setManualUnderstanding(active ? '' : opt.value)
+                      }
+                      className={`min-h-[38px] px-2.5 py-1.5 rounded-xl border text-xs font-bold transition cursor-pointer ${
+                        active
+                          ? opt.pillActive
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {manualStatus === 'present_no_study' && (
             <div className="bg-amber-50 border border-amber-200 rounded-xl p-3.5 space-y-2.5">
@@ -2544,8 +3267,8 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                   const nextId = e.target.value;
                   setBatchCohortId(nextId);
                   const nextCohort = orderedCohorts.find((c) => c.id === nextId);
-                  if (nextCohort && isPreviousHolidayCohort(nextCohort, nairobiToday)) {
-                    setBatchDate(resolveHistoricalCohortDate(nextCohort, nairobiToday));
+                  if (nextCohort) {
+                    setBatchDate(getCohortTrainingWindow(nextCohort, nairobiToday).defaultPreviousRegisterDate);
                   }
                   setBatchStatuses({});
                   setBatchUnderstandings({});
@@ -2577,7 +3300,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
                 max={
                   batchTargetCohort
                     ? getCohortTrainingWindow(batchTargetCohort, nairobiToday).maxAllowedRegisterDate
-                    : nairobiToday
+                    : nairobiYesterday
                 }
                 value={batchDate}
                 onChange={(e) => {

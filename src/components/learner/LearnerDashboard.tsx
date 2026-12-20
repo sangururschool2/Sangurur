@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { auth, db } from '../../services/firebase';
-import { collection, doc, getDocs, query, runTransaction, where } from 'firebase/firestore';
+import { collection, doc, getDocs, limit, query, runTransaction, where } from 'firebase/firestore';
 import { learnerFetch } from '../../utils/authHeaders';
 import {
   Cohort,
@@ -223,11 +223,7 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
     setCoverageSuccess(null);
     setEditingUnderstandingTopicId(null);
     if (activeCohortWindow) {
-      setCoverageDate(
-        activeCohortWindow.hasEnded
-          ? activeCohortWindow.defaultPreviousRegisterDate
-          : nairobiToday
-      );
+      setCoverageDate(activeCohortWindow.defaultPreviousRegisterDate);
     }
   }, [activeCohort?.id]);
 
@@ -348,7 +344,7 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
           setQuestionnaireResponses(qJson.reactions);
         } else if ((!qRes || qRes.status === 503) && auth.currentUser?.uid === learnerProfile.id) {
           const snap = await getDocs(
-            query(collection(db, 'studentReactions'), where('learnerDocId', '==', learnerProfile.id))
+            query(collection(db, 'studentReactions'), where('learnerDocId', '==', learnerProfile.id), limit(50))
           ).catch(() => null);
           if (snap) {
             const list = snap.docs
@@ -409,9 +405,6 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
     }
   };
 
-  // Check if register already submitted today
-  const todaySubmission = registers.find((r) => r.date === nairobiToday);
-
   // Calculate totals and metrics
   const totalSubmissions = registers.length;
   const presentCount = registers.filter((r) => r.status === 'present').length;
@@ -434,14 +427,14 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
         curriculumSnapshot: activeCurriculumSnapshot,
         timetableEntries,
         registers,
-        maxReferenceDate: activeCohortWindow?.maxAllowedRegisterDate || nairobiToday,
+        maxReferenceDate: activeCohortWindow?.maxAllowedRegisterDate || nairobiYesterday,
       }),
     [
       activeCurriculumSnapshot,
       timetableEntries,
       registers,
       activeCohortWindow?.maxAllowedRegisterDate,
-      nairobiToday,
+      nairobiYesterday,
     ]
   );
 
@@ -471,14 +464,14 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
     const fallback =
       defaultPreviousRegDate ||
       activeCohortWindow?.maxAllowedRegisterDate ||
-      nairobiToday;
+      nairobiYesterday;
     if (!candidateDate || !/^\d{4}-\d{2}-\d{2}$/.test(candidateDate)) {
       return fallback;
     }
     if (activeCohortWindow?.startDate && candidateDate < activeCohortWindow.startDate) {
       return activeCohortWindow.startDate;
     }
-    const maxDate = activeCohortWindow?.maxAllowedRegisterDate || nairobiToday;
+    const maxDate = activeCohortWindow?.maxAllowedRegisterDate || nairobiYesterday;
     if (candidateDate > maxDate) {
       return maxDate;
     }
@@ -533,12 +526,12 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
       );
       return false;
     }
-    const maxAllowed = activeCohortWindow?.maxAllowedRegisterDate || nairobiToday;
-    if (targetDate > maxAllowed) {
+    const maxAllowed = activeCohortWindow?.maxAllowedRegisterDate || nairobiYesterday;
+    if (targetDate >= nairobiToday || targetDate > maxAllowed) {
       setCoverageError(
         cohortHasEnded
           ? `Training ended on ${activeCohortWindow?.endDate}. Choose a date between ${activeCohortWindow?.startDate || 'start'} and ${activeCohortWindow?.endDate}.`
-          : `Selected date (${targetDate}) cannot be after ${nairobiToday}.`
+          : `Selected date (${targetDate}) must be a previous session date on or before ${maxAllowed}.`
       );
       return false;
     }
@@ -788,29 +781,14 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
           {sidebarCollapsed && (
             <div className="lg:hidden flex flex-wrap items-center gap-2">
               {activeCohort && activeCohort.status === 'active' && (
-                cohortHasEnded ? (
-                  <button
-                    type="button"
-                    onClick={() => openRegisterForDate(defaultPreviousRegDate)}
-                    className="flex-1 min-h-[44px] py-2 px-3 rounded-xl font-black text-xs sm:text-sm flex items-center justify-center gap-1.5 shadow-sm cursor-pointer bg-amber-400 text-slate-950"
-                  >
-                    <History className="w-4 h-4 shrink-0" />
-                    <span>MARK PREVIOUS REGISTER</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => openRegisterForDate(nairobiToday)}
-                    className={`flex-1 min-h-[44px] py-2 px-3 rounded-xl font-black text-xs sm:text-sm flex items-center justify-center gap-1.5 shadow-sm cursor-pointer ${
-                      todaySubmission
-                        ? 'bg-white text-emerald-900'
-                        : 'bg-amber-400 text-slate-950'
-                    }`}
-                  >
-                    <Calendar className="w-4 h-4 shrink-0" />
-                    <span>{todaySubmission ? "View Today's Register" : "MARK TODAY'S REGISTER"}</span>
-                  </button>
-                )
+                <button
+                  type="button"
+                  onClick={() => openRegisterForDate(defaultPreviousRegDate)}
+                  className="flex-1 min-h-[44px] py-2 px-3 rounded-xl font-black text-xs sm:text-sm flex items-center justify-center gap-1.5 shadow-sm cursor-pointer bg-amber-400 text-slate-950"
+                >
+                  <History className="w-4 h-4 shrink-0" />
+                  <span>MARK PREVIOUS REGISTER</span>
+                </button>
               )}
               <button
                 type="button"
@@ -918,16 +896,28 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                 <div className="bg-white/15 border border-white/25 rounded-xl p-3 text-sm text-amber-100">
                   This cohort is archived. Daily register submissions are closed.
                 </div>
-              ) : cohortHasEnded ? (
+              ) : (
                 <div className="bg-white/15 border border-white/25 rounded-xl p-3 space-y-2.5">
                   <div className="flex items-center space-x-1.5 text-amber-200 text-xs font-bold uppercase tracking-wider">
                     <History className="w-4 h-4 text-amber-300 shrink-0" />
-                    <span>Training Ended ({activeCohortWindow?.endDate})</span>
+                    <span>
+                      {cohortHasEnded
+                        ? `Training Ended (${activeCohortWindow?.endDate})`
+                        : 'Previous Session Registers'}
+                    </span>
                   </div>
                   <p className="text-xs text-emerald-100 leading-relaxed">
-                    There is no register for today ({nairobiToday}). Training ran from{' '}
-                    <strong className="text-white">{activeCohortWindow?.startDate || 'start'}</strong> to{' '}
-                    <strong className="text-white">{activeCohortWindow?.endDate}</strong> — you can mark or update previous registers.
+                    {cohortHasEnded ? (
+                      <>
+                        Training ran from{' '}
+                        <strong className="text-white">{activeCohortWindow?.startDate || 'start'}</strong> to{' '}
+                        <strong className="text-white">{activeCohortWindow?.endDate}</strong> — mark or update previous session registers below.
+                      </>
+                    ) : (
+                      <>
+                        Mark or update any previous session register{activeCohortWindow?.startDate ? ` from ${activeCohortWindow.startDate}` : ''}.
+                      </>
+                    )}
                   </p>
                   <button
                     type="button"
@@ -937,59 +927,6 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                     <History className="w-4 h-4 text-slate-950 shrink-0" />
                     <span>MARK PREVIOUS REGISTER</span>
                     <ChevronRight className="w-4 h-4 shrink-0" />
-                  </button>
-                </div>
-              ) : todaySubmission ? (
-                <div className="bg-white/15 border border-white/25 rounded-xl p-3 space-y-2">
-                  <div className="flex items-center space-x-1.5 text-emerald-200 text-xs font-bold uppercase tracking-wider">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-300 shrink-0" />
-                    <span>Register Submitted Today</span>
-                  </div>
-                  <p className="text-sm font-black text-white">
-                    Status: {todaySubmission.status.toUpperCase()}
-                    {todaySubmission.didStudy === false ? ' (DID NOT STUDY)' : ''}
-                  </p>
-                  <p className="text-xs text-emerald-100 line-clamp-2">
-                    {todaySubmission.didStudy === false
-                      ? `Reason: ${todaySubmission.nonStudyReason || 'Did not study'}`
-                      : `Area/Topic: ${todaySubmission.topicTitle || 'Session Recorded'}`}
-                  </p>
-                  <div className="flex flex-col sm:grid sm:grid-cols-2 lg:flex lg:flex-col gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => openRegisterForDate(nairobiToday)}
-                      className="w-full min-h-[44px] text-sm bg-white text-emerald-900 font-bold px-3 py-2 rounded-xl shadow-xs hover:bg-emerald-50 transition text-center cursor-pointer"
-                    >
-                      View Today’s Register
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openRegisterForDate(nairobiYesterday)}
-                      className="w-full min-h-[44px] text-sm bg-black/25 hover:bg-black/35 text-white border border-white/25 font-bold px-3 py-2 rounded-xl transition flex items-center justify-center space-x-1.5 cursor-pointer"
-                    >
-                      <History className="w-4 h-4 shrink-0" />
-                      <span>Mark Previous Day</span>
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="flex flex-col sm:grid sm:grid-cols-2 lg:flex lg:flex-col gap-2">
-                  <button
-                    type="button"
-                    onClick={() => openRegisterForDate(nairobiToday)}
-                    className="w-full min-h-[46px] py-3 px-4 bg-amber-400 hover:bg-amber-300 text-slate-950 font-black rounded-xl shadow-lg transition-all flex items-center justify-center space-x-2 text-sm ring-2 ring-amber-300/40 cursor-pointer"
-                  >
-                    <Calendar className="w-4 h-4 text-slate-950 shrink-0" />
-                    <span>MARK TODAY'S REGISTER</span>
-                    <ChevronRight className="w-4 h-4 shrink-0" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => openRegisterForDate(nairobiYesterday)}
-                    className="w-full min-h-[44px] text-sm bg-black/25 hover:bg-black/35 text-white border border-white/25 font-bold px-3 py-2 rounded-xl transition flex items-center justify-center space-x-1.5 cursor-pointer"
-                  >
-                    <History className="w-4 h-4 text-amber-300 shrink-0" />
-                    <span>Mark / Update Previous Day</span>
                   </button>
                 </div>
               )}
@@ -1007,29 +944,11 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
             {sidebarCollapsed && activeCohort && activeCohort.status === 'active' && (
               <button
                 type="button"
-                onClick={() =>
-                  openRegisterForDate(cohortHasEnded ? defaultPreviousRegDate : nairobiToday)
-                }
-                title={
-                  cohortHasEnded
-                    ? 'Mark Previous Register'
-                    : todaySubmission
-                    ? "View Today's Register"
-                    : "Mark Today's Register"
-                }
-                className={`w-11 h-11 rounded-xl flex items-center justify-center transition-all shadow-xs cursor-pointer ${
-                  !cohortHasEnded && todaySubmission
-                    ? 'bg-white text-emerald-900 hover:bg-emerald-50'
-                    : 'bg-amber-400 text-slate-950 hover:bg-amber-300'
-                }`}
+                onClick={() => openRegisterForDate(defaultPreviousRegDate)}
+                title="Mark Previous Register"
+                className="w-11 h-11 rounded-xl flex items-center justify-center transition-all shadow-xs cursor-pointer bg-amber-400 text-slate-950 hover:bg-amber-300"
               >
-                {cohortHasEnded ? (
-                  <History className="w-5 h-5" />
-                ) : todaySubmission ? (
-                  <CheckCircle2 className="w-5 h-5" />
-                ) : (
-                  <Calendar className="w-5 h-5" />
-                )}
+                <History className="w-5 h-5" />
               </button>
             )}
 
@@ -1163,36 +1082,36 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
 
       {/* Grid: 3 Main Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 sm:gap-5">
-        {/* Card 1: Today's Status & Attendance Rate */}
+        {/* Card 1: Cohort Attendance Summary */}
         <div className="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs space-y-3">
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold uppercase text-slate-600 tracking-wider">
-              {cohortHasEnded ? 'Cohort Attendance' : "Today's Attendance"}
+              Cohort Attendance
             </span>
             <Clock className="w-4 h-4 text-emerald-600" />
           </div>
 
           <div className="flex items-baseline flex-wrap gap-2">
             <span className="text-2xl font-black text-slate-900">
-              {cohortHasEnded
-                ? 'ENDED'
-                : todaySubmission
-                ? todaySubmission.status.toUpperCase()
-                : 'PENDING'}
+              {cohortHasEnded ? 'ENDED' : `${totalSubmissions} LOGGED`}
             </span>
             <span className="text-sm text-slate-500 font-medium">
               {cohortHasEnded
                 ? `(Ended ${activeCohortWindow?.endDate})`
-                : `(${nairobiToday})`}
+                : activeCohortWindow?.startDate
+                ? `(From ${activeCohortWindow.startDate})`
+                : '(Previous Sessions)'}
             </span>
           </div>
 
           <p className="text-sm text-slate-600">
             {cohortHasEnded
-              ? `No register for today (${nairobiToday}) — training ended on ${activeCohortWindow?.endDate}. Mark or update any previous register from ${activeCohortWindow?.startDate || 'start'} to ${activeCohortWindow?.endDate}.`
-              : todaySubmission
-              ? 'Your attendance has been logged and sent to your teacher for review.'
-              : 'Please mark your register for today before class begins.'}
+              ? `Training ended on ${activeCohortWindow?.endDate}. Mark or update any previous register from ${activeCohortWindow?.startDate || 'start'} to ${activeCohortWindow?.endDate}.`
+              : `Mark or update your attendance registers for previous session dates${
+                  activeCohortWindow?.maxAllowedRegisterDate
+                    ? ` up to ${activeCohortWindow.maxAllowedRegisterDate}`
+                    : ''
+                }.`}
           </p>
 
           <div className="pt-2 border-t border-slate-100 flex flex-wrap justify-between gap-2 text-sm text-slate-600 font-semibold">
@@ -1518,7 +1437,7 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                         {day.date}
                       </span>
                       <span className="px-2 py-0.5 rounded-md bg-white border border-amber-200 text-xs font-bold text-amber-900">
-                        {day.isToday ? 'Today' : day.shortWeekday}
+                        {day.shortWeekday}
                       </span>
                     </div>
                     <p className="text-xs text-slate-600 truncate">
@@ -1759,7 +1678,7 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                       type="date"
                       value={effectiveCoverageDate}
                       min={activeCohortWindow?.startDate || undefined}
-                      max={activeCohortWindow?.maxAllowedRegisterDate || nairobiToday}
+                      max={activeCohortWindow?.maxAllowedRegisterDate || nairobiYesterday}
                       onChange={(e) => setCoverageDate(e.target.value)}
                       className="w-full min-h-[42px] px-3 py-2 bg-white border border-blue-300 rounded-xl text-sm font-bold text-slate-900 outline-none focus:ring-2 focus:ring-blue-600"
                     />
@@ -2097,14 +2016,12 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
       {/* Weekly Timetable & Scheduled Topics */}
       {timetableEntries.length > 0 && (() => {
         const timetableRefDate =
-          cohortHasEnded && activeCohortWindow?.endDate
-            ? activeCohortWindow.endDate
-            : nairobiToday;
-        const todayAlignment = retrieveDayTimetableLesson({
+          activeCohortWindow?.maxAllowedRegisterDate || nairobiYesterday;
+        const sessionAlignment = retrieveDayTimetableLesson({
           entries: timetableEntries,
           dateYmd: timetableRefDate,
         });
-        const activeWeek = todayAlignment.matchedWeek || timetableEntries[0];
+        const activeWeek = sessionAlignment.matchedWeek || timetableEntries[0];
         const weeksToDisplay = showAllWeeksTimetable ? timetableEntries : [activeWeek];
         const learnerTier = getLearnerEducationTier(
           learnerProfile,
@@ -2155,35 +2072,35 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
               )}
             </div>
 
-            {/* Today's / Final Session Auto-Detected Lesson Strip */}
-            {todayAlignment.primarySlot && (
+            {/* Latest Session Lesson Strip */}
+            {sessionAlignment.primarySlot && (
               <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div className="space-y-0.5 min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="px-2 py-0.5 rounded-full bg-emerald-700 text-white text-xs font-extrabold uppercase">
                       {cohortHasEnded
-                        ? `Final ${todayAlignment.weekday} Lesson (${timetableRefDate})`
-                        : `${todayAlignment.weekday} Lesson`}
+                        ? `Final ${sessionAlignment.weekday} Lesson (${timetableRefDate})`
+                        : `${sessionAlignment.weekday} Lesson (${timetableRefDate})`}
                     </span>
                     <span className="text-xs font-bold text-emerald-900">
-                      {todayAlignment.primarySlot.learningArea}
+                      {sessionAlignment.primarySlot.learningArea}
                     </span>
-                    {todayAlignment.primarySlot.timeSlot && (
+                    {sessionAlignment.primarySlot.timeSlot && (
                       <span className="text-xs font-mono text-emerald-700">
-                        {todayAlignment.primarySlot.timeSlot}
+                        {sessionAlignment.primarySlot.timeSlot}
                       </span>
                     )}
                   </div>
                   <p className="text-sm font-extrabold text-slate-900">
-                    {todayAlignment.primarySlot.topicTitle}
+                    {sessionAlignment.primarySlot.topicTitle}
                   </p>
-                  {todayAlignment.primarySlot.practicalActivity && (
+                  {sessionAlignment.primarySlot.practicalActivity && (
                     <p className="text-xs text-slate-600">
-                      Activity: {todayAlignment.primarySlot.practicalActivity}
+                      Activity: {sessionAlignment.primarySlot.practicalActivity}
                     </p>
                   )}
                 </div>
-                {cohortHasEnded ? (
+                {activeCohort?.status === 'active' && (
                   <button
                     type="button"
                     onClick={() => openRegisterForDate(defaultPreviousRegDate)}
@@ -2191,28 +2108,18 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                   >
                     Mark / Update Previous Register
                   </button>
-                ) : (
-                  !todaySubmission && (
-                    <button
-                      type="button"
-                      onClick={() => openRegisterForDate(nairobiToday)}
-                      className="min-h-[40px] px-3.5 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold rounded-xl shrink-0 cursor-pointer transition"
-                    >
-                      Mark Register for This Lesson
-                    </button>
-                  )
                 )}
               </div>
             )}
 
             <div className="space-y-4">
               {weeksToDisplay.map((week) => {
-                const isThisWeek = week.startDate <= timetableRefDate && timetableRefDate <= week.endDate;
+                const isLatestWeek = week.startDate <= timetableRefDate && timetableRefDate <= week.endDate;
                 return (
                   <div
                     key={week.id}
                     className={`rounded-xl border p-4 space-y-3 ${
-                      isThisWeek
+                      isLatestWeek
                         ? 'border-emerald-300 bg-emerald-50/40'
                         : 'border-slate-200 bg-slate-50/60'
                     }`}
@@ -2226,9 +2133,9 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                           <span className="text-sm font-semibold text-slate-600">
                             {week.startDate} to {week.endDate}
                           </span>
-                          {isThisWeek && (
+                          {isLatestWeek && (
                             <span className="px-2.5 py-0.5 rounded-full bg-emerald-700 text-white text-xs font-black uppercase">
-                              {cohortHasEnded ? 'Final Week' : 'This Week'}
+                              {cohortHasEnded ? 'Final Week' : 'Latest Session Week'}
                             </span>
                           )}
                         </div>
@@ -2242,37 +2149,24 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-2.5">
-                      {(week.topics || []).map((slot) => {
-                        const isTodaySlot =
-                          !cohortHasEnded &&
-                          todayAlignment.primarySlot?.id === slot.id &&
-                          week.id === activeWeek.id;
-                        return (
-                          <div
-                            key={slot.id}
-                            className={`rounded-xl p-3 text-sm space-y-1 shadow-2xs border ${
-                              isTodaySlot
-                                ? 'bg-emerald-50 border-emerald-400 ring-1 ring-emerald-400'
-                                : 'bg-white border-slate-200'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between text-xs font-bold text-emerald-800 uppercase">
-                              <span>
-                                {slot.dayOfWeek}
-                                {isTodaySlot ? ' (Today)' : ''}
-                              </span>
-                              <span className="font-mono text-slate-500">{slot.timeSlot}</span>
-                            </div>
-                            <p className="font-bold text-slate-900 leading-snug">{slot.topicTitle}</p>
-                            <p className="text-xs text-blue-800 font-semibold">{slot.learningArea}</p>
-                            {slot.practicalActivity && (
-                              <p className="text-xs text-slate-500 leading-snug">
-                                {slot.practicalActivity}
-                              </p>
-                            )}
+                      {(week.topics || []).map((slot) => (
+                        <div
+                          key={slot.id}
+                          className="rounded-xl p-3 text-sm space-y-1 shadow-2xs border bg-white border-slate-200"
+                        >
+                          <div className="flex items-center justify-between text-xs font-bold text-emerald-800 uppercase">
+                            <span>{slot.dayOfWeek}</span>
+                            <span className="font-mono text-slate-500">{slot.timeSlot}</span>
                           </div>
-                        );
-                      })}
+                          <p className="font-bold text-slate-900 leading-snug">{slot.topicTitle}</p>
+                          <p className="text-xs text-blue-800 font-semibold">{slot.learningArea}</p>
+                          {slot.practicalActivity && (
+                            <p className="text-xs text-slate-500 leading-snug">
+                              {slot.practicalActivity}
+                            </p>
+                          )}
+                        </div>
+                      ))}
                     </div>
                   </div>
                 );
@@ -2345,7 +2239,7 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
             <p>
               {cohortHasEnded
                 ? `Click "MARK PREVIOUS REGISTER" to log your attendance between ${activeCohortWindow?.startDate || 'start'} and ${activeCohortWindow?.endDate}.`
-                : 'Click "MARK TODAY\'S REGISTER" to submit your first session entry!'}
+                : 'Click "MARK PREVIOUS REGISTER" to log your attendance for a previous session date.'}
             </p>
           </div>
         ) : (
@@ -2600,7 +2494,7 @@ export const LearnerDashboard: React.FC<LearnerDashboardProps> = ({
           cohortClass={levelResolution.matchedBy !== 'fallback' ? activeClass : null}
           cohortMembership={activeMembership}
           learner={learnerProfile}
-          existingSubmission={todaySubmission}
+          existingSubmission={undefined}
           allRegisters={registers}
           initialDate={registerModalDate}
           onClose={() => setShowRegisterModal(false)}

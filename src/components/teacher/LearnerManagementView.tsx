@@ -47,6 +47,7 @@ import {
   removeOrDeleteLearnersInCohort,
   assignLearnersToCohorts,
   getWeeklyTimetable,
+  invalidateLearnersCache,
 } from '../../services/dataService';
 import { SchoolLogo } from '../common/SchoolLogo';
 import { DigitalIdCardModal } from '../common/DigitalIdCardModal';
@@ -560,6 +561,7 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
         reusedExisting: isReusedExisting,
       });
 
+      invalidateLearnersCache();
       await onRefresh();
       setShowSingleModal(false);
       setSingleName('');
@@ -871,6 +873,7 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
       const updatedNum = Number(data.updatedCount || 0);
       const novDecMatchedNum = Number(data.novDecMatchedCount || 0);
 
+      invalidateLearnersCache();
       await onRefresh();
       const summaryParts: string[] = [];
       if (createdNum > 0) {
@@ -969,6 +972,7 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
         cohortName,
       });
 
+      invalidateLearnersCache();
       await onRefresh();
     } catch (err: any) {
       setActionError(err.message || 'Error resetting password');
@@ -1110,6 +1114,7 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
       const updatedName = editFullName.trim();
       setEditingLearner(null);
       setActionSuccess(`Student details updated for ${updatedName}.`);
+      invalidateLearnersCache();
       await onRefresh();
     } catch (err: any) {
       setEditError(err.message || 'Error updating student details');
@@ -1166,6 +1171,7 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
 
       setConfirmDeleteTarget(null);
       setActionSuccess(`Removed ${learner.fullName} (${learner.digitalId || learner.learnerId}) from the register.`);
+      invalidateLearnersCache();
       await onRefresh();
     } catch (err: any) {
       setActionError(err.message || 'Error deleting student record');
@@ -1274,6 +1280,7 @@ export const LearnerManagementView: React.FC<LearnerManagementViewProps> = ({
 
       setSelectedLearnerIds([]);
       setBatchCohortActionModal(null);
+      invalidateLearnersCache();
       await onRefresh();
     } catch (err: any) {
       setActionError(err?.message || 'Failed to process learner removal/deletion.');
