@@ -21,6 +21,7 @@ import {
 } from '../utils/reportFieldUtils';
 import { computeWeeklyReportSummary } from '../utils/weeklyReportSummaryUtils';
 import { formatRegisterTopicsDisplay } from '../utils/syllabusCoverageUtils';
+import { formatCleanSchoolName } from '../utils/learnerMatchUtils';
 import { buildPersonalizedCertificatePdfBytes } from './certificatePdfService';
 
 export type PdfReportContext = ReportLookupContext;
@@ -153,6 +154,8 @@ export async function generateDailyAttendancePDF(
       idx + 1,
       resolveReportLearnerName(r, lr),
       r.learnerId,
+      lr?.grade || '—',
+      lr?.schoolName ? formatCleanSchoolName(lr.schoolName) : '—',
       resolveReportLearnerLevel(r, lr, regCohort, context),
       r.status.toUpperCase(),
       r.timestamp ? new Date(r.timestamp).toLocaleTimeString('en-KE', { timeZone: 'Africa/Nairobi', hour: '2-digit', minute: '2-digit' }) : '—',
@@ -171,11 +174,11 @@ export async function generateDailyAttendancePDF(
 
   autoTable(doc, {
     startY: startY + 4,
-    head: [['#', 'Learner Name', 'Digital ID', 'Level', 'Status', 'Time', 'Area of Study', 'Topic Covered', 'Understanding', 'Review']],
+    head: [['#', 'Learner Name', 'Digital ID', 'Grade', 'Student School', 'Level', 'Status', 'Time', 'Area of Study', 'Topic Covered', 'Understanding', 'Review']],
     body: tableData,
     theme: 'grid',
     headStyles: { fillColor: [15, 118, 110], textColor: [255, 255, 255], fontStyle: 'bold' },
-    styles: { fontSize: 7.5, cellPadding: 2.2 },
+    styles: { fontSize: 6.8, cellPadding: 1.9 },
   });
 
   drawSchoolFooter(doc);
@@ -529,6 +532,8 @@ export async function generateCohortAttendancePDF(
       r.date,
       resolveReportLearnerName(r, lr),
       r.learnerId,
+      lr?.grade || '—',
+      lr?.schoolName ? formatCleanSchoolName(lr.schoolName) : '—',
       resolveReportLearnerLevel(r, lr, regCohort, context),
       r.status.toUpperCase(),
       resolveReportAreaOfStudy(r, regCohort, context, lr),
@@ -541,11 +546,11 @@ export async function generateCohortAttendancePDF(
 
   autoTable(doc, {
     startY,
-    head: [['#', 'Date', 'Learner Name', 'Digital ID', 'Level', 'Status', 'Area of Study', 'Topic Covered', 'Audit State']],
+    head: [['#', 'Date', 'Learner Name', 'Digital ID', 'Grade', 'Student School', 'Level', 'Status', 'Area of Study', 'Topic Covered', 'Audit State']],
     body: tableData,
     theme: 'grid',
     headStyles: { fillColor: [30, 58, 138] },
-    styles: { fontSize: 7.5, cellPadding: 2.2 },
+    styles: { fontSize: 6.9, cellPadding: 1.9 },
   });
 
   drawSchoolFooter(doc);

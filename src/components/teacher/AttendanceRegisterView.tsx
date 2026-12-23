@@ -47,6 +47,7 @@ import { useAuth } from '../../context/AuthContext';
 import { auth } from '../../services/firebase';
 import { teacherFetch } from '../../utils/authHeaders';
 import { ResponsiveModal } from '../common/ResponsiveUI';
+import { AttendanceListDownloadModal } from './AttendanceListDownloadModal';
 import {
   ClipboardCheck,
   Search,
@@ -209,6 +210,7 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
   const [selectedCohortId, setSelectedCohortId] = useState<string>(initialCohortFilter || 'all');
   const [selectedStatus, setSelectedStatus] = useState<string>('all');
   const [searchTerm, setSearchTerm] = useState<string>('');
+  const [showAttendanceListModal, setShowAttendanceListModal] = useState<boolean>(false);
 
   const orderedCohorts = useMemo(() => sortCohortsChronologically(cohorts), [cohorts]);
   const cohortSummaries = useMemo(
@@ -1541,6 +1543,15 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
           >
             <FileSpreadsheet className="w-4 h-4 shrink-0" />
             <span>Export Excel</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowAttendanceListModal(true)}
+            className="w-full lg:w-auto min-h-[44px] py-2 px-3.5 bg-blue-700 hover:bg-blue-800 text-white font-bold rounded-xl text-sm flex items-center justify-center space-x-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Download className="w-4 h-4 shrink-0" />
+            <span>Attendance List (Grade &amp; School)</span>
           </button>
         </div>
       </div>
@@ -3899,6 +3910,17 @@ export const AttendanceRegisterView: React.FC<AttendanceRegisterViewProps> = ({
           );
         })()}
       </ResponsiveModal>
+
+      <AttendanceListDownloadModal
+        open={showAttendanceListModal}
+        onClose={() => setShowAttendanceListModal(false)}
+        cohorts={cohorts}
+        cohortLevels={cohortLevels}
+        cohortClasses={cohortClasses}
+        learners={learners}
+        registers={registers}
+        defaultCohortId={selectedCohortId !== 'all' ? selectedCohortId : undefined}
+      />
     </div>
   );
 };

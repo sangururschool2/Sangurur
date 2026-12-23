@@ -56,6 +56,13 @@ import {
 } from '../../services/comparativeReportExporter';
 import { AprilAugustComparativePanel } from './AprilAugustComparativePanel';
 import { ComprehensiveReportModal } from './ComprehensiveReportModal';
+import {
+  AttendanceListGroupBy,
+  buildAttendanceListDataset,
+  exportAttendanceListByGradeToCSV,
+  exportAttendanceListByGradeToExcel,
+  generateAttendanceListByGradePDF,
+} from '../../services/attendanceListExporter';
 import { SchoolLogo } from '../common/SchoolLogo';
 import {
   FileSpreadsheet,
@@ -78,7 +85,8 @@ export type ReportType =
   | 'individual_progress'
   | 'support_needed'
   | 'student_reactions'
-  | 'april_august_comparative';
+  | 'april_august_comparative'
+  | 'attendance_list_by_grade';
 
 interface ReportsViewProps {
   cohorts: Cohort[];
@@ -142,6 +150,11 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   const [isExportingComparativePdf, setIsExportingComparativePdf] = useState(false);
   const [isExportingComparativeExcel, setIsExportingComparativeExcel] = useState(false);
   const [showComprehensiveModal, setShowComprehensiveModal] = useState(false);
+  const [attListGradeKey, setAttListGradeKey] = useState<string>('all');
+  const [attListSchoolKey, setAttListSchoolKey] = useState<string>('all');
+  const [attListSpecificDate, setAttListSpecificDate] = useState<string>('');
+  const [attListGroupBy, setAttListGroupBy] = useState<AttendanceListGroupBy>('grade');
+  const [attListIncludeSig, setAttListIncludeSig] = useState<boolean>(false);
 
   useEffect(() => {
     if (initialReportType) {
@@ -334,6 +347,44 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     [selectedReport, reportData, reportContext, activeCohort]
   );
 
+  const attendanceListParams = useMemo(
+    () => ({
+      cohorts,
+      cohortLevels,
+      cohortClasses,
+      learners,
+      registers,
+      cohortId: selectedCohortId,
+      gradeKey: attListGradeKey,
+      schoolKey: attListSchoolKey,
+      specificDate: attListSpecificDate,
+      groupBy: attListGroupBy,
+      sortBy: attListGroupBy === 'school' ? ('school_grade_name' as const) : ('grade_school_name' as const),
+      includeSignatureColumn: attListIncludeSig,
+    }),
+    [
+      cohorts,
+      cohortLevels,
+      cohortClasses,
+      learners,
+      registers,
+      selectedCohortId,
+      attListGradeKey,
+      attListSchoolKey,
+      attListSpecificDate,
+      attListGroupBy,
+      attListIncludeSig,
+    ]
+  );
+
+  const attendanceListDataset = useMemo(
+    () =>
+      selectedReport === 'attendance_list_by_grade'
+        ? buildAttendanceListDataset(attendanceListParams)
+        : null,
+    [selectedReport, attendanceListParams]
+  );
+
   const handleExportComparativePDF = async () => {
     setIsExportingComparativePdf(true);
     try {
@@ -369,6 +420,10 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   const handleExportPDF = () => {
     if (selectedReport === 'april_august_comparative') {
       void handleExportComparativePDF();
+      return;
+    }
+    if (selectedReport === 'attendance_list_by_grade') {
+      void generateAttendanceListByGradePDF(attendanceListParams);
       return;
     }
     switch (selectedReport) {
@@ -442,6 +497,10 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       void handleExportComparativeExcel();
       return;
     }
+    if (selectedReport === 'attendance_list_by_grade') {
+      void exportAttendanceListByGradeToExcel(attendanceListParams);
+      return;
+    }
     if (selectedReport === 'student_reactions') {
       exportStudentReactionsToExcel(
         filteredReactions,
@@ -471,6 +530,10 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   const handleExportCSV = () => {
     if (selectedReport === 'april_august_comparative') {
       handleExportComparativeCSV();
+      return;
+    }
+    if (selectedReport === 'attendance_list_by_grade') {
+      exportAttendanceListByGradeToCSV(attendanceListParams);
       return;
     }
     if (selectedReport === 'student_reactions') {
@@ -551,6 +614,11 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       title: '11. April to August Comparative Analysis',
       desc: 'Comprehensive graphs, learner retention, all learning areas covered & support needs (Nov/Dec Bootcamp excluded).',
     },
+    {
+      id: 'attendance_list_by_grade' as ReportType,
+      title: '12. Attendance List by Grade & School',
+      desc: 'Complete cohort attendance list (e.g. Nov/Dec) with student school, grouped and tabulated by grade.',
+    },
   ];
 
   const getUnderstandingPillClass = (label: string) => {
@@ -605,6 +673,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             <span>
               {selectedReport === 'april_august_comparative'
                 ? 'Download Visual PDF'
+                : selectedReport === 'attendance_list_by_grade'
+                ? 'Download Attendance PDF'
                 : selectedReport === 'weekly_attendance'
                 ? 'Generate Weekly Summary PDF'
                 : selectedReport === 'student_reactions'
@@ -621,6 +691,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             <span>
               {selectedReport === 'weekly_attendance'
                 ? 'Export Weekly Excel (.xlsx)'
+                : selectedReport === 'attendance_list_by_grade'
+                ? 'Export List Excel (.xlsx)'
                 : selectedReport === 'student_reactions'
                 ? 'Export Reactions Excel (.xlsx)'
                 : 'Export Excel (.xlsx)'}
@@ -683,7 +755,12 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             </label>
             <select
               value={selectedCohortId}
-              onChange={(e) => setSelectedCohortId(e.target.value)}
+              onChange={(e) => {
+                setSelectedCohortId(e.target.value);
+                setAttListGradeKey('all');
+                setAttListSchoolKey('all');
+                setAttListSpecificDate('');
+              }}
               className="w-full min-h-[44px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-base sm:text-sm font-bold text-slate-800 outline-none"
             >
               <option value="all">All School Cohorts</option>
@@ -781,6 +858,87 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
               </select>
             </div>
           )}
+
+          {selectedReport === 'attendance_list_by_grade' && attendanceListDataset && (
+            <>
+              <div>
+                <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">
+                  Grade Filter:
+                </label>
+                <select
+                  value={attListGradeKey}
+                  onChange={(e) => setAttListGradeKey(e.target.value)}
+                  className="w-full min-h-[44px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-base sm:text-sm font-bold text-slate-800 outline-none"
+                >
+                  <option value="all">All Grades ({attendanceListDataset.availableGrades.length})</option>
+                  {attendanceListDataset.availableGrades.map((g) => (
+                    <option key={g.key} value={g.key}>
+                      {g.label} ({g.count})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">
+                  Student School:
+                </label>
+                <select
+                  value={attListSchoolKey}
+                  onChange={(e) => setAttListSchoolKey(e.target.value)}
+                  className="w-full min-h-[44px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-base sm:text-sm font-bold text-slate-800 outline-none"
+                >
+                  <option value="all">All Schools ({attendanceListDataset.availableSchools.length})</option>
+                  {attendanceListDataset.availableSchools.map((s) => (
+                    <option key={s.key} value={s.key}>
+                      {s.label} ({s.count})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">
+                  Session Scope:
+                </label>
+                <select
+                  value={attListSpecificDate}
+                  onChange={(e) => setAttListSpecificDate(e.target.value)}
+                  className="w-full min-h-[44px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-base sm:text-sm font-bold text-slate-800 outline-none tabular-nums-sdlr"
+                >
+                  <option value="">All Cohort Sessions (Totals &amp; %)</option>
+                  {attendanceListDataset.availableDatesDesc.map((d) => (
+                    <option key={d} value={d}>
+                      Single Date: {d}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">
+                  Group By:
+                </label>
+                <select
+                  value={attListGroupBy}
+                  onChange={(e) => setAttListGroupBy(e.target.value as AttendanceListGroupBy)}
+                  className="w-full min-h-[44px] px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-base sm:text-sm font-bold text-slate-800 outline-none"
+                >
+                  <option value="grade">Grade (with School column)</option>
+                  <option value="school">Student School (with Grade column)</option>
+                  <option value="none">Flat Master List</option>
+                </select>
+              </div>
+              <div className="flex items-end">
+                <label className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={attListIncludeSig}
+                    onChange={(e) => setAttListIncludeSig(e.target.checked)}
+                    className="w-4 h-4 accent-emerald-700"
+                  />
+                  <span>Include Signature Column</span>
+                </label>
+              </div>
+            </>
+          )}
         </div>
 
         {selectedReport === 'weekly_attendance' && (
@@ -839,6 +997,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
               <span className="text-sm font-bold text-slate-800 block tabular-nums-sdlr">
                 {selectedReport === 'weekly_attendance'
                   ? `Weekly Summary (${normalizedWeekBounds.startStr} to ${normalizedWeekBounds.endStr}) • ${reportData.length} Entries`
+                  : selectedReport === 'attendance_list_by_grade' && attendanceListDataset
+                  ? `Attendance List by Grade & School: ${attendanceListDataset.totalLearners} Learners · ${attendanceListDataset.distinctGradesCount} Grades · ${attendanceListDataset.distinctSchoolsCount} Schools`
                   : selectedReport === 'student_reactions'
                   ? `Student Bootcamp Reactions: ${filteredReactions.length} Submitted Response${filteredReactions.length === 1 ? '' : 's'}`
                   : `Live Preview: ${reportData.length} Records in Selection`}
@@ -888,7 +1048,115 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           )}
         </div>
 
-        {selectedReport === 'student_reactions' ? (
+        {selectedReport === 'attendance_list_by_grade' && attendanceListDataset ? (
+          attendanceListDataset.totalLearners === 0 ? (
+            <div className="p-8 text-center text-sm text-slate-500 space-y-2">
+              <Users className="w-8 h-8 text-slate-300 mx-auto" />
+              <p className="font-bold text-slate-700">No learners match the selected filters</p>
+              <p>Try choosing another cohort, grade, or school above.</p>
+            </div>
+          ) : (
+            <div className="p-4 space-y-4">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 tabular-nums-sdlr">
+                <div className="p-3 rounded-xl border border-slate-200 bg-slate-50/70">
+                  <span className="text-xs font-bold uppercase text-slate-500 block">Enrolled</span>
+                  <p className="text-xl font-black text-slate-900">{attendanceListDataset.totalLearners}</p>
+                  <p className="text-xs text-slate-500">{attendanceListDataset.maleCount} Male · {attendanceListDataset.femaleCount} Female</p>
+                </div>
+                <div className="p-3 rounded-xl border border-blue-200 bg-blue-50/60">
+                  <span className="text-xs font-bold uppercase text-blue-800 block">Grades</span>
+                  <p className="text-xl font-black text-blue-900">{attendanceListDataset.distinctGradesCount}</p>
+                  <p className="text-xs text-blue-700">Sorted in academic order</p>
+                </div>
+                <div className="p-3 rounded-xl border border-teal-200 bg-teal-50/60">
+                  <span className="text-xs font-bold uppercase text-teal-800 block">Student Schools</span>
+                  <p className="text-xl font-black text-teal-900">{attendanceListDataset.distinctSchoolsCount}</p>
+                  <p className="text-xs text-teal-700">Schools represented</p>
+                </div>
+                <div className="p-3 rounded-xl border border-emerald-200 bg-emerald-50/60">
+                  <span className="text-xs font-bold uppercase text-emerald-800 block">Attendance Rate</span>
+                  <p className="text-xl font-black text-emerald-900">
+                    {attendanceListDataset.totalLogged > 0 ? `${attendanceListDataset.overallAttendanceRatePct}%` : '—'}
+                  </p>
+                  <p className="text-xs text-emerald-700">{attendanceListDataset.attendedLearners} attended</p>
+                </div>
+              </div>
+
+              {(attListGroupBy === 'school' ? attendanceListDataset.schoolGroups : attendanceListDataset.gradeGroups).map((group) => {
+                const heading = 'gradeLabel' in group ? group.gradeLabel : group.schoolName;
+                const subText =
+                  'gradeLabel' in group
+                    ? `${group.learnersCount} learner${group.learnersCount === 1 ? '' : 's'} · ${group.schoolsCount} school${group.schoolsCount === 1 ? '' : 's'}`
+                    : `${group.learnersCount} learner${group.learnersCount === 1 ? '' : 's'} · Grades: ${group.gradesLabel}`;
+                return (
+                  <div key={heading} className="border border-slate-200 rounded-xl overflow-hidden">
+                    <div className="px-3.5 py-2 bg-slate-100/80 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-sm font-extrabold text-slate-900">{heading}</span>
+                      <span className="text-xs font-semibold text-slate-600 tabular-nums-sdlr">
+                        {subText} · Rate: {group.totalLogged > 0 ? `${group.attendanceRatePct}%` : '—'}
+                      </span>
+                    </div>
+                    <div className="sdlr-scroll-x">
+                      <table className="w-full min-w-[760px] text-left text-xs">
+                        <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold uppercase">
+                          <tr>
+                            <th className="py-2 px-3">#</th>
+                            <th className="py-2 px-3">Digital ID</th>
+                            <th className="py-2 px-3">Learner Name</th>
+                            <th className="py-2 px-3">Gender</th>
+                            <th className="py-2 px-3">Grade</th>
+                            <th className="py-2 px-3">Student School</th>
+                            {attListSpecificDate ? (
+                              <th className="py-2 px-3">Status ({attListSpecificDate})</th>
+                            ) : (
+                              <>
+                                <th className="py-2 px-3 text-right">Present</th>
+                                <th className="py-2 px-3 text-right">Late</th>
+                                <th className="py-2 px-3 text-right">Absent</th>
+                                <th className="py-2 px-3 text-right">Excused</th>
+                                <th className="py-2 px-3 text-right">Rate</th>
+                              </>
+                            )}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 text-slate-800 tabular-nums-sdlr">
+                          {group.rows.slice(0, 50).map((row, idx) => (
+                            <tr key={row.learner.id} className="hover:bg-slate-50">
+                              <td className="py-1.5 px-3 text-slate-400">{idx + 1}</td>
+                              <td className="py-1.5 px-3 font-mono text-[11px]">{row.digitalId}</td>
+                              <td className="py-1.5 px-3 font-bold text-slate-900">{row.fullName}</td>
+                              <td className="py-1.5 px-3">{row.gender}</td>
+                              <td className="py-1.5 px-3 font-semibold text-blue-900">{row.gradeLabel}</td>
+                              <td className="py-1.5 px-3 font-medium text-teal-900">{row.schoolName}</td>
+                              {attListSpecificDate ? (
+                                <td className="py-1.5 px-3 font-bold uppercase">{row.dateStatus}</td>
+                              ) : (
+                                <>
+                                  <td className="py-1.5 px-3 text-right text-emerald-700 font-semibold">{row.presentCount}</td>
+                                  <td className="py-1.5 px-3 text-right text-amber-700 font-semibold">{row.lateCount}</td>
+                                  <td className="py-1.5 px-3 text-right text-rose-700 font-semibold">{row.absentCount}</td>
+                                  <td className="py-1.5 px-3 text-right text-indigo-700 font-semibold">{row.excusedCount}</td>
+                                  <td className="py-1.5 px-3 text-right font-bold">
+                                    {row.totalLogged > 0 ? `${row.attendanceRatePct}%` : '—'}
+                                  </td>
+                                </>
+                              )}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                      {group.rows.length > 50 && (
+                        <p className="px-3 py-2 text-xs text-slate-500 bg-slate-50 border-t border-slate-100">
+                          Showing first 50 of {group.rows.length} learners in preview — full list is included in PDF, Excel, and CSV downloads.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )
+        ) : selectedReport === 'student_reactions' ? (
           filteredReactions.length === 0 ? (
             <div className="p-8 text-center text-sm text-slate-500 space-y-2">
               <FileSpreadsheet className="w-8 h-8 text-slate-300 mx-auto" />

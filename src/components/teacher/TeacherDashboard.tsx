@@ -13,6 +13,7 @@ import {
   classifyEducationLevel,
 } from '../../types';
 import { ComprehensiveReportModal } from './ComprehensiveReportModal';
+import { AttendanceListDownloadModal } from './AttendanceListDownloadModal';
 import { TeacherTab } from '../common/Sidebar';
 import {
   computeCohortAttendanceStats,
@@ -145,6 +146,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
   const [selectedOverviewCohortId, setSelectedOverviewCohortId] = useState<string>('');
   const [showComprehensiveReportModal, setShowComprehensiveReportModal] = useState<boolean>(false);
+  const [showAttendanceListModal, setShowAttendanceListModal] = useState<boolean>(false);
 
   useEffect(() => {
     if (orderedCohorts.length === 0) {
@@ -641,6 +643,15 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
           >
             <ClipboardList className="w-4 h-4 shrink-0" />
             <span>Attendance Register</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowAttendanceListModal(true)}
+            className="min-h-[38px] px-3 py-1.5 bg-blue-50 hover:bg-blue-100 border border-blue-300 text-blue-900 rounded-lg text-xs sm:text-sm font-semibold transition inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Download className="w-4 h-4 shrink-0" />
+            <span>Attendance List (Grade &amp; School)</span>
           </button>
 
           <button
@@ -2581,6 +2592,17 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         studentReactions={studentReactions}
         defaultScope="all"
         onOpenAprilAugustView={onOpenAprilAugustReport}
+      />
+
+      <AttendanceListDownloadModal
+        open={showAttendanceListModal}
+        onClose={() => setShowAttendanceListModal(false)}
+        cohorts={cohorts}
+        cohortLevels={cohortLevels}
+        cohortClasses={cohortClasses}
+        learners={learners}
+        registers={registers}
+        defaultCohortId={currentOverviewCohort?.id}
       />
     </div>
   );

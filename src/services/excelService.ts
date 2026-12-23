@@ -23,6 +23,7 @@ import {
 } from '../utils/reportFieldUtils';
 import { computeWeeklyReportSummary } from '../utils/weeklyReportSummaryUtils';
 import { formatRegisterTopicsDisplay } from '../utils/syllabusCoverageUtils';
+import { formatCleanSchoolName } from '../utils/learnerMatchUtils';
 
 export interface ParsedLearnerRow {
   fullName: string;
@@ -695,19 +696,19 @@ export async function exportRegistersToExcel(
     });
   }
 
-  worksheet.mergeCells('B1:P1');
+  worksheet.mergeCells('B1:R1');
   worksheet.getCell('B1').value = 'SANGURUR COMPREHENSIVE SCHOOL';
   worksheet.getCell('B1').font = { name: 'Lato', size: 14, bold: true, color: { argb: 'FF0F172A' } };
 
-  worksheet.mergeCells('B2:P2');
+  worksheet.mergeCells('B2:R2');
   worksheet.getCell('B2').value = 'MOTTO: THINK, CODE, CHANGE THE WORLD';
   worksheet.getCell('B2').font = { name: 'Lato', size: 10, bold: true, color: { argb: 'FF0F766E' } };
 
-  worksheet.mergeCells('B3:P3');
+  worksheet.mergeCells('B3:R3');
   worksheet.getCell('B3').value = 'SANGURUR DIGITAL LEARNER REGISTER (SDLR) — OFFICIAL EXPORT';
   worksheet.getCell('B3').font = { name: 'Lato', size: 10, bold: true, color: { argb: 'FF1E3A8A' } };
 
-  worksheet.mergeCells('B4:P4');
+  worksheet.mergeCells('B4:R4');
   worksheet.getCell('B4').value = `Generated: ${new Date().toLocaleString('en-KE', { timeZone: 'Africa/Nairobi' })} (EAT) • Total Records: ${registers.length}`;
   worksheet.getCell('B4').font = { name: 'Lato', size: 9, color: { argb: 'FF475569' } };
 
@@ -717,6 +718,8 @@ export async function exportRegistersToExcel(
     'Cohort Code',
     'Learner Name',
     'Digital ID',
+    'Grade',
+    'Student School',
     'Level',
     'Attendance Status',
     'Time (EAT)',
@@ -747,6 +750,8 @@ export async function exportRegistersToExcel(
     const learner = findLearnerForRegister(r, learnerMap);
     const cohort = findCohortForRegister(r, cohortMap, context?.fallbackCohort);
     const learnerName = resolveReportLearnerName(r, learner);
+    const gradeLabel = learner?.grade || '—';
+    const schoolLabel = learner?.schoolName ? formatCleanSchoolName(learner.schoolName) : '—';
     const levelLabel = resolveReportLearnerLevel(r, learner, cohort, context);
     const areaOfStudy = resolveReportAreaOfStudy(r, cohort, context, learner);
 
@@ -756,6 +761,8 @@ export async function exportRegistersToExcel(
       r.cohortCode,
       learnerName,
       r.learnerId,
+      gradeLabel,
+      schoolLabel,
       levelLabel,
       r.status.toUpperCase(),
       r.timestamp ? new Date(r.timestamp).toLocaleTimeString('en-KE', { timeZone: 'Africa/Nairobi' }) : '—',
@@ -778,11 +785,13 @@ export async function exportRegistersToExcel(
   });
 
   worksheet.columns = [
-    { width: 10 },
+    { width: 8 },
     { width: 14 },
     { width: 16 },
     { width: 24 },
     { width: 18 },
+    { width: 14 },
+    { width: 28 },
     { width: 24 },
     { width: 18 },
     { width: 14 },
@@ -817,6 +826,8 @@ export function exportRegistersToCSV(
       'Cohort': r.cohortCode,
       'Learner Name': resolveReportLearnerName(r, learner),
       'Digital ID': r.learnerId,
+      'Grade': learner?.grade || '—',
+      'Student School': learner?.schoolName ? formatCleanSchoolName(learner.schoolName) : '—',
       'Level': resolveReportLearnerLevel(r, learner, cohort, context),
       'Area of Study': resolveReportAreaOfStudy(r, cohort, context, learner),
       'Status': r.status,

@@ -14,7 +14,7 @@ import {
 } from '../utils/certificateUtils';
 
 export const UPDATED_CERTIFICATE_TEMPLATE_URL =
-  '/assets/aistudio/Certificate_of_Participation__3__a2553468.pdf';
+  '/assets/aistudio/Khyleen_c18983fe.pdf';
 
 let cachedTemplateBytes: Promise<ArrayBuffer> | null = null;
 
@@ -59,12 +59,12 @@ function stripSampleRecipientFromContentStream(pdfDoc: PDFDocument): void {
 
   const latin1Decoder = new TextDecoder('latin1');
   const stripRegexes = [
-    // Sample recipient name shadow (/x10) and vector text (MCID 10)
+    // Sample recipient name shadow (/x9) and vector text (MCID 8)
+    /\/Artifact\s+BMC(?:(?!EMC)[\s\S])*?\/x9\b(?:(?!EMC)[\s\S])*?EMC/g,
+    /\/P<<\/MCID\s*8>>BDC(?:(?!EMC)[\s\S])*?EMC/g,
+    // Sample recipient school shadow (/x10) and vector text (MCID 9)
     /\/Artifact\s+BMC(?:(?!EMC)[\s\S])*?\/x10\b(?:(?!EMC)[\s\S])*?EMC/g,
-    /\/P<<\/MCID\s*10>>BDC(?:(?!EMC)[\s\S])*?EMC/g,
-    // Sample recipient school shadow (/x11) and vector text (MCID 11)
-    /\/Artifact\s+BMC(?:(?!EMC)[\s\S])*?\/x11\b(?:(?!EMC)[\s\S])*?EMC/g,
-    /\/P<<\/MCID\s*11>>BDC(?:(?!EMC)[\s\S])*?EMC/g,
+    /\/P<<\/MCID\s*9>>BDC(?:(?!EMC)[\s\S])*?EMC/g,
   ];
 
   const cleanStreamObj = (refOrStream: any): boolean => {
@@ -104,9 +104,9 @@ export interface CertificateBuildOptions {
 }
 
 /**
- * Generates personalized certificate PDF bytes using the official updated template
- * (/assets/aistudio/Certificate_of_Participation__3__a2553468.pdf) with dynamic
- * learner full name and school name configured cleanly over the watermark panel.
+ * Generates personalized certificate PDF bytes using the official certificate design
+ * (/assets/aistudio/Khyleen_c18983fe.pdf) with dynamic learner full name and school
+ * name rendered cleanly over the watermark panel.
  */
 export async function buildPersonalizedCertificatePdfBytes(
   learner: Learner,
@@ -123,6 +123,7 @@ export async function buildPersonalizedCertificatePdfBytes(
   const centerX = width / 2;
 
   const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  const fontBoldOblique = await pdfDoc.embedFont(StandardFonts.HelveticaBoldOblique);
   const fontOblique = await pdfDoc.embedFont(StandardFonts.HelveticaOblique);
 
   const institutionName = (options?.institutionName || 'Sangurur Comprehensive School').trim();
@@ -133,31 +134,39 @@ export async function buildPersonalizedCertificatePdfBytes(
 
   const upperLearnerName =
     sanitizePdfWinAnsiText(rawLearnerName).toUpperCase() || 'LEARNER';
-  const cleanSchoolName =
+  let cleanSchoolName =
     sanitizePdfWinAnsiText(rawSchoolName) || 'Sangurur Comprehensive School';
 
-  // 1. Dynamic Learner Full Name (royal blue bold uppercase, matching MCID 10 baseline)
+  // Preserve county label on the host school line to match the official certificate design
+  if (
+    /^sangurur\s+comprehensive\s+school$/i.test(cleanSchoolName) &&
+    !/elgeyo\s+marakwet/i.test(cleanSchoolName)
+  ) {
+    cleanSchoolName = `${cleanSchoolName}, Elgeyo Marakwet County`;
+  }
+
+  // 1. Dynamic Learner Full Name (royal blue bold-italic uppercase, matching MCID 8 baseline)
   let nameFontSize = 19.2;
-  const maxNameWidth = 580;
+  const maxNameWidth = 600;
   while (
-    fontBold.widthOfTextAtSize(upperLearnerName, nameFontSize) > maxNameWidth &&
+    fontBoldOblique.widthOfTextAtSize(upperLearnerName, nameFontSize) > maxNameWidth &&
     nameFontSize > 11.5
   ) {
     nameFontSize -= 0.5;
   }
-  const nameWidth = fontBold.widthOfTextAtSize(upperLearnerName, nameFontSize);
+  const nameWidth = fontBoldOblique.widthOfTextAtSize(upperLearnerName, nameFontSize);
   page.drawText(upperLearnerName, {
     x: centerX - nameWidth / 2,
-    y: 358.99,
+    y: 360.49,
     size: nameFontSize,
-    font: fontBold,
+    font: fontBoldOblique,
     color: rgb(9 / 255, 59 / 255, 149 / 255), // #093B95
   });
 
-  // 2. Dynamic School Line ("of <School Name>", matching MCID 11 baseline)
+  // 2. Dynamic School Line ("of <School Name>", matching MCID 9 baseline)
   const prefixText = 'of ';
   let schoolFontSize = 15.6;
-  const maxSchoolWidth = 620;
+  const maxSchoolWidth = 640;
   const measureSchool = (size: number) => {
     const prefixWidth = fontOblique.widthOfTextAtSize(prefixText, size);
     const schoolWidth = fontBold.widthOfTextAtSize(cleanSchoolName, size);
